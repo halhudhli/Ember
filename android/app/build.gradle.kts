@@ -11,8 +11,8 @@ android {
         applicationId = "app.ember.bench"
         minSdk = 35
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.1.0-phase0a-v4"
+        versionCode = 5
+        versionName = "0.1.0-phase0a-v5"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -32,6 +32,12 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            // NOTE: do not stage the NDK's libc++_shared.so here.
+            // NDK r28's copy no longer exports
+            // std::__ndk1::__hash_memory, which the GameActivity
+            // glue references; the libmpv AAR's older copy does.
+            // libember_bench declares libc++_shared in DT_NEEDED
+            // (bench/build.rs) and resolves against the AAR copy.
         }
     }
 }
