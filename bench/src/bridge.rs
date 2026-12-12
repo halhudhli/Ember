@@ -67,8 +67,16 @@ mod android {
     static VM: OnceLock<JavaVM> = OnceLock::new();
     static FILES_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+    /// Record the files dir before any other init work, so the very
+    /// first breadcrumb can be written even if JNI init then hangs.
+    pub fn set_files_dir(dir: PathBuf) {
+        let _ = FILES_DIR.set(dir);
+    }
+
     /// Append a stage breadcrumb (same stage.txt Kotlin writes) so a
     /// native crash leaves a trail for the next launch's crash screen.
+    /// Timestamped and fsynced: the last stage must survive an
+    /// immediate native crash or ANR kill.
     pub fn stage(name: &str) {
         if let Some(dir) = FILES_DIR.get() {
             use std::io::Write;
@@ -77,7 +85,13 @@ mod android {
                 .append(true)
                 .open(dir.join("stage.txt"))
             {
-                let _ = writeln!(f, "rust {name}");
+                let millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let _ = writeln!(f, "{millis} rust {name}");
+                let _ = f.flush();
+                let _ = f.sync_all();
             }
         }
     }
@@ -85,24 +99,31 @@ mod android {
 
     /// Called once from android_main before the UI starts.
     pub fn init(vm_ptr: *mut std::ffi::c_void, activity_ptr: *mut std::ffi::c_void) {
+        stage("bridge-init-start");
         // SAFETY: pointers come from android-activity's AndroidApp and stay
         // valid for the process lifetime; the activity is promoted to a
         // global reference before use from other threads.
         let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) }.expect("JavaVM::from_raw");
+        stage("bridge-vm-ready");
         if let Ok(mut env) = vm.attach_current_thread() {
+            stage("bridge-thread-attached");
             let activity = unsafe { JObject::from_raw(activity_ptr.cast()) };
             if let Ok(global) = env.new_global_ref(&activity) {
                 let _ = ACTIVITY.set(global);
             }
+            stage("bridge-activity-ref");
             // Hand the files dir to the watchdog + crash reader.
             if let Some(dir) = files_dir(&mut env) {
                 let _ = FILES_DIR.set(dir.clone());
-                stage("bridge-init");
+                stage("bridge-files-dir");
                 crate::watchdog::start(dir.clone());
+                stage("watchdog-started");
                 crate::install_panic_hook(dir);
+                stage("panic-hook-installed");
             }
         }
         let _ = VM.set(vm);
+        stage("bridge-init-done");
     }
 
     fn files_dir(env: &mut JNIEnv) -> Option<PathBuf> {
@@ -235,7 +256,8 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{
-    export_log, init, pick_subtitle, pick_video, seek_by, seek_fraction, stage, toggle_play,
+    export_log, init, pick_subtitle, pick_video, seek_by, seek_fraction, set_files_dir, stage,
+    toggle_play,
 };
 
 #[cfg(not(target_os = "android"))]
