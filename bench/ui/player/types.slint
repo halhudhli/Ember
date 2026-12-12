@@ -1,0 +1,75 @@
+// EMBER Phase 1 — data types crossing the Rust <-> Slint boundary.
+// Rust owns all data; Slint only renders. Ids are opaque strings chosen by
+// Rust (addon id + item id); Slint never parses them.
+
+export enum Screen { login, profiles, home, title, library, settings }
+export enum LoadState { ready, loading, empty, error }
+export enum LoginMode { password, device-code }
+export enum RowKind { catalog, continue-watching, library }
+export enum TmdbState { none, checking, valid, invalid, unreachable }
+
+export struct PosterItem {
+    id: string,
+    title: string,
+    year: string,            // pre-formatted by Rust, "" hides it
+    rating: string,          // pre-formatted ("8.4"), "" hides it — never "0"
+    type-label: string,      // "فيلم" / "مسلسل" from Strings, set by Rust
+    poster: image,           // solid artwork, Arabic first then English
+    has-poster: bool,        // false -> title-on-smoke fallback card
+    in-library: bool,
+    progress: float,         // 0..1 continue-watching, -1 = none
+    progress-label: string,  // "تبقّى ٤٢ دقيقة" pre-formatted, "" hides it
+}
+
+export struct CatalogRow {
+    id: string,
+    title: string,
+    kind: RowKind,
+    items: [PosterItem],
+}
+
+export struct ProfileItem {
+    id: string,
+    name: string,
+    avatar: image,
+    has-avatar: bool,
+    initial: string,         // first letter, fallback avatar
+    color: color,            // fallback avatar tint, assigned by Rust
+    has-pin: bool,
+    is-kids: bool,
+}
+
+// Everything the focus info strip and the title page show. Rust fills this
+// for the focused item (strip) and again, complete, for the opened title.
+export struct TitleMeta {
+    id: string,
+    title: string,
+    original-title: string,  // "" hides it
+    logo: image,
+    has-logo: bool,          // false -> title text instead
+    meta-line: string,       // "٢٠٢٤ • فيلم • ساعة و٥٢ دقيقة" pre-joined
+    rating-line: string,     // "IMDb 8.4 • TMDB 8.1", "" hides it
+    genres-line: string,
+    overview: string,
+    cast-line: string,       // title page only, "" hides it
+    in-library: bool,
+    progress: float,         // -1 = not started
+    progress-label: string,
+}
+
+export struct EpisodeItem {
+    id: string,
+    number-label: string,    // "الحلقة ٣"
+    title: string,
+    meta-line: string,       // date • duration, "" hides it
+    overview: string,
+    still: image,
+    has-still: bool,
+    progress: float,         // -1 = unwatched
+}
+
+export struct SeasonGroup {
+    id: string,
+    title: string,           // "الموسم الأول"
+    episodes: [EpisodeItem],
+}
