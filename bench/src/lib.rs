@@ -191,12 +191,19 @@ fn run_ui() {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: i_slint_backend_android_activity::AndroidApp) {
+    // Breadcrumbs first, before any JNI work: internal_data_path needs
+    // no Java calls, so even a hang inside bridge::init leaves a trail.
+    if let Some(dir) = app.internal_data_path() {
+        bridge::set_files_dir(dir);
+    }
+    bridge::stage("android-main-entered");
     bridge::init(app.vm_as_ptr(), app.activity_as_ptr());
-    bridge::stage("android-main");
-    slint::platform::set_platform(Box::new(
-        i_slint_backend_android_activity::AndroidPlatform::new(app),
-    ))
-    .expect("failed to set Slint Android platform");
+    bridge::stage("android-main-bridge-ready");
+    let platform = i_slint_backend_android_activity::AndroidPlatform::new(app);
+    bridge::stage("slint-platform-created");
+    slint::platform::set_platform(Box::new(platform))
+        .expect("failed to set Slint Android platform");
+    bridge::stage("slint-platform-set");
     run_ui();
 }
 
