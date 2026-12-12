@@ -7,12 +7,23 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.EmberBench"
         android:allowBackup="false">
+        <!-- Bench runs in its own process: a native hang/crash there
+             must never ANR or kill the diagnostics (CrashActivity)
+             process, which has to survive to show the report.
+             Breadcrumb/crash files live in the shared filesDir. -->
         <activity
             android:name=".BenchActivity"
             android:exported="false"
+            android:process=":bench"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity
+            android:name=".BenchGameActivity"
+            android:exported="false"
+            android:process=":bench"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density"
             android:windowSoftInputMode="adjustResize">
-            <!-- GameActivity loads this Rust cdylib and calls android_main. -->
+            <!-- GameActivity loads this Rust cdylib and calls android_main.
+                 BenchActivity preloads it on a background thread first. -->
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="ember_bench" />
