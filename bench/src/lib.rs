@@ -1,0 +1,203 @@
+//! EMBER Phase 0a bench.
+//!
+//! Proves (or disproves, with evidence) the stack gate: a transparent
+//! Slint surface compositing over a dedicated video SurfaceView that
+//! libmpv drives via vo=mediacodec_embed + hwdec=mediacodec.
+//! See PHASE-0A-ACCEPTANCE.md for the binding pass/fail criteria.
+
+mod bridge;
+mod srt;
+// Watchdog thread is started from the Android bridge; on host it is
+// compiled for tests only.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod watchdog;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+slint::include_modules!();
+
+static FRAME_TIMES_MS: Mutex<VecDeque<f64>> = Mutex::new(VecDeque::new());
+static FRAME_START: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn frame_percentiles() -> (f64, f64) {
+    let times = FRAME_TIMES_MS.lock().unwrap();
+    if times.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted: Vec<f64> = times.iter().copied().collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pick = |q: f64| sorted[((sorted.len() as f64 * q) as usize).min(sorted.len() - 1)];
+    (pick(0.50), pick(0.95))
+}
+
+/// Crash reader (Rust side): record panics to the files dir so the next
+/// launch can surface them; Kotlin adds ApplicationExitInfo reasons.
+pub fn install_panic_hook(files_dir: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = files_dir.join("last-panic.txt");
+        let _ = std::fs::write(&path, format!("{info}\n"));
+        previous(info);
+    }));
+}
+
+fn format_time(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "00:00".into();
+    }
+    let total = seconds as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn run_ui() {
+    let ui = MainWindow::new().expect("failed to create MainWindow");
+    // Splash icon as raw RGBA (256x256, derived from
+    // assets/ember-icon-256.png): no image-decoder dependency and no
+    // decode cost at startup.
+    let icon = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        include_bytes!("../assets/ember-icon-256.rgba"),
+        256,
+        256,
+    );
+    ui.set_splash_icon(slint::Image::from_rgba8(icon));
+
+    ui.on_pick_video(bridge::pick_video);
+    ui.on_pick_subtitle(bridge::pick_subtitle);
+    ui.on_toggle_play(bridge::toggle_play);
+    ui.on_export_log(bridge::export_log);
+    ui.on_seek_by(|seconds| {
+        bridge::set_status(format!(
+            "{} 10 ثوانٍ",
+            if seconds >= 0.0 { "تقديم" } else { "إرجاع" }
+        ));
+        bridge::seek_by(seconds as f64);
+    });
+    ui.on_seek_fraction(|fraction| bridge::seek_fraction(fraction as f64));
+
+    // Frame-time measurement around Slint rendering.
+    let _ = ui.window().set_rendering_notifier(|state, _api| match state {
+        slint::RenderingState::BeforeRendering => {
+            *FRAME_START.lock().unwrap() = Some(Instant::now());
+        }
+        slint::RenderingState::AfterRendering => {
+            if let Some(start) = FRAME_START.lock().unwrap().take() {
+                let mut times = FRAME_TIMES_MS.lock().unwrap();
+                times.push_back(start.elapsed().as_secs_f64() * 1000.0);
+                while times.len() > 240 {
+                    times.pop_front();
+                }
+            }
+        }
+        _ => {}
+    });
+
+    // Splash fade.
+    let splash_timer = slint::Timer::default();
+    {
+        let weak = ui.as_weak();
+        splash_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(1400),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_splash_visible(false);
+                }
+            },
+        );
+    }
+
+    // 10 Hz state refresh: player state, subtitle cue, watchdog, frames.
+    let refresh_timer = slint::Timer::default();
+    {
+        let weak = ui.as_weak();
+        refresh_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(100),
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let state = bridge::player_state();
+                ui.set_playing(state.playing);
+                ui.set_time_text(
+                    format!(
+                        "{} / {}",
+                        format_time(state.position_s),
+                        format_time(state.duration_s)
+                    )
+                    .into(),
+                );
+                ui.set_position_fraction(if state.duration_s > 0.0 {
+                    (state.position_s / state.duration_s) as f32
+                } else {
+                    0.0
+                });
+                ui.set_subtitle_text(bridge::subtitle_at(state.position_s).into());
+                let status = bridge::status();
+                if !status.is_empty() {
+                    ui.set_status_text(status.into());
+                }
+                let (p50, p95) = frame_percentiles();
+                let sub = if bridge::cue_count() > 0 {
+                    format!(
+                        "subtitle: {} ({} cues)",
+                        bridge::subtitle_name(),
+                        bridge::cue_count()
+                    )
+                } else {
+                    "subtitle: none".to_string()
+                };
+                ui.set_hud_text(
+                    format!(
+                        "{}\nframe p50 {:.2}ms  p95 {:.2}ms\n{}",
+                        if state.hud.is_empty() {
+                            "current-vo: -\nhwdec-current: -".to_string()
+                        } else {
+                            state.hud.clone()
+                        },
+                        p50,
+                        p95,
+                        sub
+                    )
+                    .into(),
+                );
+                let w = watchdog::latest();
+                ui.set_watchdog_text(
+                    format!(
+                        "sync_file {}  dmabuf {}  fd {}  RSS {} MB  CPU {:.1}%",
+                        w.sync_file,
+                        w.dmabuf,
+                        w.total_fd,
+                        w.rss_kb / 1024,
+                        w.cpu_percent
+                    )
+                    .into(),
+                );
+            },
+        );
+    }
+
+    ui.run().expect("Slint event loop failed");
+    // Keep timers alive for the whole run.
+    drop(splash_timer);
+    drop(refresh_timer);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: i_slint_backend_android_activity::AndroidApp) {
+    bridge::init(app.vm_as_ptr(), app.activity_as_ptr());
+    slint::platform::set_platform(Box::new(
+        i_slint_backend_android_activity::AndroidPlatform::new(app),
+    ))
+    .expect("failed to set Slint Android platform");
+    run_ui();
+}
+
+#[cfg(not(target_os = "android"))]
+fn main() {
+    // Host build exists for `cargo check` / unit tests only; the bench
+    // itself is Android-only.
+    run_ui();
+}
