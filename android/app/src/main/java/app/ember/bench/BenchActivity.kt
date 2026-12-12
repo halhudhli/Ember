@@ -1,235 +1,99 @@
 package app.ember.bench
 
+import android.app.Activity
 import android.content.Intent
-import android.graphics.PixelFormat
-import android.net.Uri
+import android.graphics.Color
 import android.os.Bundle
-import android.provider.OpenableColumns
-import android.view.SurfaceHolder
-import android.view.SurfaceView
-import android.view.View
-import android.view.ViewGroup
-import android.view.WindowManager
-import android.widget.FrameLayout
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.FileProvider
-import com.google.androidgamesdk.GameActivity
-import java.io.File
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
+import android.os.SystemClock
+import android.view.Gravity
+import android.widget.LinearLayout
+import android.widget.TextView
 
 /**
- * Phase 0a shell.
+ * Loader activity for the Phase 0a bench, running in the ":bench"
+ * process (see AndroidManifest).
  *
- * Transparency architecture (the Phase 0a gate):
- *  - GameActivity renders Slint into its own SurfaceView, which lives in
- *    the normal view hierarchy (unlike NativeActivity's window surface).
- *  - We insert a dedicated video SurfaceView *below* it and configure
- *    the Slint surface as translucent + z-order-on-top, so SurfaceFlinger
- *    composites Slint's alpha over the video plane. Slint's Window
- *    background is transparent; panels paint translucent charcoal.
- *  - libmpv drives the video surface directly (mediacodec_embed);
- *    no frame ever passes through this process.
+ * Why this exists: on the MagicPad 3 (Android 17) the v3 build hung
+ * inside System.loadLibrary("ember_bench") on the main thread for
+ * >10 s (breadcrumbs: lib-load-start, then nothing), ANR-killing the
+ * whole app including the diagnostics screen. The library itself has
+ * only system DT_NEEDED entries and trivial .init_array constructors,
+ * so the load should be fast; whatever the device linker is doing,
+ * it must never block a main thread or take diagnostics down.
+ *
+ * So: this plain activity shows a loading label, loads the Rust
+ * cdylib on a background thread (breadcrumb before/after, with the
+ * elapsed time), and only then starts [BenchGameActivity], whose
+ * GameActivity loadLibrary call is a no-op. If the load hangs, this
+ * screen stays responsive, the diagnostics process stays alive, and
+ * the breadcrumb trail shows exactly where it stopped. A watchdog
+ * thread marks "lib-load-still-running" every 5 s while loading.
  */
-class BenchActivity : GameActivity() {
+class BenchActivity : Activity() {
 
-    private lateinit var videoSurface: SurfaceView
-
-    private val pickVideoLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) openVideo(uri)
-        }
-
-    private val pickSubtitleLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) openSubtitle(uri)
-        }
+    @Volatile
+    private var loadFinished = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        Breadcrumbs.mark("bench-oncreate-start")
-        // Pre-load the Rust cdylib ourselves, before super.onCreate, so
-        // the breadcrumb trail separates "library load hangs/crashes"
-        // from "GameActivity.initializeNativeCode hangs/crashes".
-        // GameActivity's own loadLibrary call afterwards is a no-op.
-        Breadcrumbs.mark("lib-load-start")
-        System.loadLibrary("ember_bench")
-        Breadcrumbs.mark("lib-load-done")
-        window.setFormat(PixelFormat.TRANSLUCENT)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        Breadcrumbs.mark("before-super-oncreate")
         super.onCreate(savedInstanceState)
-        Breadcrumbs.mark("gameactivity-oncreate-done")
-        Bridge.attach(this)
-        Breadcrumbs.mark("bridge-attached")
-        installVideoSurfaceBelowSlint()
-        Breadcrumbs.mark("video-surface-installed")
-        Breadcrumbs.mark("bench-oncreate-done")
-    }
+        Breadcrumbs.init(this)
+        Breadcrumbs.mark("bench-loader-oncreate")
 
-    override fun onStart() {
-        Breadcrumbs.mark("bench-onstart")
-        super.onStart()
-    }
-
-    override fun onResume() {
-        Breadcrumbs.mark("bench-onresume")
-        super.onResume()
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        Breadcrumbs.mark("bench-focus-$hasFocus")
-        super.onWindowFocusChanged(hasFocus)
-    }
-
-    override fun onDestroy() {
-        PlayerController.shutdown()
-        Bridge.detach(this)
-        super.onDestroy()
-    }
-
-    /**
-     * Find GameActivity's rendering SurfaceView, put a video SurfaceView
-     * underneath it in the same parent, and make the Slint surface
-     * translucent and on top.
-     */
-    private fun installVideoSurfaceBelowSlint() {
-        Breadcrumbs.mark("install-surface-start")
-        val content = findViewById<ViewGroup>(android.R.id.content)
-        val slintSurface = findSurfaceView(content)
-            ?: error("GameActivity SurfaceView not found in view hierarchy")
-        Breadcrumbs.mark("slint-surface-found")
-        val parent = slintSurface.parent as? ViewGroup
-            ?: error("GameActivity SurfaceView has no parent")
-
-        videoSurface = SurfaceView(this).apply {
-            isClickable = false
-            isFocusable = false
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) {
-                    PlayerController.onSurfaceCreated(this@BenchActivity, holder.surface)
-                }
-
-                override fun surfaceChanged(
-                    holder: SurfaceHolder,
-                    format: Int,
-                    width: Int,
-                    height: Int,
-                ) {
-                    PlayerController.onSurfaceSizeChanged(width, height)
-                }
-
-                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                    PlayerController.onSurfaceDestroyed()
-                }
-            })
+        val label = TextView(this).apply {
+            text = "جارٍ تحميل مكتبة EMBER الأصلية…"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setPadding(48, 48, 48, 48)
         }
-        val index = parent.indexOfChild(slintSurface)
-        parent.addView(
-            videoSurface,
-            index,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-
-        Breadcrumbs.mark("video-surface-added")
-        // Slint surface: alpha-blended above the video plane.
-        slintSurface.holder.setFormat(PixelFormat.TRANSLUCENT)
-        slintSurface.setZOrderOnTop(true)
-        slintSurface.setZOrderMediaOverlay(true)
-        Breadcrumbs.mark("slint-surface-zorder-done")
-    }
-
-    private fun findSurfaceView(root: View): SurfaceView? {
-        if (root is SurfaceView) return root
-        if (root is ViewGroup) {
-            for (i in 0 until root.childCount) {
-                findSurfaceView(root.getChildAt(i))?.let { return it }
-            }
-        }
-        return null
-    }
-
-    // ---- SAF pickers (called from Rust via Bridge) ----
-
-    fun pickVideo() {
-        pickVideoLauncher.launch(arrayOf("video/*", "application/octet-stream"))
-    }
-
-    fun pickSubtitle() {
-        pickSubtitleLauncher.launch(arrayOf("*/*"))
-    }
-
-    private fun openVideo(uri: Uri) {
-        val name = displayName(uri)
-        val pfd = contentResolver.openFileDescriptor(uri, "r")
-        if (pfd == null) {
-            Bridge.nativeStatus("تعذر فتح الملف: $name")
-            return
-        }
-        PlayerController.loadVideo(this, pfd, name)
-    }
-
-    private fun openSubtitle(uri: Uri) {
-        val name = displayName(uri)
-        Thread {
-            try {
-                val bytes = contentResolver.openInputStream(uri)?.readBytes()
-                    ?: throw IllegalStateException("empty stream")
-                Bridge.nativeSubtitleText(decodeSubtitle(bytes), name)
-            } catch (e: Exception) {
-                Bridge.nativeStatus("تعذر قراءة الترجمة: ${e.message}")
-            }
-        }.start()
-    }
-
-    /** UTF-8 first (strict), Windows-1256 fallback for legacy Arabic SRT. */
-    private fun decodeSubtitle(bytes: ByteArray): String {
-        val utf8 = Charset.forName("UTF-8").newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-        return try {
-            utf8.decode(ByteBuffer.wrap(bytes)).toString()
-        } catch (e: CharacterCodingException) {
-            String(bytes, Charset.forName("windows-1256"))
-        }
-    }
-
-    private fun displayName(uri: Uri): String {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) return cursor.getString(idx) ?: "video"
-                }
-            }
-        return uri.lastPathSegment ?: "video"
-    }
-
-    // ---- Watchdog log export via share sheet ----
-
-    fun shareWatchdogLog() {
-        val files = listOf("watchdog.csv", "watchdog.json")
-            .map { File(filesDir, it) }
-            .filter { it.exists() && it.length() > 0 }
-        if (files.isEmpty()) {
-            Bridge.nativeStatus("لا يوجد سجل بعد — انتظر أول عينة مراقب")
-            return
-        }
-        val uris = ArrayList(
-            files.map {
-                FileProvider.getUriForFile(this, "app.ember.bench.fileprovider", it)
+        setContentView(
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setBackgroundColor(Color.BLACK)
+                addView(label)
             },
         )
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "text/plain"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            putExtra(Intent.EXTRA_SUBJECT, "EMBER Phase 0a watchdog log")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(intent, "تصدير سجل المراقب"))
+        Breadcrumbs.mark("bench-loader-ui-shown")
+
+        Thread {
+            val started = SystemClock.elapsedRealtime()
+            Breadcrumbs.mark("lib-load-start")
+            try {
+                System.loadLibrary("ember_bench")
+                val elapsed = SystemClock.elapsedRealtime() - started
+                loadFinished = true
+                Breadcrumbs.mark("lib-load-done-${elapsed}ms")
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Breadcrumbs.mark("starting-game-activity")
+                        startActivity(
+                            Intent(this@BenchActivity, BenchGameActivity::class.java),
+                        )
+                        finish()
+                    }
+                }
+            } catch (t: Throwable) {
+                loadFinished = true
+                Breadcrumbs.mark("lib-load-failed-${t.javaClass.simpleName}")
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        label.text =
+                            "تعذر تحميل المكتبة الأصلية:\n${t.javaClass.simpleName}: ${t.message}"
+                    }
+                }
+            }
+        }.start()
+
+        Thread {
+            var waited = 0
+            while (!loadFinished && waited < 60) {
+                Thread.sleep(5_000)
+                waited += 5
+                if (!loadFinished) {
+                    Breadcrumbs.mark("lib-load-still-running-${waited}s")
+                }
+            }
+        }.start()
     }
 }
