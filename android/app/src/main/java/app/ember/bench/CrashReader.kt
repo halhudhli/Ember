@@ -19,7 +19,7 @@ import java.io.InputStream
  */
 object CrashReader {
     /** Hard cap on trace bytes read from the system. */
-    private const val MAX_TRACE_BYTES = 512 * 1024
+    private const val MAX_TRACE_BYTES = 2 * 1024 * 1024
 
     /** Cap on trace characters included in the report. */
     private const val MAX_TRACE_CHARS = 48 * 1024
@@ -90,14 +90,14 @@ object CrashReader {
         lines.take(minOf(headerEnd, 40)).forEach { out.appendLine(it) }
 
         // Main thread block: starts with `"main"` at line start.
-        val mainStart = lines.indexOfFirst { it.startsWith("\"main\"") }
+        val mainStart = lines.indexOfFirst { it.trimStart().startsWith("\"main\"") }
         if (mainStart >= 0) {
             out.appendLine()
             out.appendLine("--- main thread ---")
             var i = mainStart
             while (i < lines.size && i < mainStart + 120) {
                 val line = lines[i]
-                if (i > mainStart && line.startsWith("\"")) break
+                if (i > mainStart && line.trimStart().startsWith("\"")) break
                 out.appendLine(line)
                 i++
             }
