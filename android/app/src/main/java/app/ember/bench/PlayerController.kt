@@ -37,6 +37,7 @@ object PlayerController : MPVLib.EventObserver {
 
     /** Called by BenchActivity when the video SurfaceView is ready. */
     fun onSurfaceCreated(context: Context, newSurface: Surface) {
+        Breadcrumbs.mark("video-surface-created")
         surface = newSurface
         val player = ensurePlayer(context) ?: return
         player.attachSurface(newSurface)
@@ -77,6 +78,20 @@ object PlayerController : MPVLib.EventObserver {
 
     private fun ensurePlayer(context: Context): MPVLib? {
         mpv?.let { return it }
+        return try {
+            ensurePlayerOrThrow(context)
+        } catch (e: Throwable) {
+            // libmpv failing must not kill the UI: surface it in status
+            // and breadcrumbs so the HUD/screenshot shows the cause.
+            Breadcrumbs.mark("mpv-init-failed: ${e.javaClass.name}: ${e.message}")
+            Log.e(TAG, "libmpv init failed", e)
+            Bridge.nativeStatus("خطأ libmpv: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
+    private fun ensurePlayerOrThrow(context: Context): MPVLib? {
+        Breadcrumbs.mark("mpv-create-start")
         val player = MPVLib.create(context.applicationContext)
         if (player == null) {
             Bridge.nativeStatus("تعذر إنشاء libmpv")
@@ -94,7 +109,9 @@ object PlayerController : MPVLib.EventObserver {
         player.setOptionString("terminal", "no")
         player.setOptionString("msg-level", "all=warn")
         player.setOptionString("cache-dir", File(context.cacheDir, "mpv").absolutePath)
+        Breadcrumbs.mark("mpv-init-start")
         player.init()
+        Breadcrumbs.mark("mpv-init-done")
         player.addObserver(this)
         exitSummary = CrashReader.summary(context)
         mpv = player
