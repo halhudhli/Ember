@@ -78,7 +78,15 @@ class EmberApplication : Application() {
         // No file IO / exit-info calls here: Application.onCreate runs
         // on the main thread before any UI exists.
         Breadcrumbs.init(this)
-        Thread { Breadcrumbs.mark("app-start") }.start()
+        // BenchActivity/BenchGameActivity run in ":bench"; label the
+        // process so the trail separates diagnostics from bench, and
+        // do not install the crash-screen handler there (a bench
+        // crash must leave the diagnostics process untouched; the
+        // report is read on next launch).
+        val process = getProcessName()
+        val isBench = process.endsWith(":bench")
+        Thread { Breadcrumbs.mark(if (isBench) "bench-app-start" else "app-start") }.start()
+        if (isBench) return
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
