@@ -57,7 +57,7 @@ gradle --version
 end
 
 log "Decode assets"
-./scripts/decode-assets.sh
+bash scripts/decode-assets.sh
 end
 
 log "Rust unit tests (host)"
@@ -65,7 +65,7 @@ log "Rust unit tests (host)"
 end
 
 log "Rust cdylib (cargo-ndk)"
-./scripts/build-rust.sh
+bash scripts/build-rust.sh
 end
 
 log "Assemble APK"

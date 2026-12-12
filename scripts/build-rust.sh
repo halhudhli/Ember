@@ -2,7 +2,7 @@
 # Build the Rust bench cdylib for arm64-v8a and stage it for Gradle.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-./scripts/decode-assets.sh
+bash scripts/decode-assets.sh
 
 rustup target add aarch64-linux-android
 if ! command -v cargo-ndk >/dev/null 2>&1; then
