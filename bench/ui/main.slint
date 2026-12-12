@@ -1,0 +1,221 @@
+// EMBER Phase 0a bench UI.
+// The Window background is transparent on purpose: the whole point of
+// Phase 0a is proving this surface composites over the video SurfaceView
+// underneath it. Panels are translucent charcoal ("smoke"), accent is
+// ember amber, text is warm ivory.
+
+// Bundled Arabic font, imported at compile time (Slint font handling).
+import "../assets/IBMPlexSansArabic.ttf";
+
+export component MainWindow inherits Window {
+    title: "EMBER Bench";
+    background: transparent;
+    default-font-family: "IBM Plex Sans Arabic";
+    default-font-size: 16px;
+
+    in property <string> status-text: "اختر ملف فيديو للبدء";
+    in property <string> hud-text: "";
+    in property <string> watchdog-text: "";
+    in property <string> subtitle-text: "";
+    in property <string> time-text: "00:00 / 00:00";
+    in property <float> position-fraction: 0;
+    in property <bool> playing: false;
+    in property <bool> splash-visible: true;
+    in property <image> splash-icon;
+    in-out property <bool> hud-visible: true;
+    in-out property <bool> controls-visible: true;
+    property <float> seek-preview: -1;
+
+    callback pick-video();
+    callback pick-subtitle();
+    callback toggle-play();
+    callback seek-by(float);
+    callback seek-fraction(float);
+    callback export-log();
+
+    // Double-tap seek zones (left third = -10s, right third = +10s).
+    // In RTL the "forward" side is the left visually for media timelines
+    // in most Arabic players, but bench keeps physical left/right mapping
+    // explicit in the labels flashed via status-text from Rust.
+    Rectangle {
+        x: 0; y: 0; width: parent.width * 1 / 3; height: parent.height;
+        TouchArea {
+            double-clicked => { root.seek-by(-10); }
+            clicked => { root.controls-visible = !root.controls-visible; }
+        }
+    }
+    Rectangle {
+        x: parent.width * 2 / 3; y: 0; width: parent.width * 1 / 3; height: parent.height;
+        TouchArea {
+            double-clicked => { root.seek-by(10); }
+            clicked => { root.controls-visible = !root.controls-visible; }
+        }
+    }
+
+    // HUD panel (top, translucent smoke).
+    if root.hud-visible: Rectangle {
+        x: 16px; y: 16px;
+        width: min(parent.width - 32px, 760px);
+        height: hud-label.preferred-height + 24px;
+        background: #101014b8;
+        border-color: #f5a62355;
+        border-width: 1px;
+        border-radius: 14px;
+        hud-label := Text {
+            x: 14px; y: 12px;
+            width: parent.width - 28px;
+            text: root.hud-text + "\n" + root.watchdog-text;
+            color: #f3ead8;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+    }
+
+    // Subtitle (Arabic SRT rendered by Slint).
+    if root.subtitle-text != "": Rectangle {
+        x: parent.width * 8%;
+        width: parent.width * 84%;
+        y: parent.height - self.height - (root.controls-visible ? 150px : 48px);
+        height: subtitle-label.preferred-height + 20px;
+        background: #00000099;
+        border-radius: 10px;
+        subtitle-label := Text {
+            x: 16px; y: 10px;
+            width: parent.width - 32px;
+            text: root.subtitle-text;
+            color: #fff8ec;
+            font-size: 30px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    // Controls panel (bottom, translucent smoke).
+    if root.controls-visible: Rectangle {
+        x: 16px;
+        y: parent.height - self.height - 16px;
+        width: parent.width - 32px;
+        height: 118px;
+        background: #101014c9;
+        border-color: #f5a62355;
+        border-width: 1px;
+        border-radius: 18px;
+
+        // Seek bar.
+        Rectangle {
+            x: 20px; y: 16px;
+            width: parent.width - 40px;
+            height: 26px;
+            Rectangle {
+                y: 10px; height: 6px; width: parent.width;
+                background: #ffffff33;
+                border-radius: 3px;
+            }
+            Rectangle {
+                y: 10px; height: 6px;
+                width: parent.width * (root.seek-preview >= 0 ? root.seek-preview : root.position-fraction);
+                background: #f5a623;
+                border-radius: 3px;
+            }
+            TouchArea {
+                moved => {
+                    root.seek-preview = clamp(self.mouse-x / self.width, 0, 1);
+                }
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.up && root.seek-preview >= 0) {
+                        root.seek-fraction(root.seek-preview);
+                        root.seek-preview = -1;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            x: 16px; y: 52px;
+            width: parent.width - 32px;
+            height: 52px;
+            spacing: 10px;
+            alignment: center;
+
+            Rectangle {
+                width: 150px; background: #f5a623; border-radius: 12px;
+                Text { text: root.playing ? "إيقاف مؤقت" : "تشغيل"; color: #1a1206; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.toggle-play(); } }
+            }
+            Rectangle {
+                width: 150px; background: #ffffff1f; border-radius: 12px;
+                Text { text: "فتح فيديو"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.pick-video(); } }
+            }
+            Rectangle {
+                width: 150px; background: #ffffff1f; border-radius: 12px;
+                Text { text: "ترجمة SRT"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.pick-subtitle(); } }
+            }
+            Rectangle {
+                width: 110px; background: #ffffff1f; border-radius: 12px;
+                Text { text: "HUD"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.hud-visible = !root.hud-visible; } }
+            }
+            Rectangle {
+                width: 170px; background: #ffffff1f; border-radius: 12px;
+                Text { text: "تصدير السجل"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.export-log(); } }
+            }
+            Text {
+                text: root.time-text;
+                color: #f3ead8;
+                font-size: 17px;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Status line (top-right, small smoke pill).
+    Rectangle {
+        x: parent.width - self.width - 16px; y: 16px;
+        width: status-label.preferred-width + 28px;
+        height: 40px;
+        background: #101014b8;
+        border-radius: 20px;
+        status-label := Text {
+            x: 14px; y: 0; height: parent.height;
+            text: root.status-text;
+            color: #f3ead8;
+            font-size: 15px;
+            vertical-alignment: center;
+        }
+    }
+
+    // Splash: black, smoke-E icon, EMBER wordmark. Fades out from Rust.
+    Rectangle {
+        width: parent.width; height: parent.height;
+        background: #050506;
+        opacity: root.splash-visible ? 1 : 0;
+        animate opacity { duration: 700ms; easing: ease-in-out; }
+        visible: self.opacity > 0.01;
+        VerticalLayout {
+            alignment: center;
+            spacing: 18px;
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: root.splash-icon;
+                    width: 220px; height: 220px;
+                }
+            }
+            Text {
+                text: "E M B E R";
+                color: #f3ead8;
+                font-size: 44px;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Phase 0a bench";
+                color: #f5a623;
+                font-size: 17px;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
