@@ -1,0 +1,762 @@
+// EMBER Phase 1 — home (poster-first, focus = background + info strip),
+// title page (basic meta), library grid, minimal settings.
+import { Theme } from "theme.slint";
+import { Strings } from "strings.slint";
+import {
+    CatalogRow, PosterItem, TitleMeta, SeasonGroup, LoadState, TmdbState
+} from "types.slint";
+import {
+    SmokePanel, EmberButton, EmberField, Icon, Chip, PosterCard,
+    RowView, SkeletonRow, StateView
+} from "components.slint";
+
+// Focus info strip: transparent, text over the scrimmed background.
+export component InfoStrip inherits Rectangle {
+    in property <TitleMeta> meta;
+    in property <bool> has-focus: false;
+    callback open-details(string /* item-id */);
+    height: 300px;
+
+    if !root.has-focus: VerticalLayout {
+        x: Theme.page-pad;
+        width: parent.width - Theme.page-pad * 2;
+        alignment: end;
+        spacing: 8px;
+        Text {
+            text: Strings.app-name;
+            color: Theme.text;
+            font-size: 44px;
+            font-weight: 700;
+            letter-spacing: 8px;
+            horizontal-alignment: right;
+        }
+        Text {
+            text: Strings.tagline;
+            color: Theme.text-dim;
+            font-size: 18px;
+            horizontal-alignment: right;
+        }
+    }
+
+    if root.has-focus: VerticalLayout {
+        x: Theme.page-pad;
+        width: min(parent.width - Theme.page-pad * 2, 860px);
+        y: parent.height - self.preferred-height;
+        spacing: 10px;
+        if root.meta.has-logo: HorizontalLayout {
+            alignment: end;
+            Image {
+                source: root.meta.logo;
+                height: 92px;
+                width: min(self.source.width / max(1, self.source.height) * 92px, 460px);
+                image-fit: contain;
+            }
+        }
+        if !root.meta.has-logo: Text {
+            text: root.meta.title;
+            color: Theme.text;
+            font-size: 46px;
+            font-weight: 700;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            if root.meta.in-library: Chip {
+                label: Strings.focus-in-library;
+                tint: Theme.success;
+            }
+            if root.meta.rating-line != "": Chip {
+                label: root.meta.rating-line;
+                tint: Theme.accent;
+            }
+            if root.meta.meta-line != "": Chip { label: root.meta.meta-line; }
+        }
+        if root.meta.overview != "": Rectangle {
+            height: 74px;
+            clip: true;
+            Text {
+                width: parent.width;
+                text: root.meta.overview;
+                color: Theme.text-dim;
+                font-size: 17px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            alignment: end;
+            Text {
+                text: Strings.focus-hint;
+                color: Theme.text-faint;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+            EmberButton {
+                label: Strings.focus-details;
+                primary: true;
+                clicked => { root.open-details(root.meta.id); }
+            }
+        }
+    }
+}
+
+export component HomeScreen inherits Rectangle {
+    in property <[CatalogRow]> rows;
+    in property <LoadState> state: LoadState.ready;
+    in property <string> focused-id;
+    in property <TitleMeta> focused-meta;
+    in property <bool> has-focus: false;
+    in property <image> cycle-a;
+    in property <image> cycle-b;
+    in property <bool> cycle-front-a;
+    in property <bool> cycling;
+    in property <bool> show-tmdb-prompt: false;
+    callback poster-tapped(string, string);
+    callback row-scrolled(string);
+    callback open-details(string);
+    callback retry();
+    callback tmdb-prompt-open();
+    callback tmdb-prompt-dismiss();
+
+    if root.state == LoadState.loading: VerticalLayout {
+        y: parent.height * 42%;
+        spacing: 34px;
+        SkeletonRow { }
+        SkeletonRow { }
+    }
+    if root.state == LoadState.error: StateView {
+        width: parent.width; height: parent.height;
+        state: LoadState.error;
+        title: Strings.state-error-title;
+        body: Strings.state-error-body;
+        retry => { root.retry(); }
+    }
+    if root.state == LoadState.empty: StateView {
+        width: parent.width; height: parent.height;
+        state: LoadState.empty;
+        title: Strings.state-empty-title;
+        body: Strings.state-empty-body;
+    }
+
+    if root.state == LoadState.ready: VerticalLayout {
+        InfoStrip {
+            meta: root.focused-meta;
+            has-focus: root.has-focus;
+            open-details(id) => { root.open-details(id); }
+        }
+        if root.show-tmdb-prompt: HorizontalLayout {
+            padding-left: Theme.page-pad;
+            padding-right: Theme.page-pad;
+            padding-top: 14px;
+            SmokePanel {
+                height: 56px;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 16px;
+                    Rectangle {
+                        width: prompt-dismiss.preferred-width + 20px;
+                        height: 38px;
+                        y: (parent.height - self.height) / 2;
+                        prompt-dismiss := Text {
+                            text: Strings.tmdb-prompt-dismiss;
+                            color: Theme.text-faint;
+                            font-size: 15px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { clicked => { root.tmdb-prompt-dismiss(); } }
+                    }
+                    Rectangle {
+                        width: prompt-action.preferred-width + 28px;
+                        height: 38px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 19px;
+                        background: Theme.accent;
+                        prompt-action := Text {
+                            text: Strings.tmdb-prompt-action;
+                            color: Theme.accent-ink;
+                            font-size: 15px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { clicked => { root.tmdb-prompt-open(); } }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: Strings.tmdb-prompt;
+                        color: Theme.text-dim;
+                        font-size: 15px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+        Flickable {
+            vertical-stretch: 1;
+            content-height: rows-layout.preferred-height;
+            rows-layout := VerticalLayout {
+                padding-top: 18px;
+                padding-bottom: 30px;
+                spacing: 26px;
+                for row in root.rows: RowView {
+                    row-data: row;
+                    focused-id: root.focused-id;
+                    cycle-a: root.cycle-a;
+                    cycle-b: root.cycle-b;
+                    cycle-front-a: root.cycle-front-a;
+                    cycling: root.cycling;
+                    poster-tapped(r, i) => { root.poster-tapped(r, i); }
+                    scrolled(r) => { root.row-scrolled(r); }
+                }
+            }
+        }
+    }
+}
+
+export component TitleScreen inherits Rectangle {
+    in property <TitleMeta> meta;
+    in property <[SeasonGroup]> seasons;
+    in property <LoadState> state: LoadState.ready;
+    callback back();
+    callback retry();
+
+    if root.state == LoadState.loading: StateView {
+        width: parent.width; height: parent.height;
+        state: LoadState.loading;
+        title: Strings.state-loading;
+    }
+    if root.state == LoadState.error: StateView {
+        width: parent.width; height: parent.height;
+        state: LoadState.error;
+        title: Strings.state-error-title;
+        body: Strings.state-error-body;
+        retry => { root.retry(); }
+    }
+
+    if root.state == LoadState.ready: Flickable {
+        width: parent.width; height: parent.height;
+        content-height: page-layout.preferred-height;
+        page-layout := VerticalLayout {
+            padding: Theme.page-pad;
+            spacing: 22px;
+
+            HorizontalLayout {
+                alignment: end;
+                SmokePanel {
+                    width: 52px; height: 52px;
+                    border-radius: 26px;
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "back";
+                        tint: Theme.text;
+                    }
+                    TouchArea { clicked => { root.back(); } }
+                }
+            }
+
+            Rectangle { height: parent.width * 16%; } // artwork breathing room
+
+            if root.meta.has-logo: HorizontalLayout {
+                alignment: end;
+                Image {
+                    source: root.meta.logo;
+                    height: 110px;
+                    width: min(self.source.width / max(1, self.source.height) * 110px, 560px);
+                    image-fit: contain;
+                }
+            }
+            if !root.meta.has-logo: Text {
+                text: root.meta.title;
+                color: Theme.text;
+                font-size: 54px;
+                font-weight: 700;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+            }
+            if root.meta.original-title != "": Text {
+                text: root.meta.original-title;
+                color: Theme.text-faint;
+                font-size: 19px;
+                horizontal-alignment: right;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                if root.meta.in-library: Chip {
+                    label: Strings.focus-in-library;
+                    tint: Theme.success;
+                }
+                if root.meta.genres-line != "": Chip { label: root.meta.genres-line; }
+                if root.meta.rating-line != "": Chip {
+                    label: root.meta.rating-line;
+                    tint: Theme.accent;
+                }
+                if root.meta.meta-line != "": Chip { label: root.meta.meta-line; }
+            }
+            if root.meta.progress >= 0: SmokePanel {
+                height: 64px;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text {
+                        text: root.meta.progress-label;
+                        color: Theme.text-dim;
+                        font-size: 15px;
+                        horizontal-alignment: right;
+                    }
+                    Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #ffffff2b;
+                        Rectangle {
+                            x: parent.width * (1 - clamp(root.meta.progress, 0, 1));
+                            width: parent.width * clamp(root.meta.progress, 0, 1);
+                            height: parent.height;
+                            border-radius: 3px;
+                            background: Theme.accent;
+                        }
+                    }
+                }
+            }
+
+            SmokePanel {
+                height: overview-layout.preferred-height;
+                overview-layout := VerticalLayout {
+                    padding: 22px;
+                    spacing: 10px;
+                    Text {
+                        text: Strings.title-overview;
+                        color: Theme.text;
+                        font-size: 21px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: root.meta.overview != ""
+                            ? root.meta.overview : Strings.title-no-overview;
+                        color: Theme.text-dim;
+                        font-size: 17px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                    if root.meta.cast-line != "": Text {
+                        text: Strings.title-cast + ": " + root.meta.cast-line;
+                        color: Theme.text-faint;
+                        font-size: 15.5px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.seasons.length > 0: Text {
+                text: Strings.title-episodes;
+                color: Theme.text;
+                font-size: 26px;
+                font-weight: 700;
+                horizontal-alignment: right;
+            }
+            for season in root.seasons: VerticalLayout {
+                spacing: 12px;
+                Text {
+                    text: season.title;
+                    color: Theme.accent;
+                    font-size: 20px;
+                    font-weight: 700;
+                    horizontal-alignment: right;
+                }
+                for episode in season.episodes: SmokePanel {
+                    height: 118px;
+                    HorizontalLayout {
+                        padding: 14px;
+                        spacing: 16px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            alignment: center;
+                            Text {
+                                text: episode.number-label + " • " + episode.title;
+                                color: Theme.text;
+                                font-size: 18px;
+                                font-weight: 600;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            if episode.meta-line != "": Text {
+                                text: episode.meta-line;
+                                color: Theme.text-faint;
+                                font-size: 14px;
+                                horizontal-alignment: right;
+                            }
+                            if episode.overview != "": Rectangle {
+                                height: 44px;
+                                clip: true;
+                                Text {
+                                    width: parent.width;
+                                    text: episode.overview;
+                                    color: Theme.text-dim;
+                                    font-size: 15px;
+                                    horizontal-alignment: right;
+                                    wrap: word-wrap;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: 160px; height: 90px;
+                            border-radius: 10px;
+                            background: Theme.smoke-strong;
+                            clip: true;
+                            if episode.has-still: Image {
+                                width: parent.width; height: parent.height;
+                                source: episode.still;
+                                image-fit: cover;
+                            }
+                            if episode.progress >= 0: Rectangle {
+                                y: parent.height - 4px;
+                                width: parent.width; height: 4px;
+                                background: #ffffff33;
+                                Rectangle {
+                                    x: parent.width * (1 - clamp(episode.progress, 0, 1));
+                                    width: parent.width * clamp(episode.progress, 0, 1);
+                                    height: parent.height;
+                                    background: Theme.accent;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component LibraryScreen inherits Rectangle {
+    in property <[PosterItem]> items;
+    in property <LoadState> state: LoadState.ready;
+    in property <string> focused-id;
+    in property <image> cycle-a;
+    in property <image> cycle-b;
+    in property <bool> cycle-front-a;
+    in property <bool> cycling;
+    callback poster-tapped(string);
+    callback retry();
+
+    VerticalLayout {
+        padding: Theme.page-pad;
+        spacing: 20px;
+        Text {
+            text: Strings.library-title;
+            color: Theme.text;
+            font-size: 36px;
+            font-weight: 700;
+            horizontal-alignment: right;
+        }
+        if root.state == LoadState.loading: SkeletonRow { }
+        if root.state == LoadState.empty: StateView {
+            vertical-stretch: 1;
+            state: LoadState.empty;
+            title: Strings.library-empty-title;
+            body: Strings.library-empty-body;
+        }
+        if root.state == LoadState.error: StateView {
+            vertical-stretch: 1;
+            state: LoadState.error;
+            title: Strings.state-error-title;
+            body: Strings.state-error-body;
+            retry => { root.retry(); }
+        }
+        if root.state == LoadState.ready: Flickable {
+            vertical-stretch: 1;
+            property <int> cols: max(2, floor(
+                (self.width + 16px) / (Theme.poster-w + 16px)));
+            property <int> rows-count: ceil(root.items.length / self.cols);
+            content-width: self.cols * (Theme.poster-w + 16px) - 16px;
+            content-height: self.rows-count * (Theme.poster-h + 68px);
+            for item[idx] in root.items: PosterCard {
+                // RTL grid: logical first item at top-right.
+                x: parent.width - (mod(idx, parent.cols) + 1) * Theme.poster-w
+                    - mod(idx, parent.cols) * 16px;
+                y: floor(idx / parent.cols) * (Theme.poster-h + 68px);
+                item: item;
+                focused: item.id == root.focused-id;
+                cycling: item.id == root.focused-id && root.cycling;
+                cycle-a: root.cycle-a;
+                cycle-b: root.cycle-b;
+                cycle-front-a: root.cycle-front-a;
+                tapped => { root.poster-tapped(item.id); }
+            }
+        }
+    }
+}
+
+// Locked toggle row (write-back sync, P2P): visible classification from
+// day one, honestly labelled as a later phase, never silently functional.
+component LockedToggleRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> note;
+    spacing: 16px;
+    Rectangle {
+        width: 56px; height: 32px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 16px;
+        background: #ffffff1a;
+        border-color: Theme.hairline;
+        border-width: 1px;
+        opacity: 0.6;
+        Rectangle { // knob at the off side (left in RTL)
+            x: 4px; y: 4px; width: 24px; height: 24px; border-radius: 12px;
+            background: Theme.text-faint;
+        }
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 3px;
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: 17px;
+            horizontal-alignment: right;
+        }
+        Text {
+            text: root.note;
+            color: Theme.text-faint;
+            font-size: 14px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component SettingsSection inherits SmokePanel {
+    in property <string> title;
+    height: section-layout.preferred-height;
+    section-layout := VerticalLayout {
+        padding: 22px;
+        spacing: 16px;
+        Text {
+            text: root.title;
+            color: Theme.accent;
+            font-size: 19px;
+            font-weight: 700;
+            horizontal-alignment: right;
+        }
+        @children
+    }
+}
+
+export component SettingsScreen inherits Rectangle {
+    in property <string> profile-name;
+    in property <string> sync-status;       // "آخر مزامنة: قبل ٥ دقائق"
+    in property <string> cache-size;        // "١٢٠ ميغابايت"
+    in property <string> version;
+    in property <TmdbState> tmdb-state: TmdbState.none;
+    in property <string> tmdb-masked;       // "••••a1b2" — full key never returns to UI
+    in-out property <string> tmdb-input;
+    callback switch-profile();
+    callback sign-out();
+    callback tmdb-save(string);
+    callback tmdb-remove();
+    callback clear-cache();
+    callback export-log();
+    callback open-bench();
+    callback open-diagnostics();
+    callback play-local();
+    in property <string> account;
+
+    Flickable {
+        width: parent.width; height: parent.height;
+        content-height: page-layout.preferred-height;
+        page-layout := VerticalLayout {
+            padding: Theme.page-pad;
+            spacing: 20px;
+            Text {
+                text: Strings.settings-title;
+                color: Theme.text;
+                font-size: 36px;
+                font-weight: 700;
+                horizontal-alignment: right;
+            }
+
+            SettingsSection {
+                title: Strings.settings-profile;
+                HorizontalLayout {
+                    spacing: 14px;
+                    alignment: end;
+                    EmberButton {
+                        label: Strings.settings-sign-out;
+                        clicked => { root.sign-out(); }
+                    }
+                    EmberButton {
+                        label: Strings.settings-switch-profile;
+                        clicked => { root.switch-profile(); }
+                    }
+                    Text {
+                        text: root.account != "" ? root.profile-name + " • " + root.account : root.profile-name;
+                        color: Theme.text;
+                        font-size: 19px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            SettingsSection {
+                title: Strings.settings-sync;
+                Text {
+                    text: root.sync-status;
+                    color: Theme.text-dim;
+                    font-size: 16px;
+                    horizontal-alignment: right;
+                }
+                Text {
+                    text: Strings.settings-sync-readonly;
+                    color: Theme.text-faint;
+                    font-size: 14.5px;
+                    horizontal-alignment: right;
+                }
+                LockedToggleRow {
+                    label: Strings.settings-writeback;
+                    note: Strings.settings-writeback-locked;
+                }
+                LockedToggleRow {
+                    label: Strings.settings-p2p;
+                    note: Strings.settings-p2p-locked;
+                }
+            }
+
+            SettingsSection {
+                title: Strings.settings-tmdb + " (" + Strings.settings-tmdb-optional + ")";
+                Text {
+                    text: Strings.settings-tmdb-hint;
+                    color: Theme.text-dim;
+                    font-size: 15.5px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+                if root.tmdb-state == TmdbState.valid
+                    || root.tmdb-state == TmdbState.unreachable: HorizontalLayout {
+                    spacing: 14px;
+                    alignment: end;
+                    EmberButton {
+                        label: Strings.settings-tmdb-remove;
+                        clicked => { root.tmdb-remove(); }
+                    }
+                    Chip { label: root.tmdb-masked; }
+                }
+                if root.tmdb-state == TmdbState.none
+                    || root.tmdb-state == TmdbState.invalid
+                    || root.tmdb-state == TmdbState.checking: HorizontalLayout {
+                    spacing: 14px;
+                    EmberButton {
+                        label: root.tmdb-state == TmdbState.checking
+                            ? Strings.settings-tmdb-checking
+                            : Strings.settings-tmdb-save;
+                        primary: true;
+                        busy: root.tmdb-state == TmdbState.checking;
+                        y: 30px;
+                        clicked => { root.tmdb-save(root.tmdb-input); }
+                    }
+                    EmberField {
+                        horizontal-stretch: 1;
+                        label: Strings.settings-tmdb;
+                        placeholder: Strings.settings-tmdb-placeholder;
+                        password: true;
+                        invalid: root.tmdb-state == TmdbState.invalid;
+                        value <=> root.tmdb-input;
+                        accepted => { root.tmdb-save(root.tmdb-input); }
+                    }
+                }
+                Text {
+                    text: root.tmdb-state == TmdbState.valid ? Strings.settings-tmdb-valid
+                        : root.tmdb-state == TmdbState.invalid ? Strings.settings-tmdb-invalid
+                        : root.tmdb-state == TmdbState.unreachable ? Strings.settings-tmdb-unreachable
+                        : root.tmdb-state == TmdbState.checking ? Strings.settings-tmdb-checking
+                        : Strings.settings-tmdb-none;
+                    color: root.tmdb-state == TmdbState.valid ? Theme.success
+                        : root.tmdb-state == TmdbState.invalid ? Theme.danger
+                        : Theme.text-faint;
+                    font-size: 15px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+            }
+
+            SettingsSection {
+                title: Strings.settings-artwork;
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 14px;
+                    Text {
+                        text: Strings.settings-artwork-value;
+                        color: Theme.text-dim;
+                        font-size: 16px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            SettingsSection {
+                title: Strings.settings-cache;
+                HorizontalLayout {
+                    spacing: 14px;
+                    alignment: end;
+                    EmberButton {
+                        label: Strings.settings-cache-clear;
+                        clicked => { root.clear-cache(); }
+                    }
+                    Text {
+                        text: root.cache-size;
+                        color: Theme.text-dim;
+                        font-size: 16px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            SettingsSection {
+                title: Strings.settings-diagnostics;
+                HorizontalLayout {
+                    spacing: 14px;
+                    alignment: end;
+                    EmberButton {
+                        label: Strings.settings-play-local;
+                        clicked => { root.play-local(); }
+                    }
+                    EmberButton {
+                        label: Strings.settings-open-bench;
+                        clicked => { root.open-bench(); }
+                    }
+                    EmberButton {
+                        label: Strings.settings-open-diagnostics;
+                        clicked => { root.open-diagnostics(); }
+                    }
+                    EmberButton {
+                        label: Strings.settings-export-log;
+                        clicked => { root.export-log(); }
+                    }
+                }
+            }
+
+            SettingsSection {
+                title: Strings.settings-about;
+                Text {
+                    text: Strings.app-name + " • " + Strings.settings-version
+                        + " " + root.version;
+                    color: Theme.text-dim;
+                    font-size: 16px;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+    }
+}
