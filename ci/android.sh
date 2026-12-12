@@ -84,6 +84,9 @@ log "APK inspection"
 AAPT2="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS#build-tools;}/aapt2"
 "$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk || true
 unzip -l android/app/build/outputs/apk/release/app-release.apk | grep -E 'lib/|\.dex' || true
+# Native-load forensics: what the Rust cdylib needs at dlopen time.
+READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+"$READELF" -d android/app/src/main/jniLibs/arm64-v8a/libember_bench.so | grep -E 'NEEDED|FLAGS|INIT' || true
 end
 
 ref="${GITHUB_REF_NAME:-local}"
