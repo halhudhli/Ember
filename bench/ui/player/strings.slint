@@ -1,0 +1,113 @@
+// EMBER Phase 1 — all user-visible chrome strings, formal MSA (فصحى).
+// Rust may override any of these at runtime (future i18n); Phase 1 ships
+// Arabic only. Dynamic strings with numbers are formatted in Rust and
+// passed in as data (see ui-spec.md §9) so plural rules stay in one place.
+export global Strings {
+    out property <string> app-name: "EMBER";
+    out property <string> tagline: "سينما بيتك، على طريقتك";
+
+    // Login
+    out property <string> login-title: "تسجيل الدخول";
+    out property <string> login-subtitle: "سجّل الدخول بحسابك للمتابعة من حيث توقفت";
+    out property <string> login-email: "البريد الإلكتروني";
+    out property <string> login-password: "كلمة المرور";
+    out property <string> login-submit: "دخول";
+    out property <string> login-busy: "جارٍ تسجيل الدخول…";
+    out property <string> login-mode-password: "بالبريد وكلمة المرور";
+    out property <string> login-mode-device: "بربط جهاز";
+    out property <string> login-device-hint: "افتح صفحة الربط على هاتفك أو حاسوبك، ثم أدخل الرمز التالي:";
+    out property <string> login-device-waiting: "بانتظار إتمام الربط…";
+    out property <string> login-device-expired: "انتهت صلاحية الرمز";
+    out property <string> login-device-refresh: "رمز جديد";
+    out property <string> login-show-password: "إظهار";
+    out property <string> login-hide-password: "إخفاء";
+    out property <string> login-error-credentials: "البريد الإلكتروني أو كلمة المرور غير صحيحة";
+    out property <string> login-error-network: "تعذّر الاتصال بالخادم. تحقق من الاتصال ثم حاول مجددًا";
+    out property <string> login-error-empty: "أدخل البريد الإلكتروني وكلمة المرور";
+    out property <string> login-server-hint: "إعداد الخادم (مرة واحدة): الصق رابط خادم حسابك ومفتاحه العام، ويُحفظان مشفرين على الجهاز فقط";
+    out property <string> login-server-url: "رابط الخادم";
+    out property <string> login-server-key: "المفتاح العام للخادم";
+    out property <string> login-error-server: "أدخل رابط الخادم ومفتاحه العام أولًا (إعداد مرة واحدة)";
+
+    // Profiles + PIN
+    out property <string> profiles-title: "من يشاهد؟";
+    out property <string> profiles-subtitle: "اختر ملفك الشخصي للمتابعة";
+    out property <string> profiles-kids: "أطفال";
+    out property <string> pin-title: "أدخل رمز PIN";
+    out property <string> pin-subtitle: "هذا الملف محمي برمز PIN";
+    out property <string> pin-error: "رمز PIN غير صحيح، حاول مجددًا";
+    out property <string> pin-cancel: "إلغاء";
+    out property <string> pin-delete: "حذف";
+
+    // Navigation
+    out property <string> nav-home: "الرئيسية";
+    out property <string> nav-library: "المكتبة";
+    out property <string> nav-settings: "الإعدادات";
+    out property <string> nav-back: "رجوع";
+
+    // Home / rows
+    out property <string> row-continue: "أكمل المشاهدة";
+    out property <string> row-library: "مكتبتي";
+    out property <string> focus-details: "التفاصيل";
+    out property <string> focus-in-library: "في المكتبة";
+    out property <string> focus-hint: "انقر مجددًا لفتح صفحة العمل";
+    out property <string> type-movie: "فيلم";
+    out property <string> type-series: "مسلسل";
+
+    // Title page
+    out property <string> title-overview: "نبذة";
+    out property <string> title-cast: "طاقم العمل";
+    out property <string> title-episodes: "الحلقات";
+    out property <string> title-no-overview: "لا تتوفر نبذة لهذا العمل بعد";
+
+    // Library
+    out property <string> library-title: "المكتبة";
+    out property <string> library-empty-title: "مكتبتك فارغة";
+    out property <string> library-empty-body: "الأعمال التي تحفظها ستظهر هنا";
+
+    // Settings
+    out property <string> settings-title: "الإعدادات";
+    out property <string> settings-profile: "الملف الشخصي";
+    out property <string> settings-switch-profile: "تبديل الملف الشخصي";
+    out property <string> settings-sign-out: "تسجيل الخروج";
+    out property <string> settings-sync: "المزامنة";
+    out property <string> settings-sync-readonly: "المزامنة للقراءة فقط في هذه المرحلة";
+    out property <string> settings-writeback: "مزامنة التقدم والمكتبة إلى الحساب";
+    out property <string> settings-writeback-locked: "تُفعَّل في مرحلة لاحقة بعد التحقق من سلامة الكتابة";
+    out property <string> settings-p2p: "مصادر P2P";
+    out property <string> settings-p2p-locked: "محرك P2P يصل في مرحلة لاحقة، وهو مقفّل افتراضيًا";
+    out property <string> settings-artwork: "لغة الصور";
+    out property <string> settings-artwork-value: "العربية أولًا، ثم الإنجليزية";
+    out property <string> settings-tmdb: "مفتاح TMDB";
+    out property <string> settings-tmdb-optional: "اختياري";
+    out property <string> settings-tmdb-hint: "لصور وبيانات أغنى بالعربية، يمكنك إضافة مفتاح TMDB الخاص بك. يعمل التطبيق كاملًا بدونه اعتمادًا على بيانات الإضافات";
+    out property <string> settings-tmdb-placeholder: "الصق المفتاح هنا";
+    out property <string> settings-tmdb-save: "حفظ والتحقق";
+    out property <string> settings-tmdb-remove: "إزالة المفتاح";
+    out property <string> settings-tmdb-checking: "جارٍ التحقق من المفتاح…";
+    out property <string> settings-tmdb-valid: "المفتاح صالح ومحفوظ مشفرًا على الجهاز";
+    out property <string> settings-tmdb-invalid: "المفتاح غير صالح، تحقق منه وحاول مجددًا";
+    out property <string> settings-tmdb-unreachable: "تعذّر التحقق الآن لعدم الاتصال. حُفظ المفتاح وسيُتحقق منه لاحقًا";
+    out property <string> settings-tmdb-none: "لا يوجد مفتاح — تُستخدم بيانات الإضافات";
+    out property <string> tmdb-prompt: "أضف مفتاح TMDB الخاص بك لصور وبيانات أغنى بالعربية — اختياري تمامًا";
+    out property <string> tmdb-prompt-action: "إضافة المفتاح";
+    out property <string> tmdb-prompt-dismiss: "لاحقًا";
+    out property <string> settings-cache: "ذاكرة الصور المؤقتة";
+    out property <string> settings-cache-clear: "مسح الذاكرة المؤقتة";
+    out property <string> settings-diagnostics: "التشخيص";
+    out property <string> settings-export-log: "تصدير سجل الأعطال";
+    out property <string> settings-open-bench: "اختبار التشغيل (Bench)";
+    out property <string> settings-open-diagnostics: "قارئ الأعطال";
+    out property <string> settings-play-local: "تشغيل ملف محلي";
+    out property <string> settings-about: "حول التطبيق";
+    out property <string> settings-version: "الإصدار";
+
+    // States
+    out property <string> state-loading: "جارٍ التحميل…";
+    out property <string> state-error-title: "حدث خطأ";
+    out property <string> state-error-body: "تعذّر تحميل المحتوى. تحقق من الاتصال ثم حاول مجددًا";
+    out property <string> state-empty-title: "لا يوجد محتوى بعد";
+    out property <string> state-empty-body: "ستظهر الصفوف هنا فور توفرها من إضافاتك";
+    out property <string> state-retry: "إعادة المحاولة";
+    out property <string> offline: "غير متصل — تُعرض البيانات المحفوظة";
+}
