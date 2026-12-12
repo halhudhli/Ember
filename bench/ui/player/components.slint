@@ -1,0 +1,517 @@
+// EMBER Phase 1 — shared components. All chrome is transparent smoke;
+// only poster/backdrop artwork is solid.
+import { Theme } from "theme.slint";
+import { Strings } from "strings.slint";
+import { PosterItem, CatalogRow, RowKind, LoadState } from "types.slint";
+
+// Frosted-blur slot: when Rust sets `blur-image` (quarter-resolution blurred
+// copy of the current background, Phase 0c experiment) and `blur-enabled`,
+// panels show the slice of it behind them. Tint-only otherwise. The blurred
+// copy counts inside the two-decoded-backgrounds cap (see ui-spec.md §7).
+export global Chrome {
+    in-out property <image> blur-image;
+    in-out property <bool> blur-enabled: false;
+}
+
+export component SmokePanel inherits Rectangle {
+    in property <color> tint: Theme.smoke;
+    background: root.tint;
+    border-color: Theme.hairline;
+    border-width: 1px;
+    border-radius: Theme.radius-panel;
+    clip: true;
+    if Chrome.blur-enabled: Image {
+        x: -root.absolute-position.x;
+        y: -root.absolute-position.y;
+        width: 100%;
+        height: 100%;
+        source: Chrome.blur-image;
+        image-fit: fill;
+        opacity: 0.55;
+    }
+}
+
+// Minimal line icons drawn as paths (no icon font, no emoji).
+export component Icon inherits Rectangle {
+    in property <string> name;
+    in property <color> tint: Theme.text;
+    width: 26px;
+    height: 26px;
+    if root.name == "home": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 11 L12 4 L20 11 L20 20 L14.5 20 L14.5 14 L9.5 14 L9.5 20 L4 20 Z";
+        fill: root.tint;
+    }
+    if root.name == "library": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M6 3 L18 3 L18 21 L12 16.2 L6 21 Z";
+        fill: root.tint;
+    }
+    if root.name == "settings": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 7 L20 7 M4 12 L20 12 M4 17 L20 17";
+        stroke: root.tint; stroke-width: 2px;
+    }
+    if root.name == "settings": Rectangle {
+        x: parent.width * 62%; y: parent.height * 7 / 24 - 4px;
+        width: 8px; height: 8px; border-radius: 4px; background: root.tint;
+    }
+    if root.name == "settings": Rectangle {
+        x: parent.width * 30%; y: parent.height * 12 / 24 - 4px;
+        width: 8px; height: 8px; border-radius: 4px; background: root.tint;
+    }
+    if root.name == "settings": Rectangle {
+        x: parent.width * 52%; y: parent.height * 17 / 24 - 4px;
+        width: 8px; height: 8px; border-radius: 4px; background: root.tint;
+    }
+    if root.name == "back": Path { // RTL: back points right
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M9 4.5 L16.5 12 L9 19.5";
+        stroke: root.tint; stroke-width: 2.4px;
+    }
+    if root.name == "play": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M8 5 L19 12 L8 19 Z";
+        fill: root.tint;
+    }
+    if root.name == "lock": Rectangle {
+        x: parent.width * 22%; y: parent.height * 45%;
+        width: parent.width * 56%; height: parent.height * 42%;
+        border-radius: 3px; background: root.tint;
+    }
+    if root.name == "lock": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M8 11 L8 8 A4 4 0 0 1 16 8 L16 11";
+        stroke: root.tint; stroke-width: 2.2px;
+    }
+    if root.name == "check": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M4.5 12.5 L9.5 17.5 L19.5 6.5";
+        stroke: root.tint; stroke-width: 2.6px;
+    }
+    if root.name == "close": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M6 6 L18 18 M18 6 L6 18";
+        stroke: root.tint; stroke-width: 2.4px;
+    }
+    if root.name == "alert": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 4 L21 20 L3 20 Z";
+        stroke: root.tint; stroke-width: 2px;
+    }
+    if root.name == "refresh": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M20 12 A8 8 0 1 1 17.5 6.2 M20.5 3.5 L20.5 8 L16 8";
+        stroke: root.tint; stroke-width: 2.2px;
+    }
+    if root.name == "delete": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M9 5 L21 5 L21 19 L9 19 L3 12 Z M12 9.5 L17 14.5 M17 9.5 L12 14.5";
+        stroke: root.tint; stroke-width: 2px;
+    }
+}
+
+export component EmberButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <bool> busy: false;
+    callback clicked();
+    height: 52px;
+    min-width: 150px;
+    border-radius: 14px;
+    background: !root.enabled ? #ffffff14
+        : root.primary ? Theme.accent : Theme.smoke-soft;
+    border-color: root.primary ? transparent : Theme.hairline;
+    border-width: 1px;
+    opacity: root.enabled ? 1 : 0.55;
+    animate background { duration: Theme.fade-fast; }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding-left: 22px;
+        padding-right: 22px;
+        if root.busy: Path {
+            width: 18px; height: 18px; y: (parent.height - self.height) / 2;
+            viewbox-width: 24; viewbox-height: 24;
+            commands: "M20 12 A8 8 0 1 1 12 4";
+            stroke: root.primary ? Theme.accent-ink : Theme.accent;
+            stroke-width: 3px;
+            transform-rotation: mod(animation-tick() / 2ms, 360) * 1deg;
+        }
+        Text {
+            text: root.label;
+            color: root.primary ? Theme.accent-ink : Theme.text;
+            font-size: 18px;
+            font-weight: root.primary ? 700 : 500;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea {
+        enabled: root.enabled && !root.busy;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <color> tint: Theme.text;
+    height: 30px;
+    width: label-text.preferred-width + 24px;
+    border-radius: Theme.radius-chip;
+    background: Theme.smoke-soft;
+    border-color: Theme.hairline;
+    border-width: 1px;
+    label-text := Text {
+        text: root.label;
+        color: root.tint;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Smoke text field. Password masking is native; the show/hide affordance is
+// a text button so it reads correctly in Arabic.
+export component EmberField inherits Rectangle {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> password: false;
+    in property <bool> invalid: false;
+    in-out property <string> value;
+    in-out property <bool> revealed: false;
+    callback accepted();
+    callback edited(string);
+    height: 78px;
+    VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: root.label;
+            color: Theme.text-dim;
+            font-size: 15px;
+            horizontal-alignment: right;
+        }
+        Rectangle {
+            height: 52px;
+            border-radius: 14px;
+            background: Theme.smoke-soft;
+            border-width: 1.5px;
+            border-color: root.invalid ? Theme.danger
+                : input.has-focus ? Theme.accent : Theme.hairline;
+            animate border-color { duration: Theme.fade-fast; }
+            if root.value == "": Text {
+                x: 16px; width: parent.width - 32px; height: parent.height;
+                text: root.placeholder;
+                color: Theme.text-faint;
+                font-size: 17px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            input := TextInput {
+                x: 16px; width: parent.width - (root.password ? 92px : 32px);
+                height: parent.height;
+                text <=> root.value;
+                color: Theme.text;
+                font-size: 18px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                input-type: root.password && !root.revealed
+                    ? InputType.password : InputType.text;
+                accepted => { root.accepted(); }
+                edited => { root.edited(self.text); }
+            }
+            if root.password: Rectangle {
+                x: 8px; y: 6px; width: 68px; height: parent.height - 12px;
+                border-radius: 10px;
+                background: #ffffff14;
+                Text {
+                    text: root.revealed ? Strings.login-hide-password
+                                         : Strings.login-show-password;
+                    color: Theme.text-dim;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea { clicked => { root.revealed = !root.revealed; } }
+            }
+        }
+    }
+}
+
+// One poster (2:3) or backdrop (16:9, continue-watching) card.
+// Focused card crossfades between alternate posters of the same title
+// (layers A/B driven by Rust); the full-screen background never cycles.
+export component PosterCard inherits Rectangle {
+    in property <PosterItem> item;
+    in property <bool> wide: false;
+    in property <bool> focused: false;
+    in property <image> cycle-a;
+    in property <image> cycle-b;
+    in property <bool> cycle-front-a: true;
+    in property <bool> cycling: false;
+    callback tapped();
+    width: root.wide ? Theme.backdrop-card-w : Theme.poster-w;
+    height: (root.wide ? Theme.backdrop-card-h : Theme.poster-h) + 52px;
+
+    card := Rectangle {
+        y: root.focused ? 0px : 6px;
+        width: parent.width;
+        height: root.wide ? Theme.backdrop-card-h : Theme.poster-h;
+        border-radius: Theme.radius-card;
+        background: Theme.smoke-strong;
+        border-width: root.focused ? 3px : 1px;
+        border-color: root.focused ? Theme.accent : Theme.hairline;
+        clip: true;
+        drop-shadow-blur: root.focused ? 26px : 10px;
+        drop-shadow-color: root.focused ? #f5a62366 : #00000080;
+        drop-shadow-offset-y: 6px;
+        animate y, border-color, drop-shadow-blur { duration: Theme.fade-fast; easing: ease-out; }
+
+        if root.item.has-poster: Image {
+            width: parent.width; height: parent.height;
+            source: root.item.poster;
+            image-fit: cover;
+        }
+        if root.focused && root.cycling: Image {
+            width: parent.width; height: parent.height;
+            source: root.cycle-a;
+            image-fit: cover;
+            opacity: root.cycle-front-a ? 1 : 0;
+            animate opacity { duration: 600ms; easing: ease-in-out; }
+        }
+        if root.focused && root.cycling: Image {
+            width: parent.width; height: parent.height;
+            source: root.cycle-b;
+            image-fit: cover;
+            opacity: root.cycle-front-a ? 0 : 1;
+            animate opacity { duration: 600ms; easing: ease-in-out; }
+        }
+        if !root.item.has-poster: Rectangle {
+            width: parent.width; height: parent.height;
+            background: @linear-gradient(160deg, #2a2016 0%, #101014 70%);
+            VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                padding: 14px;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 10px; height: 10px; border-radius: 5px;
+                        background: Theme.accent;
+                    }
+                }
+                Text {
+                    text: root.item.title;
+                    color: Theme.text;
+                    font-size: 19px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        // In-library badge, top-start (right in RTL)
+        if root.item.in-library: Rectangle {
+            x: parent.width - self.width - 8px; y: 8px;
+            width: 30px; height: 30px; border-radius: 15px;
+            background: Theme.smoke-strong;
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 17px; height: 17px;
+                name: "check";
+                tint: Theme.accent;
+            }
+        }
+        // Continue-watching progress
+        if root.item.progress >= 0: Rectangle {
+            y: parent.height - 5px; width: parent.width; height: 5px;
+            background: #ffffff33;
+            Rectangle {
+                x: parent.width * (1 - clamp(root.item.progress, 0, 1));
+                width: parent.width * clamp(root.item.progress, 0, 1);
+                height: parent.height;
+                background: Theme.accent;
+            }
+        }
+        TouchArea { clicked => { root.tapped(); } }
+    }
+
+    VerticalLayout {
+        y: card.y + card.height + 8px;
+        width: parent.width;
+        spacing: 2px;
+        Text {
+            text: root.item.title;
+            color: root.focused ? Theme.accent : Theme.text;
+            font-size: 16px;
+            font-weight: root.focused ? 700 : 500;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.progress-label != "" ? root.item.progress-label
+                : root.item.rating != "" && root.item.year != ""
+                    ? root.item.year + " • ★ " + root.item.rating
+                : root.item.year + root.item.rating;
+            color: Theme.text-dim;
+            font-size: 13.5px;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+    }
+}
+
+// A horizontal catalog row. Slint 1.19 has no layout-direction, so RTL is
+// explicit: logical item 0 sits at the right edge of the scroll content,
+// later items extend left, and the Flickable starts scrolled to the right
+// end. Model order stays logical; only x positions are mirrored.
+// Rust is notified on scroll to pause poster cycling / cancel decodes.
+export component RowView inherits VerticalLayout {
+    in property <CatalogRow> row-data;
+    in property <string> focused-id;
+    in property <image> cycle-a;
+    in property <image> cycle-b;
+    in property <bool> cycle-front-a;
+    in property <bool> cycling;
+    callback poster-tapped(string /* row-id */, string /* item-id */);
+    callback scrolled(string /* row-id */);
+    spacing: 10px;
+
+    property <bool> wide: root.row-data.kind == RowKind.continue-watching;
+    property <length> item-w: root.wide ? Theme.backdrop-card-w : Theme.poster-w;
+    property <length> content-w: Theme.page-pad * 2
+        + root.row-data.items.length * root.item-w
+        + max(0, root.row-data.items.length - 1) * 16px;
+
+    Rectangle {
+        height: 32px;
+        horizontal-stretch: 1;
+        Text {
+            x: Theme.page-pad;
+            width: parent.width - Theme.page-pad * 2;
+            text: root.row-data.title;
+            color: Theme.text;
+            font-size: 23px;
+            font-weight: 700;
+            horizontal-alignment: right;
+        }
+    }
+    flick := Flickable {
+        height: (root.wide ? Theme.backdrop-card-h : Theme.poster-h) + 64px;
+        content-width: root.content-w;
+        content-height: self.height;
+        interactive: true;
+        // Rows are instantiated only once data is ready (loading state
+        // shows skeletons), so init sees the final content width.
+        init => {
+            self.content-x = min(0px, self.width - root.content-w);
+        }
+        changed content-x => { root.scrolled(root.row-data.id); }
+        for item[idx] in root.row-data.items: PosterCard {
+            x: root.content-w - Theme.page-pad - (idx + 1) * root.item-w - idx * 16px;
+            y: 0;
+            item: item;
+            wide: root.wide;
+            focused: item.id == root.focused-id;
+            cycling: item.id == root.focused-id && root.cycling;
+            cycle-a: root.cycle-a;
+            cycle-b: root.cycle-b;
+            cycle-front-a: root.cycle-front-a;
+            tapped => { root.poster-tapped(root.row-data.id, item.id); }
+        }
+    }
+}
+
+// Loading skeleton row (pulsing smoke cards, same geometry as real rows so
+// content arrival causes no layout shift).
+export component SkeletonRow inherits VerticalLayout {
+    spacing: 14px;
+    Rectangle {
+        x: parent.width - Theme.page-pad - 220px;
+        width: 220px; height: 26px; border-radius: 8px;
+        background: #ffffff1a;
+        opacity: 0.55 + 0.35 * sin(animation-tick() / 320ms * 1rad);
+    }
+    HorizontalLayout {
+        padding-left: Theme.page-pad;
+        padding-right: Theme.page-pad;
+        spacing: 16px;
+        alignment: end; // RTL: skeleton cards hug the right edge
+        for i in 8: Rectangle {
+            width: Theme.poster-w; height: Theme.poster-h;
+            border-radius: Theme.radius-card;
+            background: #ffffff14;
+            border-color: Theme.hairline;
+            border-width: 1px;
+            opacity: 0.55 + 0.35 * sin((animation-tick() / 320ms + i * 0.35) * 1rad);
+        }
+    }
+}
+
+// Full-area loading / empty / error state.
+export component StateView inherits Rectangle {
+    in property <LoadState> state;
+    in property <string> title;
+    in property <string> body;
+    callback retry();
+    VerticalLayout {
+        alignment: center;
+        spacing: 16px;
+        HorizontalLayout {
+            alignment: center;
+            if root.state == LoadState.loading: Path {
+                width: 54px; height: 54px;
+                viewbox-width: 24; viewbox-height: 24;
+                commands: "M20 12 A8 8 0 1 1 12 4";
+                stroke: Theme.accent;
+                stroke-width: 2.5px;
+                transform-rotation: mod(animation-tick() / 2.2ms, 360) * 1deg;
+            }
+            if root.state == LoadState.error: Icon {
+                width: 54px; height: 54px;
+                name: "alert";
+                tint: Theme.danger;
+            }
+            if root.state == LoadState.empty: Rectangle {
+                width: 14px; height: 14px; border-radius: 7px;
+                background: Theme.accent;
+                opacity: 0.5 + 0.4 * sin(animation-tick() / 500ms * 1rad);
+            }
+        }
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: 26px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.body != "": Text {
+            text: root.body;
+            color: Theme.text-dim;
+            font-size: 17px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.state == LoadState.error: HorizontalLayout {
+            alignment: center;
+            EmberButton {
+                label: Strings.state-retry;
+                primary: true;
+                clicked => { root.retry(); }
+            }
+        }
+    }
+}
