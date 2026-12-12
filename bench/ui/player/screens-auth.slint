@@ -1,0 +1,482 @@
+// EMBER Phase 1 — login (EMBER-branded; account provider stays under the
+// hood and is never named in UI), profile picker, PIN pad.
+import { Theme } from "theme.slint";
+import { Strings } from "strings.slint";
+import { ProfileItem, LoginMode } from "types.slint";
+import { SmokePanel, EmberButton, EmberField, Icon, Chip } from "components.slint";
+
+// Rising smoke ribbon + ember glow backdrop for auth screens (drawn, no
+// image asset): layered translucent ribbons over deep charcoal.
+export component AuthBackdrop inherits Rectangle {
+    background: Theme.bg-deep;
+    Rectangle {
+        x: parent.width * 18%; y: parent.height * 55%;
+        width: parent.width * 64%; height: parent.height * 60%;
+        background: @radial-gradient(circle, #f5a62338 0%, transparent 68%);
+    }
+    for i in 5: Path {
+        x: parent.width * (38% + i * 6%);
+        y: parent.height * 8%;
+        width: 90px + i * 26px;
+        height: parent.height * 84%;
+        viewbox-width: 100; viewbox-height: 600;
+        commands: "M50 600 C20 470 82 400 50 300 C20 205 80 140 50 0";
+        stroke: #f3ead8;
+        stroke-width: 16px + i * 7px;
+        opacity: 0.05 + 0.012 * i;
+    }
+    Rectangle { // bottom scrim for legibility
+        y: parent.height * 55%; width: parent.width; height: parent.height * 45%;
+        background: @linear-gradient(180deg, transparent 0%, #050506d9 100%);
+    }
+}
+
+export component BrandMark inherits VerticalLayout {
+    in property <bool> compact: false;
+    spacing: 8px;
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: root.compact ? 16px : 22px;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: @radial-gradient(circle, #ffd98a 0%, Theme.accent 55%, #b85c0e 100%);
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #f5a623aa;
+        }
+    }
+    Text {
+        text: Strings.app-name;
+        color: Theme.text;
+        font-size: root.compact ? 30px : 46px;
+        font-weight: 700;
+        letter-spacing: 10px;
+        horizontal-alignment: center;
+    }
+    if !root.compact: Text {
+        text: Strings.tagline;
+        color: Theme.text-dim;
+        font-size: 17px;
+        horizontal-alignment: center;
+    }
+}
+
+export component LoginScreen inherits Rectangle {
+    in-out property <LoginMode> mode: LoginMode.password;
+    in-out property <string> email;
+    in-out property <string> password;
+    in-out property <string> server-url;
+    in-out property <string> server-key;
+    in property <bool> server-configured: false;
+    in property <bool> busy: false;
+    in property <string> error-text;
+    in property <string> device-code;
+    in property <image> device-qr;
+    in property <bool> has-device-qr: false;
+    in property <bool> device-expired: false;
+    callback submit(string /* email */, string /* password */);
+    callback mode-changed(LoginMode);
+    callback refresh-device-code();
+
+    AuthBackdrop { width: parent.width; height: parent.height; }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 26px;
+        BrandMark { }
+        HorizontalLayout {
+            alignment: center;
+            SmokePanel {
+                width: min(560px, root.width - 64px);
+                height: panel-layout.preferred-height;
+                tint: Theme.smoke-strong;
+                panel-layout := VerticalLayout {
+                    padding: 30px;
+                    spacing: 18px;
+                    Text {
+                        text: Strings.login-title;
+                        color: Theme.text;
+                        font-size: 28px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: Strings.login-subtitle;
+                        color: Theme.text-dim;
+                        font-size: 16px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                    // Mode segmented control (RTL: password first, at right)
+                    Rectangle {
+                        height: 48px;
+                        border-radius: 14px;
+                        background: #ffffff10;
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 4px;
+                            // RTL: password tab first at the right
+                            for tab in [
+                                { mode: LoginMode.device-code, label: Strings.login-mode-device },
+                                { mode: LoginMode.password, label: Strings.login-mode-password },
+                            ]: Rectangle {
+                                border-radius: 11px;
+                                background: root.mode == tab.mode ? Theme.accent : transparent;
+                                animate background { duration: Theme.fade-fast; }
+                                Text {
+                                    text: tab.label;
+                                    color: root.mode == tab.mode ? Theme.accent-ink : Theme.text-dim;
+                                    font-size: 16px;
+                                    font-weight: root.mode == tab.mode ? 700 : 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    clicked => {
+                                        root.mode = tab.mode;
+                                        root.mode-changed(tab.mode);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.error-text != "": Rectangle {
+                        height: error-label.preferred-height + 24px;
+                        border-radius: 12px;
+                        background: #ff6b5e1f;
+                        border-color: #ff6b5e66;
+                        border-width: 1px;
+                        error-label := Text {
+                            x: 16px; y: 12px; width: parent.width - 32px;
+                            text: root.error-text;
+                            color: Theme.danger;
+                            font-size: 16px;
+                            horizontal-alignment: right;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.mode == LoginMode.password: VerticalLayout {
+                        spacing: 16px;
+                        EmberField {
+                            label: Strings.login-email;
+                            placeholder: "name@example.com";
+                            value <=> root.email;
+                        }
+                        EmberField {
+                            label: Strings.login-password;
+                            placeholder: "••••••••";
+                            password: true;
+                            value <=> root.password;
+                            accepted => { root.submit(root.email, root.password); }
+                        }
+                        if !root.server-configured: VerticalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: Strings.login-server-hint;
+                                color: Theme.accent;
+                                font-size: 15px;
+                                horizontal-alignment: right;
+                                wrap: word-wrap;
+                            }
+                            EmberField {
+                                label: Strings.login-server-url;
+                                placeholder: "https://…";
+                                value <=> root.server-url;
+                            }
+                            EmberField {
+                                label: Strings.login-server-key;
+                                placeholder: "••••••••";
+                                password: true;
+                                value <=> root.server-key;
+                            }
+                        }
+                        EmberButton {
+                            label: root.busy ? Strings.login-busy : Strings.login-submit;
+                            primary: true;
+                            busy: root.busy;
+                            height: 56px;
+                            clicked => { root.submit(root.email, root.password); }
+                        }
+                    }
+
+                    if root.mode == LoginMode.device-code: VerticalLayout {
+                        spacing: 16px;
+                        Text {
+                            text: Strings.login-device-hint;
+                            color: Theme.text-dim;
+                            font-size: 16px;
+                            horizontal-alignment: right;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            alignment: center;
+                            if root.has-device-qr: Rectangle {
+                                width: 150px; height: 150px;
+                                border-radius: 14px;
+                                background: #ffffff;
+                                clip: true;
+                                Image {
+                                    x: 8px; y: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height - 16px;
+                                    source: root.device-qr;
+                                    image-fit: contain;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                Text {
+                                    text: root.device-code;
+                                    color: Theme.text;
+                                    font-size: 44px;
+                                    font-weight: 700;
+                                    letter-spacing: 8px;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.device-expired
+                                        ? Strings.login-device-expired
+                                        : Strings.login-device-waiting;
+                                    color: root.device-expired ? Theme.danger : Theme.text-dim;
+                                    font-size: 16px;
+                                    horizontal-alignment: center;
+                                }
+                                if root.device-expired: EmberButton {
+                                    label: Strings.login-device-refresh;
+                                    clicked => { root.refresh-device-code(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ProfilesScreen inherits Rectangle {
+    in property <[ProfileItem]> profiles;
+    callback profile-selected(string /* profile-id */);
+
+    AuthBackdrop { width: parent.width; height: parent.height; }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 40px;
+        BrandMark { compact: true; }
+        VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: Strings.profiles-title;
+                color: Theme.text;
+                font-size: 38px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: Strings.profiles-subtitle;
+                color: Theme.text-dim;
+                font-size: 17px;
+                horizontal-alignment: center;
+            }
+        }
+        flick := Flickable {
+            height: 220px;
+            property <length> content-w: Theme.page-pad * 2
+                + root.profiles.length * 150px
+                + max(0, root.profiles.length - 1) * 36px;
+            content-width: max(self.width, self.content-w);
+            content-height: self.height;
+            init => {
+                self.content-x = min(0px, self.width - self.content-w);
+            }
+            for profile[idx] in root.profiles: VerticalLayout {
+                x: flick.content-w - Theme.page-pad - (idx + 1) * 150px - idx * 36px
+                    + max(0px, (flick.width - flick.content-w) / 2);
+                y: 0;
+                    width: 150px;
+                    spacing: 12px;
+                    Rectangle {
+                        width: 132px; height: 132px;
+                        x: (parent.width - self.width) / 2;
+                        border-radius: 66px;
+                        background: profile.color;
+                        border-width: 2px;
+                        border-color: Theme.hairline;
+                        clip: true;
+                        if profile.has-avatar: Image {
+                            width: parent.width; height: parent.height;
+                            source: profile.avatar;
+                            image-fit: cover;
+                        }
+                        if !profile.has-avatar: Text {
+                            text: profile.initial;
+                            color: Theme.text;
+                            font-size: 56px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if profile.has-pin: Rectangle {
+                            x: parent.width - 40px; y: parent.height - 40px;
+                            width: 38px; height: 38px; border-radius: 19px;
+                            background: Theme.smoke-strong;
+                            border-color: Theme.hairline;
+                            border-width: 1px;
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 19px; height: 19px;
+                                name: "lock";
+                                tint: Theme.accent;
+                            }
+                        }
+                        TouchArea { clicked => { root.profile-selected(profile.id); } }
+                    }
+                    Text {
+                        text: profile.name;
+                        color: Theme.text;
+                        font-size: 19px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    if profile.is-kids: HorizontalLayout {
+                        alignment: center;
+                        Chip { label: Strings.profiles-kids; tint: Theme.accent; }
+                    }
+                }
+        }
+    }
+}
+
+// PIN pad overlay. Rust owns verification; the entered PIN is handed over
+// once via `submitted` and never stored in UI state beyond the dots count.
+export component PinPad inherits Rectangle {
+    in property <string> profile-name;
+    in property <int> pin-length: 4;
+    in property <int> entered: 0;        // dots filled, set by Rust
+    in property <int> error-count: 0;    // increment to shake + show error
+    in property <bool> busy: false;
+    in property <string> error-text;
+    callback digit(string);
+    callback backspace();
+    callback cancelled();
+
+    background: Theme.scrim;
+    property <bool> shaking: false;
+    property <int> shake-phase: 0;
+    property <[length]> shake-offsets: [0px, -14px, 14px, -9px, 9px, -4px, 0px];
+    changed error-count => {
+        if (root.error-count > 0) {
+            root.shaking = true;
+            root.shake-phase = 0;
+        }
+    }
+    Timer {
+        interval: 45ms;
+        running: root.shaking;
+        triggered => {
+            root.shake-phase += 1;
+            if (root.shake-phase >= 6) {
+                root.shaking = false;
+                root.shake-phase = 0;
+            }
+        }
+    }
+
+    TouchArea { } // swallow touches behind the pad
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            SmokePanel {
+                width: 380px;
+                height: pin-layout.preferred-height;
+                tint: Theme.smoke-strong;
+                x: root.shake-offsets[root.shake-phase];
+                pin-layout := VerticalLayout {
+                    padding: 28px;
+                    spacing: 18px;
+                    Text {
+                        text: Strings.pin-title;
+                        color: Theme.text;
+                        font-size: 26px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.profile-name + " • " + Strings.pin-subtitle;
+                        color: Theme.text-dim;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 16px;
+                        for i in root.pin-length: Rectangle {
+                            width: 18px; height: 18px; border-radius: 9px;
+                            background: i < root.entered
+                                ? (root.error-count > 0 && root.entered == 0
+                                    ? Theme.danger : Theme.accent)
+                                : transparent;
+                            border-width: 2px;
+                            border-color: i < root.entered ? Theme.accent : Theme.text-faint;
+                            animate background { duration: Theme.fade-fast; }
+                        }
+                    }
+                    if root.error-count > 0 && root.entered == 0: Text {
+                        text: root.error-text != "" ? root.error-text : Strings.pin-error;
+                        color: Theme.danger;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                    }
+                    // Keypad: standard phone layout, digits stay LTR.
+                    GridLayout {
+                        spacing: 12px;
+                        for key[idx] in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"]:
+                        Rectangle {
+                            row: floor(idx / 3);
+                            col: mod(idx, 3);
+                            height: 64px;
+                            border-radius: 16px;
+                            background: key == "" ? transparent : #ffffff10;
+                            border-color: key == "" ? transparent : Theme.hairline;
+                            border-width: 1px;
+                            if key != "" && key != "del": Text {
+                                text: key;
+                                color: Theme.text;
+                                font-size: 26px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            if key == "del": Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 28px; height: 28px;
+                                name: "delete";
+                                tint: Theme.text-dim;
+                            }
+                            if key != "": TouchArea {
+                                enabled: !root.busy;
+                                clicked => {
+                                    if (key == "del") { root.backspace(); }
+                                    else { root.digit(key); }
+                                }
+                            }
+                        }
+                    }
+                    EmberButton {
+                        label: Strings.pin-cancel;
+                        clicked => { root.cancelled(); }
+                    }
+                }
+            }
+        }
+    }
+}
