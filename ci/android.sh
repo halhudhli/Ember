@@ -78,6 +78,12 @@ log "Assemble APK"
 (cd android && gradle :app:assembleRelease --stacktrace --no-daemon)
 end
 
+log "APK inspection"
+AAPT2="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS#build-tools;}/aapt2"
+"$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk || true
+unzip -l android/app/build/outputs/apk/release/app-release.apk | grep -E 'lib/|\.dex' || true
+end
+
 ref="${GITHUB_REF_NAME:-local}"
 mkdir -p dist
 apk="dist/ember-bench-${ref//\//-}.apk"
