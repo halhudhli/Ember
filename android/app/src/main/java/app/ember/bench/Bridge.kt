@@ -8,17 +8,17 @@ import java.lang.ref.WeakReference
  * externals implemented in bench/src/bridge.rs.
  */
 object Bridge {
-    private var activityRef: WeakReference<BenchActivity>? = null
+    private var activityRef: WeakReference<BenchGameActivity>? = null
 
-    fun attach(activity: BenchActivity) {
+    fun attach(activity: BenchGameActivity) {
         activityRef = WeakReference(activity)
     }
 
-    fun detach(activity: BenchActivity) {
+    fun detach(activity: BenchGameActivity) {
         if (activityRef?.get() === activity) activityRef = null
     }
 
-    private fun activity(): BenchActivity? = activityRef?.get()
+    private fun activity(): BenchGameActivity? = activityRef?.get()
 
     @JvmStatic
     fun pickVideo() {
