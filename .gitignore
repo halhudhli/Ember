@@ -1,0 +1,33 @@
+# Rust
+target/
+bench/target/
+Cargo.lock.orig
+
+# Android / Gradle
+.gradle/
+android/.gradle/
+android/app/build/
+android/build/
+local.properties
+*.keystore
+*.jks
+
+# Native libs staged by scripts/build-rust.sh
+android/app/src/main/jniLibs/
+
+# Secrets / local config
+.env
+*.env
+secrets.*
+local.*
+
+# OS / editor
+.DS_Store
+.idea/
+*.iml
+
+# Binary assets stored as .b64 in repo; decoded by scripts/decode-assets.sh
+bench/assets/IBMPlexSansArabic.ttf
+bench/assets/ember-icon-256.png
+bench/assets/ember-icon-256.rgba
+android/app/src/main/res/drawable/ic_launcher_foreground.png
