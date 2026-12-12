@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Whole Android CI pipeline. Called by .github/workflows/android.yml (which stays fixed).
-# Change versions in ci/versions.env and steps here.
+# Change versions in ci/versions.conf and steps here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC1091
-source ci/versions.env
+source ci/versions.conf
 
 log() { echo "::group::$*"; }
 end() { echo "::endgroup::"; }

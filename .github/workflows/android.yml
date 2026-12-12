@@ -1,6 +1,6 @@
 # Thin, stable CI entry point. Keep this file unchanged.
 #
-# Every build step lives in ci/android.sh and every version in ci/versions.env,
+# Every build step lives in ci/android.sh and every version in ci/versions.conf,
 # so the build can change (SDK, NDK, Rust, Gradle, release rules, new secrets)
 # without editing this workflow — GitHub only lets integrations with the
 # "Workflows" permission touch files under .github/workflows/.
@@ -37,7 +37,7 @@ jobs:
             ~/.gradle/wrapper
             ~/ci-tools
             **/target
-          key: ci-${{ runner.os }}-${{ hashFiles('ci/versions.env', '**/Cargo.lock', '**/*.gradle.kts') }}
+          key: ci-${{ runner.os }}-${{ hashFiles('ci/**', '**/Cargo.lock', '**/*.gradle.kts') }}
           restore-keys: ci-${{ runner.os }}-
 
       - name: Build and publish (ci/android.sh)
