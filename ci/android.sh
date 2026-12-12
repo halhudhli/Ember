@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Whole Android CI pipeline. Called by .github/workflows/android.yml (which stays fixed).
+# Change versions in ci/versions.env and steps here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck disable=SC1091
+source ci/versions.env
+
+log() { echo "::group::$*"; }
+end() { echo "::endgroup::"; }
+
+# ---- Secrets: export every repository secret as an environment variable (values masked by Actions).
+if [[ -n "${CI_SECRETS_JSON:-}" && "${CI_SECRETS_JSON}" != "null" ]]; then
+  while IFS= read -r name; do
+    [[ "$name" == "github_token" || "$name" == "GITHUB_TOKEN" ]] && continue
+    value="$(jq -r --arg k "$name" '.[$k]' <<<"$CI_SECRETS_JSON")"
+    echo "::add-mask::$value"
+    export "$name=$value"
+  done < <(jq -r 'keys[]' <<<"$CI_SECRETS_JSON")
+fi
+unset CI_SECRETS_JSON
+
+log "Secret and fixture scan"
+python3 scripts/scan_secrets.py
+end
+
+log "JDK $JDK_VERSION"
+jdk_var="JAVA_HOME_${JDK_VERSION}_X64"
+export JAVA_HOME="${!jdk_var:?JDK $JDK_VERSION is not preinstalled on this runner}"
+export PATH="$JAVA_HOME/bin:$PATH"
+java -version
+end
+
+log "Android SDK packages"
+export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?no Android SDK on runner}}"
+SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+yes | "$SDKMANAGER" --licenses >/dev/null || true
+"$SDKMANAGER" --install "$ANDROID_PLATFORM" "$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK_VERSION"
+export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+end
+
+log "Rust"
+for t in $RUST_TARGETS; do rustup target add "$t"; done
+rustc --version
+end
+
+log "Gradle $GRADLE_VERSION"
+GRADLE_HOME="$HOME/ci-tools/gradle-$GRADLE_VERSION"
+if [[ ! -x "$GRADLE_HOME/bin/gradle" ]]; then
+  mkdir -p "$HOME/ci-tools"
+  curl -fsSL -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+  unzip -q -o /tmp/gradle.zip -d "$HOME/ci-tools"
+fi
+export PATH="$GRADLE_HOME/bin:$PATH"
+gradle --version
+end
+
+log "Decode assets"
+./scripts/decode-assets.sh
+end
+
+log "Rust unit tests (host)"
+(cd bench && cargo test --lib)
+end
+
+log "Rust cdylib (cargo-ndk)"
+./scripts/build-rust.sh
+end
+
+log "Assemble APK"
+(cd android && gradle :app:assembleRelease --stacktrace --no-daemon)
+end
+
+ref="${GITHUB_REF_NAME:-local}"
+mkdir -p dist
+apk="dist/ember-bench-${ref//\//-}.apk"
+cp android/app/build/outputs/apk/release/app-release.apk "$apk"
+ls -lh dist/
+
+# ---- Releases (only on pushes, never on pull requests).
+[[ "${GITHUB_EVENT_NAME:-}" == "push" || "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]] || exit 0
+notes="ci/release-notes.md"
+
+if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "$ref" =~ $RELEASE_TAG_PATTERN ]]; then
+  log "Release $ref"
+  if gh release view "$ref" >/dev/null 2>&1; then
+    gh release upload "$ref" "$apk" --clobber
+  else
+    gh release create "$ref" "$apk" --title "$ref" --notes-file "$notes"
+  fi
+  end
+elif [[ "$ref" == "main" && -n "${ROLLING_TAG:-}" ]]; then
+  log "Rolling pre-release $ROLLING_TAG"
+  latest="dist/ember-bench-latest.apk"
+  cp "$apk" "$latest"
+  gh release delete "$ROLLING_TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+  gh release create "$ROLLING_TAG" "$latest" --prerelease --target "$GITHUB_SHA" \
+    --title "Latest build of main (${GITHUB_SHA:0:7})" --notes-file "$notes"
+  end
+fi
