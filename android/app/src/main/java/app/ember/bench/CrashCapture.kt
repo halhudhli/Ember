@@ -15,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
+import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import kotlin.system.exitProcess
@@ -26,22 +27,38 @@ import kotlin.system.exitProcess
  *  - Java/Kotlin uncaught exceptions: written to files/crash.txt and
  *    shown immediately in [CrashActivity].
  *  - Native crashes / Rust panics: [Breadcrumbs] records the last stage
- *    reached; on the next launch BenchActivity shows crash.txt,
+ *    reached; on the next launch CrashActivity shows crash.txt,
  *    last-panic.txt, the breadcrumb trail and ApplicationExitInfo
  *    before starting GameActivity.
+ *
+ * The diagnostics screen itself must never ANR (it did on 2026-12-13:
+ * the ANR trace was read and laid out synchronously on the main
+ * thread). CrashActivity therefore renders instantly with a
+ * placeholder and loads the report on a background thread.
  */
 object Breadcrumbs {
     @Volatile
     private var file: File? = null
 
+    /** Stores the path only; no IO. Safe on the main thread. */
     fun init(context: Context) {
         file = File(context.filesDir, "stage.txt")
-        mark("app-start")
     }
 
+    /**
+     * Append one stage and fsync before returning, so the last stage
+     * survives a native crash / ANR kill that follows immediately.
+     * Stage marks are tiny; this is the one deliberate main-thread IO.
+     */
+    @Synchronized
     fun mark(stage: String) {
         try {
-            file?.appendText("${System.currentTimeMillis()} $stage\n")
+            val target = file ?: return
+            FileOutputStream(target, true).use { out ->
+                out.write("${System.currentTimeMillis()} $stage\n".toByteArray())
+                out.flush()
+                out.fd.sync()
+            }
         } catch (_: Exception) {
             // Diagnostics must never crash the app.
         }
@@ -58,7 +75,10 @@ object Breadcrumbs {
 class EmberApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        // No file IO / exit-info calls here: Application.onCreate runs
+        // on the main thread before any UI exists.
         Breadcrumbs.init(this)
+        Thread { Breadcrumbs.mark("app-start") }.start()
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
@@ -93,27 +113,15 @@ class EmberApplication : Application() {
 
 /** Plain platform activity: must work even if AppCompat/GameActivity is the problem. */
 class CrashActivity : Activity() {
+
+    @Volatile
+    private var report: String = "جارٍ تحميل التقرير…"
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Never loop through the crash handler from the crash screen.
         Thread.setDefaultUncaughtExceptionHandler(null)
-
-        val report = buildString {
-            val crash = File(filesDir, "crash.txt")
-            val panic = File(filesDir, "last-panic.txt")
-            if (crash.exists()) appendLine(crash.readText())
-            if (panic.exists()) {
-                appendLine("rust panic:")
-                appendLine(panic.readText())
-            }
-            appendLine(CrashReader.summary(this@CrashActivity))
-            appendLine()
-            appendLine("breadcrumbs:")
-            appendLine(Breadcrumbs.trail(this@CrashActivity))
-            if (!crash.exists() && !panic.exists()) {
-                appendLine("(no crash file; previous exit info above)")
-            }
-        }
+        Breadcrumbs.mark("crash-activity-oncreate")
 
         val text = TextView(this).apply {
             this.text = report
@@ -122,16 +130,17 @@ class CrashActivity : Activity() {
             setPadding(32, 32, 32, 32)
             setTextIsSelectable(true)
         }
-        fun clearReports() {
-            File(filesDir, "crash.txt").delete()
-            File(filesDir, "last-panic.txt").delete()
-            File(filesDir, "stage.txt").delete()
-        }
         val run = Button(this).apply {
             this.text = "تشغيل الاختبار"
             setOnClickListener {
-                clearReports()
+                // Synchronous tiny deletes: they must finish before the
+                // new breadcrumb trail starts, or the delete could land
+                // after the first marks and wipe them.
+                File(filesDir, "crash.txt").delete()
+                File(filesDir, "last-panic.txt").delete()
+                File(filesDir, "stage.txt").delete()
                 Breadcrumbs.init(this@CrashActivity)
+                Breadcrumbs.mark("run-test-tapped")
                 startActivity(Intent(this@CrashActivity, BenchActivity::class.java))
             }
         }
@@ -159,7 +168,14 @@ class CrashActivity : Activity() {
         }
         val clear = Button(this).apply {
             this.text = "مسح التقرير"
-            setOnClickListener { clearReports(); recreate() }
+            setOnClickListener {
+                Thread {
+                    File(filesDir, "crash.txt").delete()
+                    File(filesDir, "last-panic.txt").delete()
+                    File(filesDir, "stage.txt").delete()
+                    runOnUiThread { recreate() }
+                }.start()
+            }
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -178,6 +194,55 @@ class CrashActivity : Activity() {
                 ),
             )
         }
+        // UI first, report second: buttons stay responsive even if the
+        // system trace is huge or slow to produce.
         setContentView(root)
+        Breadcrumbs.mark("crash-activity-ui-shown")
+
+        Thread {
+            val loaded = try {
+                buildReport()
+            } catch (e: Exception) {
+                "تعذر تحميل التقرير: ${e.javaClass.simpleName}: ${e.message}"
+            }
+            report = loaded
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    // Cap what the TextView must lay out; copy/share keep
+                    // the full (already capped) report.
+                    text.text = if (loaded.length > MAX_DISPLAY_CHARS) {
+                        loaded.take(MAX_DISPLAY_CHARS) +
+                            "\n[العرض مقصوص — النسخ/المشاركة يحتويان التقرير كاملًا]"
+                    } else {
+                        loaded
+                    }
+                }
+            }
+        }.start()
+    }
+
+    /** Runs on a background thread only. */
+    private fun buildReport(): String = buildString {
+        val crash = File(filesDir, "crash.txt")
+        val panic = File(filesDir, "last-panic.txt")
+        val hasCrash = crash.exists()
+        val hasPanic = panic.exists()
+        if (hasCrash) appendLine(crash.readText().take(MAX_FILE_CHARS))
+        if (hasPanic) {
+            appendLine("rust panic:")
+            appendLine(panic.readText().take(MAX_FILE_CHARS))
+        }
+        appendLine(CrashReader.summary(this@CrashActivity))
+        appendLine()
+        appendLine("breadcrumbs:")
+        appendLine(Breadcrumbs.trail(this@CrashActivity))
+        if (!hasCrash && !hasPanic) {
+            appendLine("(no crash file; previous exit info above)")
+        }
+    }
+
+    private companion object {
+        const val MAX_DISPLAY_CHARS = 48 * 1024
+        const val MAX_FILE_CHARS = 64 * 1024
     }
 }
