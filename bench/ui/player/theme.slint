@@ -1,0 +1,37 @@
+// EMBER Phase 1 — design tokens. Single source for colour, spacing, motion.
+// Chrome is transparent "smoke" over artwork/video; posters stay solid.
+export global Theme {
+    // Palette (inherited from the proven Phase 0a bench)
+    out property <color> bg-deep: #050506;
+    out property <color> smoke: #101014b8;        // panel tint, ~72% opaque
+    out property <color> smoke-strong: #101014e0; // dialogs / PIN pad
+    out property <color> smoke-soft: #10101480;   // chips, secondary buttons
+    out property <color> hairline: #ffffff26;
+    out property <color> accent: #f5a623;         // ember amber
+    out property <color> accent-dim: #f5a62355;
+    out property <color> accent-ink: #1a1206;     // text on accent
+    out property <color> text: #f3ead8;           // warm ivory
+    out property <color> text-dim: #f3ead8b3;
+    out property <color> text-faint: #f3ead880;
+    out property <color> danger: #ff6b5e;
+    out property <color> success: #7fd08c;
+    out property <color> scrim: #050506cc;
+
+    // Geometry (logical px; MagicPad 3 landscape ≈ 1600×1067 logical)
+    out property <length> nav-rail-width: 76px;
+    out property <length> page-pad: 40px;
+    out property <length> poster-w: 150px;
+    out property <length> poster-h: 225px;        // 2:3
+    out property <length> backdrop-card-w: 300px; // continue-watching 16:9
+    out property <length> backdrop-card-h: 169px;
+    out property <length> radius-panel: 18px;
+    out property <length> radius-card: 12px;
+    out property <length> radius-chip: 999px;
+    out property <length> touch-min: 48px;
+
+    // Motion (opacity/offset only; never animate layout of lists)
+    out property <duration> fade-fast: 160ms;
+    out property <duration> fade-med: 280ms;
+    out property <duration> bg-crossfade: 450ms;
+    out property <duration> poster-cycle: 4000ms;
+}
