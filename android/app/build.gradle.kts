@@ -11,8 +11,8 @@ android {
         applicationId = "app.ember.bench"
         minSdk = 35
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0-phase0a"
+        versionCode = 3
+        versionName = "0.1.0-phase0a-v3"
         ndk {
             abiFilters += "arm64-v8a"
         }
