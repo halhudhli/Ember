@@ -1,0 +1,203 @@
+package app.ember.bench
+
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import com.google.androidgamesdk.GameActivity
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+
+/**
+ * Phase 0a shell.
+ *
+ * Transparency architecture (the Phase 0a gate):
+ *  - GameActivity renders Slint into its own SurfaceView, which lives in
+ *    the normal view hierarchy (unlike NativeActivity's window surface).
+ *  - We insert a dedicated video SurfaceView *below* it and configure
+ *    the Slint surface as translucent + z-order-on-top, so SurfaceFlinger
+ *    composites Slint's alpha over the video plane. Slint's Window
+ *    background is transparent; panels paint translucent charcoal.
+ *  - libmpv drives the video surface directly (mediacodec_embed);
+ *    no frame ever passes through this process.
+ */
+class BenchActivity : GameActivity() {
+
+    private lateinit var videoSurface: SurfaceView
+
+    private val pickVideoLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) openVideo(uri)
+        }
+
+    private val pickSubtitleLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) openSubtitle(uri)
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        window.setFormat(PixelFormat.TRANSLUCENT)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        super.onCreate(savedInstanceState)
+        Bridge.attach(this)
+        installVideoSurfaceBelowSlint()
+    }
+
+    override fun onDestroy() {
+        PlayerController.shutdown()
+        Bridge.detach(this)
+        super.onDestroy()
+    }
+
+    /**
+     * Find GameActivity's rendering SurfaceView, put a video SurfaceView
+     * underneath it in the same parent, and make the Slint surface
+     * translucent and on top.
+     */
+    private fun installVideoSurfaceBelowSlint() {
+        val content = findViewById<ViewGroup>(android.R.id.content)
+        val slintSurface = findSurfaceView(content)
+            ?: error("GameActivity SurfaceView not found in view hierarchy")
+        val parent = slintSurface.parent as? ViewGroup
+            ?: error("GameActivity SurfaceView has no parent")
+
+        videoSurface = SurfaceView(this).apply {
+            isClickable = false
+            isFocusable = false
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    PlayerController.onSurfaceCreated(this@BenchActivity, holder.surface)
+                }
+
+                override fun surfaceChanged(
+                    holder: SurfaceHolder,
+                    format: Int,
+                    width: Int,
+                    height: Int,
+                ) {
+                    PlayerController.onSurfaceSizeChanged(width, height)
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    PlayerController.onSurfaceDestroyed()
+                }
+            })
+        }
+        val index = parent.indexOfChild(slintSurface)
+        parent.addView(
+            videoSurface,
+            index,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        // Slint surface: alpha-blended above the video plane.
+        slintSurface.holder.setFormat(PixelFormat.TRANSLUCENT)
+        slintSurface.setZOrderOnTop(true)
+        slintSurface.setZOrderMediaOverlay(true)
+    }
+
+    private fun findSurfaceView(root: View): SurfaceView? {
+        if (root is SurfaceView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findSurfaceView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    // ---- SAF pickers (called from Rust via Bridge) ----
+
+    fun pickVideo() {
+        pickVideoLauncher.launch(arrayOf("video/*", "application/octet-stream"))
+    }
+
+    fun pickSubtitle() {
+        pickSubtitleLauncher.launch(arrayOf("*/*"))
+    }
+
+    private fun openVideo(uri: Uri) {
+        val name = displayName(uri)
+        val pfd = contentResolver.openFileDescriptor(uri, "r")
+        if (pfd == null) {
+            Bridge.nativeStatus("تعذر فتح الملف: $name")
+            return
+        }
+        PlayerController.loadVideo(this, pfd, name)
+    }
+
+    private fun openSubtitle(uri: Uri) {
+        val name = displayName(uri)
+        Thread {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.readBytes()
+                    ?: throw IllegalStateException("empty stream")
+                Bridge.nativeSubtitleText(decodeSubtitle(bytes), name)
+            } catch (e: Exception) {
+                Bridge.nativeStatus("تعذر قراءة الترجمة: ${e.message}")
+            }
+        }.start()
+    }
+
+    /** UTF-8 first (strict), Windows-1256 fallback for legacy Arabic SRT. */
+    private fun decodeSubtitle(bytes: ByteArray): String {
+        val utf8 = Charset.forName("UTF-8").newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            utf8.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (e: CharacterCodingException) {
+            String(bytes, Charset.forName("windows-1256"))
+        }
+    }
+
+    private fun displayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return cursor.getString(idx) ?: "video"
+                }
+            }
+        return uri.lastPathSegment ?: "video"
+    }
+
+    // ---- Watchdog log export via share sheet ----
+
+    fun shareWatchdogLog() {
+        val files = listOf("watchdog.csv", "watchdog.json")
+            .map { File(filesDir, it) }
+            .filter { it.exists() && it.length() > 0 }
+        if (files.isEmpty()) {
+            Bridge.nativeStatus("لا يوجد سجل بعد — انتظر أول عينة مراقب")
+            return
+        }
+        val uris = ArrayList(
+            files.map {
+                FileProvider.getUriForFile(this, "app.ember.bench.fileprovider", it)
+            },
+        )
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "text/plain"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            putExtra(Intent.EXTRA_SUBJECT, "EMBER Phase 0a watchdog log")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "تصدير سجل المراقب"))
+    }
+}
