@@ -20,6 +20,12 @@ if [[ -n "${CI_SECRETS_JSON:-}" && "${CI_SECRETS_JSON}" != "null" ]]; then
 fi
 unset CI_SECRETS_JSON
 
+if [[ -n "${APT_PACKAGES:-}" ]]; then
+  log "System packages"
+  sudo apt-get update -qq && sudo apt-get install -y -qq $APT_PACKAGES >/dev/null
+  end
+fi
+
 log "Secret and fixture scan"
 python3 scripts/scan_secrets.py
 end
