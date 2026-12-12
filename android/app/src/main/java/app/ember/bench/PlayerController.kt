@@ -35,30 +35,44 @@ object PlayerController : MPVLib.EventObserver {
     private val handler = Handler(Looper.getMainLooper())
     private var polling = false
 
-    /** Called by BenchActivity when the video SurfaceView is ready. */
+    /**
+     * Called by BenchActivity when the video SurfaceView is ready.
+     * libmpv create/init loads FFmpeg and can block for a long time;
+     * it runs on a background thread so it can never ANR the main
+     * thread or delay the first Slint frame. Surface attach and
+     * playback commands hop back to the main thread.
+     */
     fun onSurfaceCreated(context: Context, newSurface: Surface) {
         Breadcrumbs.mark("video-surface-created")
         surface = newSurface
-        val player = ensurePlayer(context) ?: return
-        player.attachSurface(newSurface)
-        player.setPropertyString("force-window", "yes")
-        player.setPropertyString("vo", "mediacodec_embed")
-        val path = loadedPath
-        if (path != null) {
-            // Surface regained (rotation/background): reopen at saved spot.
-            player.command(arrayOf("loadfile", path))
-            if (resumePositionSeconds > 0.5) {
-                player.command(
-                    arrayOf(
-                        "seek",
-                        String.format(Locale.US, "%.3f", resumePositionSeconds),
-                        "absolute",
-                    ),
-                )
+        val appContext = context.applicationContext
+        Thread {
+            val player = ensurePlayer(appContext) ?: return@Thread
+            handler.post {
+                if (surface !== newSurface) return@post
+                Breadcrumbs.mark("mpv-attach-start")
+                player.attachSurface(newSurface)
+                player.setPropertyString("force-window", "yes")
+                player.setPropertyString("vo", "mediacodec_embed")
+                Breadcrumbs.mark("mpv-attach-done")
+                val path = loadedPath
+                if (path != null) {
+                    // Surface regained (rotation/background): reopen at saved spot.
+                    player.command(arrayOf("loadfile", path))
+                    if (resumePositionSeconds > 0.5) {
+                        player.command(
+                            arrayOf(
+                                "seek",
+                                String.format(Locale.US, "%.3f", resumePositionSeconds),
+                                "absolute",
+                            ),
+                        )
+                    }
+                    player.setPropertyBoolean("pause", !wasPlayingBeforeSurfaceLoss)
+                }
+                startPolling()
             }
-            player.setPropertyBoolean("pause", !wasPlayingBeforeSurfaceLoss)
-        }
-        startPolling()
+        }.start()
     }
 
     fun onSurfaceDestroyed() {
@@ -113,7 +127,8 @@ object PlayerController : MPVLib.EventObserver {
         player.init()
         Breadcrumbs.mark("mpv-init-done")
         player.addObserver(this)
-        exitSummary = CrashReader.summary(context)
+        // Light summary only: never read the exit trace on this path.
+        exitSummary = CrashReader.summaryLight(context)
         mpv = player
         return player
     }
