@@ -1,0 +1,30 @@
+[package]
+name = "ember-bench"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "EMBER Phase 0a benchmark: transparent Slint UI over libmpv mediacodec_embed video"
+
+[lib]
+name = "ember_bench"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Direct dependency (not slint's backend-android-activity-06 feature, which
+# forces NativeActivity) so we can select GameActivity: its rendering
+# SurfaceView lives in the view hierarchy, which is what makes a video
+# SurfaceView underneath + translucent Slint surface on top possible.
+i-slint-backend-android-activity = { version = "=1.19.1", features = ["aa-06", "game-activity"] }
+jni = "0.21"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
