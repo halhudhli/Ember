@@ -53,7 +53,9 @@ fn format_time(seconds: f64) -> String {
 }
 
 fn run_ui() {
+    bridge::stage("run-ui-start");
     let ui = MainWindow::new().expect("failed to create MainWindow");
+    bridge::stage("main-window-created");
     // Splash icon as raw RGBA (256x256, derived from
     // assets/ember-icon-256.png): no image-decoder dependency and no
     // decode cost at startup.
@@ -178,7 +180,9 @@ fn run_ui() {
         );
     }
 
+    bridge::stage("event-loop-start");
     ui.run().expect("Slint event loop failed");
+    bridge::stage("event-loop-exited");
     // Keep timers alive for the whole run.
     drop(splash_timer);
     drop(refresh_timer);
@@ -188,6 +192,7 @@ fn run_ui() {
 #[unsafe(no_mangle)]
 fn android_main(app: i_slint_backend_android_activity::AndroidApp) {
     bridge::init(app.vm_as_ptr(), app.activity_as_ptr());
+    bridge::stage("android-main");
     slint::platform::set_platform(Box::new(
         i_slint_backend_android_activity::AndroidPlatform::new(app),
     ))
