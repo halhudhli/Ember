@@ -48,11 +48,14 @@ class BenchActivity : GameActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        Breadcrumbs.mark("bench-oncreate-start")
         window.setFormat(PixelFormat.TRANSLUCENT)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onCreate(savedInstanceState)
+        Breadcrumbs.mark("gameactivity-oncreate-done")
         Bridge.attach(this)
         installVideoSurfaceBelowSlint()
+        Breadcrumbs.mark("video-surface-installed")
     }
 
     override fun onDestroy() {
