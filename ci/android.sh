@@ -87,14 +87,16 @@ unzip -l android/app/build/outputs/apk/release/app-release.apk | grep -E 'lib/|\
 # Native-load forensics: what the Rust cdylib needs at dlopen time.
 READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 "$READELF" -d android/app/src/main/jniLibs/arm64-v8a/libember_bench.so | grep -E 'NEEDED|FLAGS|INIT' || true
-# Regression guard (v4 tablet UnsatisfiedLinkError): the GameActivity
+# Regression guard (v4 tablet UnsatisfiedLinkError). No grep -q:
+# with pipefail, grep -q exiting early SIGPIPEs the producer and
+# fails the check even when the pattern matched (exit 74). the GameActivity
 # C++ glue references std::__ndk1 symbols, so libc++_shared must be
 # both declared in DT_NEEDED and packaged in the APK. Fail the build
 # here instead of on the owner's tablet.
 "$READELF" -d android/app/src/main/jniLibs/arm64-v8a/libember_bench.so \
-  | grep -q 'Shared library: \[libc++_shared.so\]'
+  | grep 'Shared library: \[libc++_shared.so\]' >/dev/null
 unzip -l android/app/build/outputs/apk/release/app-release.apk \
-  | grep -q 'lib/arm64-v8a/libc++_shared.so'
+  | grep 'lib/arm64-v8a/libc++_shared.so' >/dev/null
 # The packaged libc++ must export the symbol the glue references
 # (NDK r28's copy does not; the libmpv AAR's older copy does).
 mkdir -p /tmp/apk-lib-check
@@ -102,7 +104,7 @@ unzip -o -q android/app/build/outputs/apk/release/app-release.apk \
   'lib/arm64-v8a/libc++_shared.so' -d /tmp/apk-lib-check
 NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
 "$NM" -D /tmp/apk-lib-check/lib/arm64-v8a/libc++_shared.so \
-  | grep -q '_ZNSt6__ndk113__hash_memoryEPKvm'
+  | grep '_ZNSt6__ndk113__hash_memoryEPKvm' >/dev/null
 end
 
 ref="${GITHUB_REF_NAME:-local}"
