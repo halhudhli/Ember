@@ -2,6 +2,8 @@
 # Whole Android CI pipeline. Called by .github/workflows/android.yml (which stays fixed).
 # Change versions in ci/versions.conf and steps here.
 set -euo pipefail
+# Surface the failing command as an annotation (run logs need sign-in).
+trap 'echo "::error::ci/android.sh line $LINENO failed: $BASH_COMMAND"' ERR
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC1091
 source ci/versions.conf
