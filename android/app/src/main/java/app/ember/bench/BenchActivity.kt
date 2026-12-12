@@ -49,13 +49,38 @@ class BenchActivity : GameActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         Breadcrumbs.mark("bench-oncreate-start")
+        // Pre-load the Rust cdylib ourselves, before super.onCreate, so
+        // the breadcrumb trail separates "library load hangs/crashes"
+        // from "GameActivity.initializeNativeCode hangs/crashes".
+        // GameActivity's own loadLibrary call afterwards is a no-op.
+        Breadcrumbs.mark("lib-load-start")
+        System.loadLibrary("ember_bench")
+        Breadcrumbs.mark("lib-load-done")
         window.setFormat(PixelFormat.TRANSLUCENT)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Breadcrumbs.mark("before-super-oncreate")
         super.onCreate(savedInstanceState)
         Breadcrumbs.mark("gameactivity-oncreate-done")
         Bridge.attach(this)
+        Breadcrumbs.mark("bridge-attached")
         installVideoSurfaceBelowSlint()
         Breadcrumbs.mark("video-surface-installed")
+        Breadcrumbs.mark("bench-oncreate-done")
+    }
+
+    override fun onStart() {
+        Breadcrumbs.mark("bench-onstart")
+        super.onStart()
+    }
+
+    override fun onResume() {
+        Breadcrumbs.mark("bench-onresume")
+        super.onResume()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        Breadcrumbs.mark("bench-focus-$hasFocus")
+        super.onWindowFocusChanged(hasFocus)
     }
 
     override fun onDestroy() {
@@ -70,9 +95,11 @@ class BenchActivity : GameActivity() {
      * translucent and on top.
      */
     private fun installVideoSurfaceBelowSlint() {
+        Breadcrumbs.mark("install-surface-start")
         val content = findViewById<ViewGroup>(android.R.id.content)
         val slintSurface = findSurfaceView(content)
             ?: error("GameActivity SurfaceView not found in view hierarchy")
+        Breadcrumbs.mark("slint-surface-found")
         val parent = slintSurface.parent as? ViewGroup
             ?: error("GameActivity SurfaceView has no parent")
 
@@ -108,10 +135,12 @@ class BenchActivity : GameActivity() {
             ),
         )
 
+        Breadcrumbs.mark("video-surface-added")
         // Slint surface: alpha-blended above the video plane.
         slintSurface.holder.setFormat(PixelFormat.TRANSLUCENT)
         slintSurface.setZOrderOnTop(true)
         slintSurface.setZOrderMediaOverlay(true)
+        Breadcrumbs.mark("slint-surface-zorder-done")
     }
 
     private fun findSurfaceView(root: View): SurfaceView? {
