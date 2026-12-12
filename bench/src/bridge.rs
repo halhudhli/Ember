@@ -65,6 +65,22 @@ mod android {
     use std::sync::OnceLock;
 
     static VM: OnceLock<JavaVM> = OnceLock::new();
+    static FILES_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    /// Append a stage breadcrumb (same stage.txt Kotlin writes) so a
+    /// native crash leaves a trail for the next launch's crash screen.
+    pub fn stage(name: &str) {
+        if let Some(dir) = FILES_DIR.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("stage.txt"))
+            {
+                let _ = writeln!(f, "rust {name}");
+            }
+        }
+    }
     static ACTIVITY: OnceLock<GlobalRef> = OnceLock::new();
 
     /// Called once from android_main before the UI starts.
@@ -80,6 +96,8 @@ mod android {
             }
             // Hand the files dir to the watchdog + crash reader.
             if let Some(dir) = files_dir(&mut env) {
+                let _ = FILES_DIR.set(dir.clone());
+                stage("bridge-init");
                 crate::watchdog::start(dir.clone());
                 crate::install_panic_hook(dir);
             }
@@ -216,8 +234,12 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{export_log, init, pick_subtitle, pick_video, seek_by, seek_fraction, toggle_play};
+pub use android::{
+    export_log, init, pick_subtitle, pick_video, seek_by, seek_fraction, stage, toggle_play,
+};
 
+#[cfg(not(target_os = "android"))]
+pub fn stage(_name: &str) {}
 #[cfg(not(target_os = "android"))]
 pub fn pick_video() {}
 #[cfg(not(target_os = "android"))]
