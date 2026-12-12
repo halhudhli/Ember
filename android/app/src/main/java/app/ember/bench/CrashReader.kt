@@ -18,6 +18,18 @@ object CrashReader {
             val last = exits?.firstOrNull()
             if (last != null) {
                 parts += "last-exit: ${reasonName(last.reason)} status=${last.status}"
+                last.description?.let { parts += "description: $it" }
+                // Native crash tombstone (API 30+), no adb needed.
+                try {
+                    last.traceInputStream?.use { input ->
+                        val trace = input.readBytes().decodeToString()
+                        if (trace.isNotBlank()) {
+                            parts += "tombstone:\n" + trace.take(8000)
+                        }
+                    }
+                } catch (e: Exception) {
+                    parts += "tombstone: unavailable (${e.javaClass.simpleName})"
+                }
             } else {
                 parts += "last-exit: none recorded"
             }
