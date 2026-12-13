@@ -22,6 +22,21 @@ if [[ -n "${CI_SECRETS_JSON:-}" && "${CI_SECRETS_JSON}" != "null" ]]; then
 fi
 unset CI_SECRETS_JSON
 
+# ---- Signing: persistent keystore from secrets when present.
+# EMBER_KEYSTORE_B64 / EMBER_KEYSTORE_PASSWORD / EMBER_KEY_ALIAS /
+# EMBER_KEY_PASSWORD. Absent = debug-signed test build (loud warning;
+# updates then need uninstall first, wiping the encrypted session).
+if [[ -n "${EMBER_KEYSTORE_B64:-}" ]]; then
+  log "Release signing keystore"
+  export EMBER_KEYSTORE_PATH="${RUNNER_TEMP:-/tmp}/ember-release.keystore"
+  printf '%s' "$EMBER_KEYSTORE_B64" | base64 -d > "$EMBER_KEYSTORE_PATH"
+  unset EMBER_KEYSTORE_B64
+  echo "persistent release signing enabled"
+  end
+else
+  echo "::warning::EMBER_KEYSTORE_B64 secret absent: debug-signed test build; updating will require uninstall (session wiped). Add the four EMBER_KEYSTORE_* secrets for persistent signing."
+fi
+
 if [[ -n "${APT_PACKAGES:-}" ]]; then
   log "System packages"
   sudo apt-get update -qq && sudo apt-get install -y -qq $APT_PACKAGES >/dev/null
@@ -83,6 +98,10 @@ end
 log "APK inspection"
 AAPT2="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS#build-tools;}/aapt2"
 "$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk || true
+"$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk \
+  | grep "package: name='app.ember.player'" >/dev/null
+"$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk \
+  | grep "versionName='0.2.0-phase1'" >/dev/null
 unzip -l android/app/build/outputs/apk/release/app-release.apk | grep -E 'lib/|\.dex' || true
 # Native-load forensics: what the Rust cdylib needs at dlopen time.
 READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
@@ -109,7 +128,7 @@ end
 
 ref="${GITHUB_REF_NAME:-local}"
 mkdir -p dist
-apk="dist/ember-bench-${ref//\//-}.apk"
+apk="dist/ember-${ref//\//-}.apk"
 cp android/app/build/outputs/apk/release/app-release.apk "$apk"
 ls -lh dist/
 
@@ -127,10 +146,12 @@ if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "$ref" =~ $RELEASE_TAG_PATTERN ]]; then
   end
 elif [[ "$ref" == "main" && -n "${ROLLING_TAG:-}" ]]; then
   log "Rolling pre-release $ROLLING_TAG"
-  latest="dist/ember-bench-latest.apk"
+  latest="dist/${ROLLING_APK_NAME:-ember-latest.apk}"
+  legacy="dist/${ROLLING_APK_LEGACY_NAME:-ember-bench-latest.apk}"
   cp "$apk" "$latest"
+  cp "$apk" "$legacy"
   gh release delete "$ROLLING_TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
-  gh release create "$ROLLING_TAG" "$latest" --prerelease --target "$GITHUB_SHA" \
+  gh release create "$ROLLING_TAG" "$latest" "$legacy" --prerelease --target "$GITHUB_SHA" \
     --title "Latest build of main (${GITHUB_SHA:0:7})" --notes-file "$notes"
   end
 fi
