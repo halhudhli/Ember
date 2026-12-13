@@ -3,13 +3,14 @@
 //! worker threads. Results return via invoke_from_event_loop and are
 //! generation-checked so stale responses never paint over new state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::bridge;
 use crate::core::{
@@ -24,7 +25,14 @@ use crate::{
 };
 
 const MAX_ROWS: usize = 12;
-const MAX_ROW_ITEMS: usize = 30;
+/// mawj cap: 18 items per home row (fetch + display), so a row can
+/// never grow unbounded work for scroll/decode.
+const MAX_ROW_ITEMS: usize = 18;
+/// Resume poster work 220ms after scrolling stops (mawj value).
+const SCROLL_QUIET: Duration = Duration::from_millis(220);
+/// Focus backdrop/logo/cycle settle debounce (single load path).
+const FOCUS_DEBOUNCE: Duration = Duration::from_millis(230);
+const MAX_POSTERS: usize = 192;
 const MAX_LIBRARY_ITEMS: usize = 300;
 
 #[derive(Clone, Default)]
@@ -166,7 +174,10 @@ struct AppState {
     cycle_index: usize,
     cycle_front_a: bool,
     posters: HashMap<String, DecodedImage>,
-    posters_dirty: bool,
+    /// Storage keys ("key" or "key#wide") whose poster arrived and
+    /// still needs its single card updated in the persistent model.
+    dirty_posters: HashSet<String>,
+    focus_generation: u64,
     pin_profile: Option<Profile>,
     pin_digits: String,
     pin_error_count: i32,
@@ -211,7 +222,8 @@ impl Default for AppState {
             cycle_index: 0,
             cycle_front_a: true,
             posters: HashMap::new(),
-            posters_dirty: false,
+            dirty_posters: HashSet::new(),
+            focus_generation: 0,
             pin_profile: None,
             pin_digits: String::new(),
             pin_error_count: 0,
@@ -281,7 +293,8 @@ fn clear_profile_state(s: &mut AppState) {
     s.cycle_index = 0;
     s.posters.clear();
     s.poster_order.clear();
-    s.posters_dirty = false;
+    s.dirty_posters.clear();
+    s.focus_generation += 1;
     s.title_key = None;
     s.title_detail = None;
     s.pin_profile = None;
@@ -293,6 +306,7 @@ fn clear_profile_state(s: &mut AppState) {
 }
 
 fn clear_content_ui(ui: &PlayerWindow) {
+    reset_ui_models();
     ui.set_home_rows(ModelRc::new(VecModel::from(Vec::<CatalogRow>::new())));
     ui.set_library_items(ModelRc::new(VecModel::from(Vec::<PosterItem>::new())));
     ui.set_focused_id(SharedString::default());
@@ -412,9 +426,12 @@ fn show_profiles(ui: &PlayerWindow, state: &Shared) {
 thread_local! {
     /// slint::Image is not Send, so the texture cache lives on the UI
     /// thread: each poster converts RGBA -> Image exactly once instead
-    /// of copying ~0.7MB per poster on every model refresh.
-    static IMAGE_CACHE: std::cell::RefCell<HashMap<String, slint::Image>> =
-        std::cell::RefCell::new(HashMap::new());
+    /// of copying ~0.5MB per poster on every model refresh. LRU
+    /// eviction (never clear-all, which re-decoded visible posters).
+    static IMAGE_CACHE: std::cell::RefCell<(
+        HashMap<String, slint::Image>,
+        VecDeque<String>,
+    )> = std::cell::RefCell::new((HashMap::new(), VecDeque::new()));
 }
 
 fn cached_slint_image(key: &str, img: &DecodedImage) -> slint::Image {
@@ -423,50 +440,147 @@ fn cached_slint_image(key: &str, img: &DecodedImage) -> slint::Image {
     let cache_key = format!("{key}:{}x{}:{sample}", img.width, img.height);
     IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() > 256 {
-            cache.clear();
+        let (map, order) = &mut *cache;
+        if let Some(hit) = map.get(&cache_key) {
+            let hit = hit.clone();
+            lru_touch(order, &cache_key);
+            return hit;
         }
-        cache.entry(cache_key).or_insert_with(|| img.to_slint()).clone()
+        while map.len() >= 256 {
+            match order.pop_front() {
+                Some(old) => {
+                    map.remove(&old);
+                }
+                None => break,
+            }
+        }
+        let image = img.to_slint();
+        map.insert(cache_key.clone(), image.clone());
+        order.push_back(cache_key);
+        image
     })
 }
 
 fn clear_image_cache() {
-    IMAGE_CACHE.with(|cache| cache.borrow_mut().clear());
+    IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.0.clear();
+        cache.1.clear();
+    });
 }
 
-fn build_rows_model(state: &Shared) -> ModelRc<CatalogRow> {
-    let s = state.lock().unwrap();
-    let rows: Vec<CatalogRow> = s
-        .rows
-        .iter()
-        .map(|(id, title, kind, items)| CatalogRow {
-            id: id.clone().into(),
-            title: title.clone().into(),
-            kind: *kind,
-            items: ModelRc::new(VecModel::from(
-                items
-                    .iter()
-                    .map(|t| {
-                        t.to_poster(
-                            s.posters.get(&t.key),
-                            *kind == RowKind::ContinueWatching,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )),
-        })
-        .collect();
-    ModelRc::new(VecModel::from(rows))
+/// Move `key` to the most-recently-used end of an LRU order list.
+fn lru_touch(order: &mut VecDeque<String>, key: &str) {
+    if let Some(pos) = order.iter().position(|k| k == key) {
+        order.remove(pos);
+    }
+    order.push_back(key.to_string());
+}
+
+/// Oldest evictable key: LRU order, skipping protected (visible /
+/// focused) keys so scrolling never evicts what is on screen.
+fn lru_victim<'a>(
+    order: &'a VecDeque<String>,
+    protected: &HashSet<String>,
+) -> Option<&'a String> {
+    order.iter().find(|k| !protected.contains(*k))
+}
+
+fn poster_storage_key(title_key: &str, wide: bool) -> String {
+    if wide {
+        format!("{title_key}#wide")
+    } else {
+        title_key.to_string()
+    }
+}
+
+fn poster_for<'a>(s: &'a AppState, title: &Title, wide: bool) -> Option<&'a DecodedImage> {
+    s.posters.get(&poster_storage_key(&title.key, wide))
+}
+
+/// Keys that must survive poster-cache eviction: the focused title
+/// and the first screenful of every row / the library.
+fn protected_poster_keys(s: &AppState) -> HashSet<String> {
+    let mut protected = HashSet::new();
+    if let Some(focused) = &s.focused_key {
+        protected.insert(focused.clone());
+        protected.insert(poster_storage_key(focused, true));
+    }
+    for (_, _, kind, items) in &s.rows {
+        let wide = *kind == RowKind::ContinueWatching;
+        for t in items.iter().take(8) {
+            protected.insert(poster_storage_key(&t.key, wide));
+        }
+    }
+    for t in s.library_titles.iter().take(24) {
+        protected.insert(t.key.clone());
+    }
+    protected
+}
+
+// ------------------------------------------------ persistent models
+// mawj keeps stable keys + lazy lists so scroll position and card
+// identity survive data arrival. Equivalent here: the home/library
+// VecModels are created once per structure (row/item id signature)
+// and poster arrivals update single rows via set_row_data — the
+// model is never rebuilt and Flickable content-x/y never reset
+// while posters load.
+
+#[derive(Default)]
+struct UiModels {
+    home: Option<Rc<VecModel<CatalogRow>>>,
+    row_items: Vec<Rc<VecModel<PosterItem>>>,
+    home_signature: Vec<(String, Vec<String>)>,
+    library: Option<Rc<VecModel<PosterItem>>>,
+    library_signature: Vec<String>,
+}
+
+thread_local! {
+    static UI_MODELS: std::cell::RefCell<UiModels> =
+        std::cell::RefCell::new(UiModels::default());
+}
+
+fn reset_ui_models() {
+    UI_MODELS.with(|m| *m.borrow_mut() = UiModels::default());
+}
+
+fn poster_item_changed(a: &PosterItem, b: &PosterItem) -> bool {
+    a.id != b.id
+        || a.title != b.title
+        || a.has_poster != b.has_poster
+        || a.in_library != b.in_library
+        || a.progress != b.progress
+        || a.progress_label != b.progress_label
+        || a.year != b.year
+        || a.rating != b.rating
 }
 
 fn refresh_home_models(ui: &PlayerWindow, state: &Shared) {
-    ui.set_home_rows(build_rows_model(state));
-    let (library_items, library_state, home_state) = {
-        let s = state.lock().unwrap();
-        let items: Vec<PosterItem> = s
+    // Snapshot under lock; model writes happen after (UI thread).
+    let (rows_snapshot, library_items, library_state, home_state, offline) = {
+        let mut s = state.lock().unwrap();
+        // This snapshot already includes every arrived poster.
+        s.dirty_posters.clear();
+        let rows: Vec<(String, String, RowKind, Vec<PosterItem>)> = s
+            .rows
+            .iter()
+            .map(|(id, title, kind, items)| {
+                let wide = *kind == RowKind::ContinueWatching;
+                (
+                    id.clone(),
+                    title.clone(),
+                    *kind,
+                    items
+                        .iter()
+                        .map(|t| t.to_poster(poster_for(&s, t, wide), wide))
+                        .collect(),
+                )
+            })
+            .collect();
+        let library_items: Vec<PosterItem> = s
             .library_titles
             .iter()
-            .map(|t| t.to_poster(s.posters.get(&t.key), false))
+            .map(|t| t.to_poster(poster_for(&s, t, false), false))
             .collect();
         let library_state = if s.library_titles.is_empty() {
             LoadState::Empty
@@ -478,13 +592,151 @@ fn refresh_home_models(ui: &PlayerWindow, state: &Shared) {
         } else {
             LoadState::Ready
         };
-        (items, library_state, home_state)
+        (rows, library_items, library_state, home_state, s.offline)
     };
-    ui.set_library_items(ModelRc::new(VecModel::from(library_items)));
+
+    let home_signature: Vec<(String, Vec<String>)> = rows_snapshot
+        .iter()
+        .map(|(id, _, _, items)| {
+            (id.clone(), items.iter().map(|i| i.id.to_string()).collect())
+        })
+        .collect();
+    let library_signature: Vec<String> =
+        library_items.iter().map(|i| i.id.to_string()).collect();
+
+    UI_MODELS.with(|models| {
+        let mut models = models.borrow_mut();
+        if models.home.is_some() && models.home_signature == home_signature {
+            // Same structure: update only changed cards in place.
+            for (row_idx, (_, _, _, items)) in rows_snapshot.iter().enumerate() {
+                if let Some(model) = models.row_items.get(row_idx) {
+                    for (idx, item) in items.iter().enumerate() {
+                        let changed = model
+                            .row_data(idx)
+                            .map(|old| poster_item_changed(&old, item))
+                            .unwrap_or(true);
+                        if changed {
+                            model.set_row_data(idx, item.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut row_items = Vec::new();
+            let rows: Vec<CatalogRow> = rows_snapshot
+                .into_iter()
+                .map(|(id, title, kind, items)| {
+                    let model = Rc::new(VecModel::from(items));
+                    row_items.push(model.clone());
+                    CatalogRow {
+                        id: id.into(),
+                        title: title.into(),
+                        kind,
+                        items: ModelRc::from(model),
+                    }
+                })
+                .collect();
+            let home = Rc::new(VecModel::from(rows));
+            ui.set_home_rows(ModelRc::from(home.clone()));
+            models.home = Some(home);
+            models.row_items = row_items;
+            models.home_signature = home_signature;
+        }
+
+        if models.library.is_some()
+            && models.library_signature == library_signature
+        {
+            if let Some(model) = &models.library {
+                for (idx, item) in library_items.iter().enumerate() {
+                    let changed = model
+                        .row_data(idx)
+                        .map(|old| poster_item_changed(&old, item))
+                        .unwrap_or(true);
+                    if changed {
+                        model.set_row_data(idx, item.clone());
+                    }
+                }
+            }
+        } else {
+            let library = Rc::new(VecModel::from(library_items));
+            ui.set_library_items(ModelRc::from(library.clone()));
+            models.library = Some(library);
+            models.library_signature = library_signature;
+        }
+    });
     ui.set_library_state(library_state);
     ui.set_home_state(home_state);
-    ui.set_offline(state.lock().unwrap().offline);
+    ui.set_offline(offline);
     refresh_settings(ui, state);
+}
+
+/// Apply up to `budget` arrived posters to their single cards.
+/// Returns how many remain queued (deferred to the next tick so a
+/// burst of arrivals never janks a frame).
+fn apply_dirty_posters(state: &Shared, budget: usize) -> usize {
+    let keys: Vec<String> = {
+        let mut s = state.lock().unwrap();
+        let taken: Vec<String> =
+            s.dirty_posters.iter().take(budget).cloned().collect();
+        for key in &taken {
+            s.dirty_posters.remove(key);
+            lru_touch(&mut s.poster_order, key);
+        }
+        taken
+    };
+    if keys.is_empty() {
+        return 0;
+    }
+    // Resolve each key to (row, index, item) / (library index, item).
+    let mut row_updates: Vec<(usize, usize, PosterItem)> = Vec::new();
+    let mut library_updates: Vec<(usize, PosterItem)> = Vec::new();
+    {
+        let s = state.lock().unwrap();
+        for storage_key in &keys {
+            let wide = storage_key.ends_with("#wide");
+            let title_key = storage_key.strip_suffix("#wide").unwrap_or(storage_key);
+            for (row_idx, (_, _, kind, items)) in s.rows.iter().enumerate() {
+                let row_wide = *kind == RowKind::ContinueWatching;
+                if row_wide != wide {
+                    continue;
+                }
+                if let Some(idx) = items.iter().position(|t| t.key == title_key) {
+                    row_updates.push((
+                        row_idx,
+                        idx,
+                        items[idx].to_poster(poster_for(&s, &items[idx], wide), wide),
+                    ));
+                }
+            }
+            if !wide {
+                if let Some(idx) =
+                    s.library_titles.iter().position(|t| t.key == title_key)
+                {
+                    library_updates.push((
+                        idx,
+                        s.library_titles[idx].to_poster(
+                            poster_for(&s, &s.library_titles[idx], false),
+                            false,
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    UI_MODELS.with(|models| {
+        let models = models.borrow();
+        for (row_idx, idx, item) in row_updates {
+            if let Some(model) = models.row_items.get(row_idx) {
+                model.set_row_data(idx, item);
+            }
+        }
+        if let Some(model) = &models.library {
+            for (idx, item) in library_updates {
+                model.set_row_data(idx, item);
+            }
+        }
+    });
+    state.lock().unwrap().dirty_posters.len()
 }
 
 fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
@@ -506,6 +758,7 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
         s.tmdb_status == TmdbState::None && !s.prefs.tmdb_prompt_dismissed,
     );
     ui.set_settings_cache_size(format!("{} • {}", s.cache_label, images::stats_line()).into());
+    ui.set_settings_frame_stats(frame_stats_line().into());
     drop(s);
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ui.set_settings_version(
@@ -561,37 +814,80 @@ fn ensure_fresh_session(state: &Shared) -> bool {
 /// Poster queue in visible-first order: column-major across rows
 /// (first items of every row before later items of the first row),
 /// library last, coalesced by URL so duplicates download once.
-fn poster_queue(state: &Shared) -> Vec<(String, Vec<String>)> {
+/// Continue-watching cards are wide: they use the backdrop image
+/// (16:9) when available, stored under a "#wide" key so the same
+/// title's portrait poster elsewhere is unaffected.
+fn poster_queue(state: &Shared) -> Vec<(String, Vec<String>, bool)> {
     let s = state.lock().unwrap();
-    let mut by_url: Vec<(String, Vec<String>)> = Vec::new();
-    let push = |key: &str, url: &str, by_url: &mut Vec<(String, Vec<String>)>| {
-        if s.posters.contains_key(key) {
+    let mut by_url: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let push = |storage_key: String, url: String, wide: bool,
+                    by_url: &mut Vec<(String, Vec<String>, bool)>| {
+        if s.posters.contains_key(&storage_key) {
             return;
         }
-        if let Some((_, keys)) = by_url.iter_mut().find(|(u, _)| u == url) {
-            if !keys.iter().any(|k| k == key) {
-                keys.push(key.to_string());
+        if let Some((_, keys, _)) =
+            by_url.iter_mut().find(|(u, _, w)| *u == url && *w == wide)
+        {
+            if !keys.contains(&storage_key) {
+                keys.push(storage_key);
             }
         } else {
-            by_url.push((url.to_string(), vec![key.to_string()]));
+            by_url.push((url, vec![storage_key], wide));
         }
     };
     let max_items = s.rows.iter().map(|(_, _, _, items)| items.len()).max().unwrap_or(0);
     for idx in 0..max_items {
-        for (_, _, _, items) in &s.rows {
+        for (_, _, kind, items) in &s.rows {
             if let Some(t) = items.get(idx) {
-                if let Some(url) = &t.poster {
-                    push(&t.key, url, &mut by_url);
+                let wide = *kind == RowKind::ContinueWatching;
+                let url = if wide {
+                    t.background
+                        .as_ref()
+                        .map(|u| core::tmdb_resize(u, "w780"))
+                        .or_else(|| t.poster.clone())
+                } else {
+                    t.poster.clone()
+                };
+                if let Some(url) = url {
+                    push(poster_storage_key(&t.key, wide), url, wide, &mut by_url);
                 }
             }
         }
     }
     for t in &s.library_titles {
         if let Some(url) = &t.poster {
-            push(&t.key, url, &mut by_url);
+            push(t.key.clone(), url.clone(), false, &mut by_url);
         }
     }
     by_url
+}
+
+/// Poster decode pauses while the user is scrolling (resume 220ms
+/// after it stops, mawj value) and while home/library are not on
+/// screen, so fling frames never compete with decode. Returns
+/// false when this sync generation is stale.
+fn wait_for_poster_slot(state: &Shared, generation: u64) -> bool {
+    loop {
+        if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        let busy = {
+            let s = state.lock().unwrap();
+            let scrolling = s
+                .last_scroll
+                .map(|t| t.elapsed() < SCROLL_QUIET)
+                .unwrap_or(false);
+            let on_content_screen = matches!(
+                s.screen_stack.last(),
+                Some(Screen::Home) | Some(Screen::Library)
+            );
+            scrolling || !on_content_screen
+        };
+        if !busy {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
 }
 
 fn spawn_poster_loading(state: Shared, generation: u64) {
@@ -615,23 +911,33 @@ fn spawn_poster_loading(state: Shared, generation: u64) {
                     return;
                 }
                 let i = next.fetch_add(1, Ordering::SeqCst) as usize;
-                let Some((url, keys)) = queue.get(i) else { break };
-                if let Some(img) = images::load_artwork(&dir, url, 342, 513) {
+                let Some((url, keys, wide)) = queue.get(i) else { break };
+                if !wait_for_poster_slot(&state, generation) {
+                    return;
+                }
+                // Decode at card size (150x225 logical, ~2x on the
+                // tablet): portrait 300x450, wide backdrop 640x360.
+                let (bucket_w, bucket_h) =
+                    if *wide { (640, 360) } else { (300, 450) };
+                if let Some(img) = images::load_artwork(&dir, url, bucket_w, bucket_h) {
                     let mut s = state.lock().unwrap();
-                    const MAX_POSTERS: usize = 192;
                     for key in keys {
-                        if !s.posters.contains_key(key) {
-                            while s.posters.len() >= MAX_POSTERS {
-                                match s.poster_order.pop_front() {
-                                    Some(old) => { s.posters.remove(&old); }
-                                    None => break,
-                                }
-                            }
-                            s.poster_order.push_back(key.clone());
-                        }
                         s.posters.insert(key.clone(), img.clone());
+                        lru_touch(&mut s.poster_order, key);
+                        s.dirty_posters.insert(key.clone());
                     }
-                    s.posters_dirty = true;
+                    // LRU eviction protecting visible/focused keys.
+                    while s.posters.len() > MAX_POSTERS {
+                        let protected = protected_poster_keys(&s);
+                        match lru_victim(&s.poster_order, &protected).cloned() {
+                            Some(old) => {
+                                s.posters.remove(&old);
+                                s.dirty_posters.remove(&old);
+                                s.poster_order.retain(|k| k != &old);
+                            }
+                            None => break,
+                        }
+                    }
                 }
                 if done.fetch_add(1, Ordering::SeqCst) + 1 == queue.len() as u64 {
                     bridge::stage(&format!("posters-done {}", images::stats_line()));
@@ -1144,16 +1450,16 @@ fn load_logo_and_cycle(
                 cycle_urls = set.posters.clone();
             } else {
                 if let Some(p) = &title.poster {
-                    cycle_urls.push(core::tmdb_resize(p, "w500"));
+                    cycle_urls.push(core::tmdb_resize(p, "w342"));
                 }
                 cycle_urls.extend(set.posters.iter().cloned());
             }
         } else if let Some(p) = &title.poster {
-            cycle_urls.push(core::tmdb_resize(p, "w500"));
+            cycle_urls.push(core::tmdb_resize(p, "w342"));
         }
         let mut cycle: Vec<DecodedImage> = Vec::new();
         for url in cycle_urls.iter().take(4) {
-            if let Some(img) = images::load_artwork(&dir, &core::tmdb_resize(url, "w500"), 500, 750) {
+            if let Some(img) = images::load_artwork(&dir, &core::tmdb_resize(url, "w342"), 300, 450) {
                 cycle.push(img);
             }
         }
@@ -1185,80 +1491,125 @@ fn load_logo_and_cycle(
     });
 }
 
-fn enrich_artwork(state: Shared, weak: slint::Weak<PlayerWindow>, title: Title) {
-    // Source A immediately; source B (TMDB) after focus settles.
-    load_logo_and_cycle(state.clone(), weak.clone(), title.clone(), None);
+/// Single-path focus enrichment after a 230ms settle debounce:
+/// rapid tapping across posters starts no backdrop/logo/cycle work
+/// at all, and the previous backdrop stays up while pending.
+/// Backdrop source is chosen once — TMDB Arabic-first backdrop when
+/// a key is configured and TMDB has one, otherwise the addon
+/// background — never addon-then-TMDB double load.
+fn enrich_artwork(
+    state: Shared,
+    weak: slint::Weak<PlayerWindow>,
+    title: Title,
+    generation: u64,
+) {
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        if state.lock().unwrap().focused_key.as_deref() != Some(title.key.as_str()) {
-            return;
-        }
-        let Some(key_bytes) = bridge::secure_store_get("tmdb") else {
-            return;
-        };
-        let key = Secret::new(String::from_utf8_lossy(&key_bytes).to_string());
-        if key.is_empty() {
-            return;
-        }
-        let mut cache = state.lock().unwrap().tmdb_id_cache.clone();
-        let result = core::tmdb_artwork(&key, &title.kind, &title.id, &mut cache);
-        state.lock().unwrap().tmdb_id_cache = cache;
-        match result {
-            Ok(set) => {
-                if let Some(backdrop) = &set.backdrop {
-                    load_backdrop(state.clone(), weak.clone(), title.key.clone(), backdrop.clone());
-                }
-                load_logo_and_cycle(state, weak, title, Some(set));
+        std::thread::sleep(FOCUS_DEBOUNCE);
+        {
+            let s = state.lock().unwrap();
+            if s.focus_generation != generation
+                || s.focused_key.as_deref() != Some(title.key.as_str())
+            {
+                return;
             }
-            Err(CoreError::SessionInvalid) => {
-                // Mark key invalid in Settings, fall back silently.
-                {
-                    let mut s = state.lock().unwrap();
-                    s.tmdb_status = TmdbState::Invalid;
-                    s.tmdb_masked.clear();
-                    s.prefs.tmdb_status = "invalid".into();
+        }
+        let addon_backdrop = title
+            .background
+            .clone()
+            .or_else(|| title.poster.clone().map(|p| core::tmdb_resize(&p, "w1280")));
+        let tmdb_key = bridge::secure_store_get("tmdb")
+            .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
+            .filter(|k| !k.is_empty());
+        let mut artwork: Option<ArtworkSet> = None;
+        if let Some(key) = tmdb_key {
+            let mut cache = state.lock().unwrap().tmdb_id_cache.clone();
+            let result = core::tmdb_artwork(&key, &title.kind, &title.id, &mut cache);
+            state.lock().unwrap().tmdb_id_cache = cache;
+            match result {
+                Ok(set) => artwork = Some(set),
+                Err(CoreError::SessionInvalid) => {
+                    // Mark key invalid in Settings, fall back silently.
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.tmdb_status = TmdbState::Invalid;
+                        s.tmdb_masked.clear();
+                        s.prefs.tmdb_status = "invalid".into();
+                    }
+                    save_prefs(&state);
+                    let state2 = state.clone();
+                    let weak2 = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak2.upgrade() {
+                            refresh_settings(&ui, &state2);
+                        }
+                    });
                 }
-                save_prefs(&state);
+                Err(_) => {}
+            }
+        }
+        // Focus may have moved during the TMDB fetch.
+        {
+            let s = state.lock().unwrap();
+            if s.focus_generation != generation
+                || s.focused_key.as_deref() != Some(title.key.as_str())
+            {
+                return;
+            }
+        }
+        let backdrop = artwork
+            .as_ref()
+            .and_then(|set| set.backdrop.clone())
+            .or(addon_backdrop);
+        match backdrop {
+            Some(url) => {
+                load_backdrop(state.clone(), weak.clone(), title.key.clone(), url)
+            }
+            None => {
+                // No artwork anywhere: never keep the previous
+                // title's backdrop (cleared only after debounce).
+                images::next_generation();
                 let state2 = state.clone();
+                let key = title.key.clone();
+                let weak2 = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        refresh_settings(&ui, &state2);
+                    if state2.lock().unwrap().focused_key.as_deref()
+                        != Some(key.as_str())
+                    {
+                        return;
+                    }
+                    if let Some(ui) = weak2.upgrade() {
+                        ui.set_bg_current(slint::Image::default());
+                        ui.set_bg_next(slint::Image::default());
+                        ui.set_has_bg_current(false);
+                        ui.set_bg_fade(0.0);
                     }
                 });
             }
-            Err(_) => {}
         }
+        load_logo_and_cycle(state, weak, title, artwork);
     });
 }
 
 fn focus_title(ui: &PlayerWindow, state: &Shared, key: &str) {
-    let title = {
+    let (title, generation) = {
         let mut s = state.lock().unwrap();
         s.focused_key = Some(key.to_string());
         s.focused_logo = None;
         s.cycle_posters.clear();
-        s.titles.get(key).cloned()
+        s.focus_generation += 1;
+        // Focused poster is protected from LRU eviction.
+        lru_touch(&mut s.poster_order, key);
+        lru_touch(&mut s.poster_order, &poster_storage_key(key, true));
+        (s.titles.get(key).cloned(), s.focus_generation)
     };
     let Some(title) = title else { return };
     ui.set_focused_id(key.into());
     ui.set_has_focus(true);
     ui.set_focused_meta(title.to_meta(None));
     ui.set_cycling(false);
-    if let Some(background) = title
-        .background
-        .clone()
-        .or_else(|| title.poster.clone().map(|p| core::tmdb_resize(&p, "w1280")))
-    {
-        load_backdrop(state.clone(), ui.as_weak(), key.to_string(), background);
-    } else {
-        // No artwork: never keep the previous title's backdrop.
-        images::next_generation();
-        ui.set_bg_current(slint::Image::default());
-        ui.set_bg_next(slint::Image::default());
-        ui.set_has_bg_current(false);
-        ui.set_bg_fade(0.0);
-    }
-    enrich_artwork(state.clone(), ui.as_weak(), title);
+    // Previous backdrop stays during the debounce (no flash, no
+    // double load); enrich_artwork picks the single source.
+    enrich_artwork(state.clone(), ui.as_weak(), title, generation);
 }
 
 fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
@@ -1304,13 +1655,17 @@ fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
                     s.title_detail = Some(detail.clone());
                     s.titles.insert(merged.key.clone(), merged.clone());
                 }
-                if let Some(background) = &merged.background {
-                    load_backdrop(
-                        state2.clone(),
-                        weak.clone(),
-                        merged.key.clone(),
-                        background.clone(),
-                    );
+                if merged.background.is_some()
+                    && merged.background != title.background
+                {
+                    if let Some(background) = &merged.background {
+                        load_backdrop(
+                            state2.clone(),
+                            weak.clone(),
+                            merged.key.clone(),
+                            background.clone(),
+                        );
+                    }
                 }
                 let cast_line = {
                     let mut parts = Vec::new();
@@ -1465,6 +1820,39 @@ fn tap_title(ui: &PlayerWindow, state: &Shared, key: &str) {
     }
 }
 
+// ---------------------------------------------------- frame stats
+// Scroll frame intervals measured with the rendering notifier
+// (same mechanism as the Phase 0a bench HUD), shown in Settings
+// diagnostics and written to breadcrumbs for export.
+
+static FRAME_INTERVALS_MS: Mutex<VecDeque<f64>> = Mutex::new(VecDeque::new());
+static LAST_FRAME_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted[((sorted.len() as f64 * q) as usize).min(sorted.len() - 1)]
+}
+
+fn frame_stats() -> (usize, f64, f64) {
+    let times = FRAME_INTERVALS_MS.lock().unwrap();
+    let mut sorted: Vec<f64> = times.iter().copied().collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    (sorted.len(), percentile(&sorted, 0.50), percentile(&sorted, 0.95))
+}
+
+fn frame_stats_line() -> String {
+    let (count, p50, p95) = frame_stats();
+    if count == 0 {
+        "إطارات التمرير: لا عيّنات بعد — مرّر في الرئيسية أو المكتبة".into()
+    } else {
+        format!(
+            "إطارات التمرير: p50 {p50:.1}ms • p95 {p95:.1}ms • عيّنات {count}"
+        )
+    }
+}
+
 // ------------------------------------------------------------- main UI
 
 pub fn run_player() {
@@ -1496,32 +1884,79 @@ pub fn run_player() {
         });
     }
 
-    // Poster model refresh (batched) + poster cycle timer.
+    // Scroll frame-interval measurement (rendering notifier, as in
+    // the bench). Only intervals while scrolling recently count;
+    // idle gaps between redraws are not frame times.
+    {
+        let state = state.clone();
+        let _ = ui.window().set_rendering_notifier(move |render_state, _api| {
+            if !matches!(render_state, slint::RenderingState::BeforeRendering) {
+                return;
+            }
+            let now = Instant::now();
+            let previous = LAST_FRAME_AT.lock().unwrap().replace(now);
+            let Some(previous) = previous else { return };
+            let interval_ms = now.duration_since(previous).as_secs_f64() * 1000.0;
+            if !(1.0..=100.0).contains(&interval_ms) {
+                return;
+            }
+            let scrolling = state
+                .lock()
+                .unwrap()
+                .last_scroll
+                .map(|t| t.elapsed() < Duration::from_millis(600))
+                .unwrap_or(false);
+            if scrolling {
+                let mut times = FRAME_INTERVALS_MS.lock().unwrap();
+                times.push_back(interval_ms);
+                while times.len() > 600 {
+                    times.pop_front();
+                }
+            }
+        });
+    }
+
+    // Poster arrivals (per-card, batched, deferred while scrolling)
+    // + poster cycle timer. 120ms tick so work resumes ~220ms after
+    // scrolling stops instead of up to 500ms later.
     let tick_timer = slint::Timer::default();
     {
         let weak = ui.as_weak();
         let state = state.clone();
         let mut ticks = 0u64;
-        tick_timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
+        let mut last_breadcrumb_samples = 0usize;
+        tick_timer.start(slint::TimerMode::Repeated, Duration::from_millis(120), move || {
             ticks += 1;
             let Some(ui) = weak.upgrade() else { return };
-            let dirty = {
-                let mut s = state.lock().unwrap();
-                let d = s.posters_dirty;
-                s.posters_dirty = false;
-                d
-            };
-            if dirty && matches!(ui.get_screen(), Screen::Home | Screen::Library) {
-                refresh_home_models(&ui, &state);
+            let scrolling = state
+                .lock()
+                .unwrap()
+                .last_scroll
+                .map(|t| t.elapsed() < SCROLL_QUIET)
+                .unwrap_or(false);
+            if !scrolling
+                && matches!(ui.get_screen(), Screen::Home | Screen::Library)
+            {
+                // At most 24 single-card updates per tick.
+                apply_dirty_posters(&state, 24);
             }
-            // Cycle every 4s, paused while scrolling recently / title open.
-            if ticks % 8 == 0 && ui.get_screen() == Screen::Home {
+            // Frame stats: live in Settings, breadcrumb every ~10s
+            // when new scroll samples arrived (exportable log).
+            if ticks % 42 == 0 && ui.get_screen() == Screen::Settings {
+                ui.set_settings_frame_stats(frame_stats_line().into());
+            }
+            if ticks % 84 == 0 {
+                let (count, _, _) = frame_stats();
+                if count > 0 && count != last_breadcrumb_samples {
+                    last_breadcrumb_samples = count;
+                    bridge::stage(&format!("frame-stats {}", frame_stats_line()));
+                }
+            }
+            // Cycle every ~4s, paused while scrolling (resume
+            // 220ms after stop) / title open.
+            if ticks % 33 == 0 && ui.get_screen() == Screen::Home {
                 let next = {
                     let mut s = state.lock().unwrap();
-                    let scrolling = s
-                        .last_scroll
-                        .map(|t| t.elapsed() < Duration::from_secs(2))
-                        .unwrap_or(false);
                     if scrolling || s.cycle_posters.len() < 2 {
                         None
                     } else {
@@ -2502,6 +2937,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     let mut s = state.lock().unwrap();
                     s.posters.clear();
                     s.poster_order.clear();
+                    s.dirty_posters.clear();
                     s.cache_label = cache_size_label();
                 }
                 let state2 = state.clone();
@@ -2513,10 +2949,58 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             });
         });
     }
-    ui.on_export_log(bridge::export_log);
+    ui.on_export_log(|| {
+        bridge::stage(&format!("frame-stats {}", frame_stats_line()));
+        bridge::export_log();
+    });
     ui.on_open_bench(bridge::open_bench);
     ui.on_open_diagnostics(bridge::open_diagnostics);
     // Local-file playback lives in the bench activity (full mpv
     // controls proven in Phase 0a) inside this same APK.
     ui.on_play_local(bridge::open_bench);
+}
+
+#[cfg(test)]
+mod smoothness_tests {
+    use super::*;
+
+    #[test]
+    fn home_rows_capped_at_18_like_mawj() {
+        assert_eq!(MAX_ROW_ITEMS, 18);
+        assert_eq!(SCROLL_QUIET, Duration::from_millis(220));
+    }
+
+    #[test]
+    fn lru_touch_moves_to_recent_end() {
+        let mut order: VecDeque<String> =
+            ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        lru_touch(&mut order, "a");
+        assert_eq!(order.iter().collect::<Vec<_>>(), vec!["b", "c", "a"]);
+        lru_touch(&mut order, "d");
+        assert_eq!(order.back().map(|s| s.as_str()), Some("d"));
+    }
+
+    #[test]
+    fn lru_victim_skips_protected_visible_keys() {
+        let order: VecDeque<String> =
+            ["visible", "old", "new"].iter().map(|s| s.to_string()).collect();
+        let protected: HashSet<String> = ["visible".to_string()].into_iter().collect();
+        assert_eq!(lru_victim(&order, &protected).map(|s| s.as_str()), Some("old"));
+        let all: HashSet<String> = order.iter().cloned().collect();
+        assert!(lru_victim(&order, &all).is_none());
+    }
+
+    #[test]
+    fn wide_storage_key_is_separate_from_portrait() {
+        assert_eq!(poster_storage_key("movie/tt1", false), "movie/tt1");
+        assert_eq!(poster_storage_key("movie/tt1", true), "movie/tt1#wide");
+    }
+
+    #[test]
+    fn percentile_picks_p50_p95() {
+        let sorted: Vec<f64> = (1..=100).map(|n| n as f64).collect();
+        assert_eq!(percentile(&sorted, 0.50), 51.0);
+        assert_eq!(percentile(&sorted, 0.95), 96.0);
+        assert_eq!(percentile(&[], 0.95), 0.0);
+    }
 }
