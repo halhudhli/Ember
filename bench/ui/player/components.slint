@@ -278,31 +278,20 @@ export component PosterCard inherits Rectangle {
         border-width: root.focused ? 3px : 1px;
         border-color: root.focused ? Theme.accent : Theme.hairline;
         clip: true;
-        drop-shadow-blur: root.focused ? 26px : 10px;
-        drop-shadow-color: root.focused ? #f5a62366 : #00000080;
+        // mawj-equivalent cheap focus: transform scale 1.07 / 220ms,
+        // shadow only on the single focused card and never animated
+        // (per-card blurred shadows were the scroll killer).
+        transform-scale: root.focused ? 1.07 : 1.0;
+        drop-shadow-blur: root.focused ? 22px : 0px;
+        drop-shadow-color: #f5a62359;
         drop-shadow-offset-y: 6px;
-        animate y, border-color, drop-shadow-blur { duration: Theme.fade-fast; easing: ease-out; }
+        animate y, border-color, transform-scale { duration: 220ms; easing: ease-out; }
 
-        if root.item.has-poster: Image {
-            width: parent.width; height: parent.height;
-            source: root.item.poster;
-            image-fit: cover;
-        }
-        if root.focused && root.cycling: Image {
-            width: parent.width; height: parent.height;
-            source: root.cycle-a;
-            image-fit: cover;
-            opacity: root.cycle-front-a ? 1 : 0;
-            animate opacity { duration: 600ms; easing: ease-in-out; }
-        }
-        if root.focused && root.cycling: Image {
-            width: parent.width; height: parent.height;
-            source: root.cycle-b;
-            image-fit: cover;
-            opacity: root.cycle-front-a ? 0 : 1;
-            animate opacity { duration: 600ms; easing: ease-in-out; }
-        }
-        if !root.item.has-poster: Rectangle {
+        // Placeholder (gradient + title) always underneath; the poster
+        // crossfades over it on arrival (~250ms, no pop-in). Cards
+        // created by scroll-windowing with a poster already decoded
+        // start at opacity 1, so scrolling never re-fades.
+        Rectangle {
             width: parent.width; height: parent.height;
             background: @linear-gradient(160deg, #2a2016 0%, #101014 70%);
             VerticalLayout {
@@ -325,6 +314,27 @@ export component PosterCard inherits Rectangle {
                     wrap: word-wrap;
                 }
             }
+        }
+        Image {
+            width: parent.width; height: parent.height;
+            source: root.item.poster;
+            image-fit: cover;
+            opacity: root.item.has-poster ? 1 : 0;
+            animate opacity { duration: 250ms; easing: ease-out; }
+        }
+        if root.focused && root.cycling: Image {
+            width: parent.width; height: parent.height;
+            source: root.cycle-a;
+            image-fit: cover;
+            opacity: root.cycle-front-a ? 1 : 0;
+            animate opacity { duration: 600ms; easing: ease-in-out; }
+        }
+        if root.focused && root.cycling: Image {
+            width: parent.width; height: parent.height;
+            source: root.cycle-b;
+            image-fit: cover;
+            opacity: root.cycle-front-a ? 0 : 1;
+            animate opacity { duration: 600ms; easing: ease-in-out; }
         }
         // In-library badge, top-start (right in RTL)
         if root.item.in-library: Rectangle {
@@ -425,17 +435,31 @@ export component RowView inherits VerticalLayout {
             self.content-x = min(0px, self.width - root.content-w);
         }
         changed content-x => { root.scrolled(root.row-data.id); }
-        for item[idx] in root.row-data.items: PosterCard {
-            x: flick.offset + root.content-w - Theme.page-pad - (idx + 1) * root.item-w - idx * 16px;
+        // Manual windowing (mawj LazyRow equivalent): only cards in
+        // the viewport + 2-card buffer either side are instantiated;
+        // off-screen cards cost nothing. Slint ListView is vertical
+        // only and fights RTL mirroring + nested flickables, so rows
+        // window by content-x instead. Focused card always alive.
+        for item[idx] in root.row-data.items: Rectangle {
+            property <length> card-x: flick.offset + root.content-w
+                - Theme.page-pad - (idx + 1) * root.item-w - idx * 16px;
+            x: self.card-x;
             y: 0;
-            item: item;
-            wide: root.wide;
-            focused: item.id == root.focused-id;
-            cycling: item.id == root.focused-id && root.cycling;
-            cycle-a: root.cycle-a;
-            cycle-b: root.cycle-b;
-            cycle-front-a: root.cycle-front-a;
-            tapped => { root.poster-tapped(root.row-data.id, item.id); }
+            width: root.item-w;
+            height: parent.height;
+            if (self.card-x + root.item-w > -flick.content-x - 2 * (root.item-w + 16px)
+                && self.card-x < -flick.content-x + flick.width
+                    + 2 * (root.item-w + 16px))
+                || item.id == root.focused-id: PosterCard {
+                item: item;
+                wide: root.wide;
+                focused: item.id == root.focused-id;
+                cycling: item.id == root.focused-id && root.cycling;
+                cycle-a: root.cycle-a;
+                cycle-b: root.cycle-b;
+                cycle-front-a: root.cycle-front-a;
+                tapped => { root.poster-tapped(root.row-data.id, item.id); }
+            }
         }
     }
 }
