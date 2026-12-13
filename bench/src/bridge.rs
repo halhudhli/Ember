@@ -27,6 +27,17 @@ static PLAYER: Mutex<PlayerState> = Mutex::new(PlayerState {
 static CUES: Mutex<Vec<Cue>> = Mutex::new(Vec::new());
 static SUBTITLE_NAME: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<String> = Mutex::new(String::new());
+static MODE: Mutex<String> = Mutex::new(String::new());
+
+pub fn mode() -> String {
+    MODE.lock().unwrap().clone()
+}
+pub fn set_mode(m: String) {
+    *MODE.lock().unwrap() = m;
+}
+pub fn is_player_mode() -> bool {
+    mode() != "bench"
+}
 
 pub fn player_state() -> PlayerState {
     PLAYER.lock().unwrap().clone()
@@ -58,7 +69,7 @@ pub fn cue_count() -> usize {
 #[cfg(target_os = "android")]
 mod android {
     use super::*;
-    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+    use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
     use jni::sys::{jboolean, jdouble, jobject};
     use jni::{JNIEnv, JavaVM};
     use std::path::PathBuf;
@@ -108,6 +119,21 @@ mod android {
         if let Ok(mut env) = vm.attach_current_thread() {
             stage("bridge-thread-attached");
             let activity = unsafe { JObject::from_raw(activity_ptr.cast()) };
+            // Mode dispatch: activity class name wins over any extra.
+            if let Ok(class) = env.get_object_class(&activity) {
+                if let Ok(name_obj) = env
+                    .call_method(&class, "getSimpleName", "()Ljava/lang/String;", &[])
+                    .and_then(|v| v.l())
+                {
+                    if let Ok(name) = env.get_string(&JString::from(name_obj)) {
+                        let name: String = name.into();
+                        super::set_mode(
+                            if name.contains("Bench") { "bench" } else { "player" }
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             if let Ok(global) = env.new_global_ref(&activity) {
                 let _ = ACTIVITY.set(global);
             }
@@ -200,6 +226,119 @@ mod android {
         call_bridge("shareWatchdogLog", "()V", &[]);
     }
 
+    pub fn files_dir_path() -> Option<PathBuf> {
+        FILES_DIR.get().cloned()
+    }
+
+    fn call_bridge_string(method: &str) -> Option<String> {
+        let vm = VM.get()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let class = bridge_class(&mut env)?;
+        let value = env
+            .call_static_method(&class, method, "()Ljava/lang/String;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        if value.is_null() {
+            return None;
+        }
+        env.get_string(&JString::from(value)).ok().map(Into::into)
+    }
+
+    pub fn cache_dir_path() -> Option<PathBuf> {
+        call_bridge_string("cacheDirPath").map(PathBuf::from)
+    }
+    pub fn version_name() -> String {
+        call_bridge_string("versionName").unwrap_or_else(|| "0.2.0-phase1".into())
+    }
+    pub fn open_bench() {
+        call_bridge("openBench", "()V", &[]);
+    }
+    pub fn open_diagnostics() {
+        call_bridge("openDiagnostics", "()V", &[]);
+    }
+    pub fn set_secure_window(on: bool) {
+        call_bridge(
+            "setSecureWindow",
+            "(Z)V",
+            &[JValue::Bool(if on { 1 } else { 0 })],
+        );
+    }
+
+    // SecureStore (Kotlin Keystore AES-GCM). Called from worker
+    // threads only; plaintext crosses JNI as bytes and is wiped by
+    // the caller after use.
+    pub fn secure_store_get(slot: &str) -> Option<Vec<u8>> {
+        let vm = VM.get()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let class = bridge_class(&mut env)?;
+        let slot_obj = env.new_string(slot).ok()?;
+        let value = env
+            .call_static_method(
+                &class,
+                "secureStoreGet",
+                "(Ljava/lang/String;)[B",
+                &[JValue::Object(&slot_obj)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if value.is_null() {
+            return None;
+        }
+        let array = JByteArray::from(value);
+        let len = env.get_array_length(&array).ok()?;
+        let mut buf = vec![0i8; len as usize];
+        env.get_byte_array_region(&array, 0, &mut buf).ok()?;
+        Some(buf.into_iter().map(|b| b as u8).collect())
+    }
+
+    pub fn secure_store_put(slot: &str, bytes: &[u8]) -> bool {
+        let Some(vm) = VM.get() else { return false };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return false;
+        };
+        let Some(class) = bridge_class(&mut env) else {
+            return false;
+        };
+        let Ok(slot_obj) = env.new_string(slot) else {
+            return false;
+        };
+        let Ok(array) = env.new_byte_array(bytes.len() as i32) else {
+            return false;
+        };
+        let signed: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
+        if env.set_byte_array_region(&array, 0, &signed).is_err() {
+            return false;
+        }
+        env.call_static_method(
+            &class,
+            "secureStorePut",
+            "(Ljava/lang/String;[B)Z",
+            &[JValue::Object(&slot_obj), JValue::Object(&array)],
+        )
+        .and_then(|v| v.z())
+        .unwrap_or(false)
+    }
+
+    pub fn secure_store_delete(slot: &str) {
+        let Some(vm) = VM.get() else { return };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        let Some(class) = bridge_class(&mut env) else {
+            return;
+        };
+        if let Ok(slot_obj) = env.new_string(slot) {
+            let _ = env.call_static_method(
+                &class,
+                "secureStoreDelete",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&slot_obj)],
+            );
+        }
+    }
+
     // ---- Kotlin -> Rust (Bridge.native*) ----
 
     #[no_mangle]
@@ -256,8 +395,9 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{
-    export_log, init, pick_subtitle, pick_video, seek_by, seek_fraction, set_files_dir, stage,
-    toggle_play,
+    cache_dir_path, export_log, files_dir_path, init, open_bench, open_diagnostics,
+    pick_subtitle, pick_video, secure_store_delete, secure_store_get, secure_store_put,
+    seek_by, seek_fraction, set_files_dir, set_secure_window, stage, toggle_play, version_name,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -274,3 +414,31 @@ pub fn seek_by(_seconds: f64) {}
 pub fn seek_fraction(_fraction: f64) {}
 #[cfg(not(target_os = "android"))]
 pub fn export_log() {}
+#[cfg(not(target_os = "android"))]
+pub fn files_dir_path() -> Option<std::path::PathBuf> {
+    None
+}
+#[cfg(not(target_os = "android"))]
+pub fn cache_dir_path() -> Option<std::path::PathBuf> {
+    None
+}
+#[cfg(not(target_os = "android"))]
+pub fn version_name() -> String {
+    "0.2.0-phase1".into()
+}
+#[cfg(not(target_os = "android"))]
+pub fn open_bench() {}
+#[cfg(not(target_os = "android"))]
+pub fn open_diagnostics() {}
+#[cfg(not(target_os = "android"))]
+pub fn set_secure_window(_on: bool) {}
+#[cfg(not(target_os = "android"))]
+pub fn secure_store_get(_slot: &str) -> Option<Vec<u8>> {
+    None
+}
+#[cfg(not(target_os = "android"))]
+pub fn secure_store_put(_slot: &str, _bytes: &[u8]) -> bool {
+    false
+}
+#[cfg(not(target_os = "android"))]
+pub fn secure_store_delete(_slot: &str) {}
