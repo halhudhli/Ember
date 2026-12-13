@@ -54,6 +54,13 @@ object Breadcrumbs {
     fun mark(stage: String) {
         try {
             val target = file ?: return
+            // Rotate: keep only the tail so stage.txt stays bounded
+            // across processes and launches.
+            if (target.length() > 256 * 1024) {
+                val tail = target.readBytes()
+                    .takeLast(64 * 1024)
+                target.writeBytes(tail.toByteArray())
+            }
             FileOutputStream(target, true).use { out ->
                 out.write("${System.currentTimeMillis()} $stage\n".toByteArray())
                 out.flush()
@@ -66,7 +73,8 @@ object Breadcrumbs {
 
     fun trail(context: Context): String =
         try {
-            File(context.filesDir, "stage.txt").readText()
+            val bytes = File(context.filesDir, "stage.txt").readBytes()
+            String(bytes.takeLast(64 * 1024).toByteArray(), Charsets.UTF_8)
         } catch (_: Exception) {
             "(no breadcrumbs)"
         }
@@ -78,6 +86,7 @@ class EmberApplication : Application() {
         // No file IO / exit-info calls here: Application.onCreate runs
         // on the main thread before any UI exists.
         Breadcrumbs.init(this)
+        Bridge.init(this)
         // BenchActivity/BenchGameActivity run in ":bench"; label the
         // process so the trail separates diagnostics from bench, and
         // do not install the crash-screen handler there (a bench
@@ -91,7 +100,8 @@ class EmberApplication : Application() {
             else -> "app-start"
         }
         Thread { Breadcrumbs.mark(label) }.start()
-        if (isNative) return
+        // Handler in ALL processes: a Kotlin crash in :player/:bench
+        // must leave crash.txt and route to diagnostics, not loop.
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
@@ -129,10 +139,18 @@ class CrashActivity : Activity() {
 
     @Volatile
     private var report: String = "جارٍ تحميل التقرير…"
+    private var previousHandler: Thread.UncaughtExceptionHandler? = null
+
+    override fun onDestroy() {
+        Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Never loop through the crash handler from the crash screen.
+        // Never loop through the crash handler from the crash screen;
+        // restored in onDestroy so capture is not permanently disarmed.
+        previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler(null)
         Breadcrumbs.mark("crash-activity-oncreate")
 
@@ -144,15 +162,26 @@ class CrashActivity : Activity() {
             setTextIsSelectable(true)
         }
         fun launch(target: Class<*>, mark: String) {
-            // Synchronous tiny deletes: they must finish before the
-            // new breadcrumb trail starts, or the delete could land
-            // after the first marks and wipe them.
-            File(filesDir, "crash.txt").delete()
-            File(filesDir, "last-panic.txt").delete()
-            File(filesDir, "stage.txt").delete()
+            // Only a launcher-routed report is consumed; opening
+            // diagnostics voluntarily from Settings must not delete
+            // evidence. Acknowledge exit-reason routing either way.
+            if (intent.getBooleanExtra("from_launcher", false)) {
+                File(filesDir, "crash.txt").delete()
+                File(filesDir, "last-panic.txt").delete()
+                File(filesDir, "stage.txt").delete()
+            }
+            getSharedPreferences("ember-diag", MODE_PRIVATE).edit()
+                .putLong("ack_exit_ts", System.currentTimeMillis())
+                .apply()
             Breadcrumbs.init(this@CrashActivity)
             Breadcrumbs.mark(mark)
-            startActivity(Intent(this@CrashActivity, target))
+            startActivity(
+                Intent(this@CrashActivity, target).addFlags(
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                ),
+            )
+            finish()
         }
         val run = Button(this).apply {
             this.text = "تشغيل EMBER"
@@ -278,12 +307,53 @@ class LauncherActivity : Activity() {
         Breadcrumbs.init(this)
         val hasReport = File(filesDir, "crash.txt").exists() ||
             File(filesDir, "last-panic.txt").exists()
+        if (hasReport) {
+            route(CrashActivity::class.java, fromLauncher = true)
+            return
+        }
+        // Native crash/ANR in :player/:bench writes no crash file:
+        // check historical exit reasons off the main thread and route
+        // to diagnostics once per incident (acknowledged timestamp).
+        Thread {
+            var crashed = false
+            try {
+                val ack = getSharedPreferences("ember-diag", MODE_PRIVATE)
+                    .getLong("ack_exit_ts", 0L)
+                val am = getSystemService(
+                    android.app.ActivityManager::class.java,
+                )
+                val exits = am?.getHistoricalProcessExitReasons(
+                    packageName, 0, 5,
+                ).orEmpty()
+                crashed = exits.any { exit ->
+                    exit.timestamp > ack &&
+                        (exit.processName.endsWith(":player") ||
+                            exit.processName.endsWith(":bench")) &&
+                        exit.reason in intArrayOf(
+                            android.app.ApplicationExitInfo.REASON_CRASH_NATIVE,
+                            android.app.ApplicationExitInfo.REASON_ANR,
+                            android.app.ApplicationExitInfo.REASON_CRASH,
+                        )
+                }
+            } catch (_: Exception) {
+            }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    if (crashed) {
+                        route(CrashActivity::class.java, fromLauncher = true)
+                    } else {
+                        route(PlayerLoaderActivity::class.java, fromLauncher = false)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun route(target: Class<*>, fromLauncher: Boolean) {
         startActivity(
-            Intent(
-                this,
-                if (hasReport) CrashActivity::class.java
-                else PlayerLoaderActivity::class.java,
-            ),
+            Intent(this, target).apply {
+                putExtra("from_launcher", fromLauncher)
+            },
         )
         finish()
     }
