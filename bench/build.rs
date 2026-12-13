@@ -1,5 +1,5 @@
 fn main() {
-    slint_build::compile("ui/main.slint").expect("Slint UI compilation failed");
+    slint_build::compile("ui/app.slint").expect("Slint UI compilation failed");
 
     // The GameActivity C++ glue (android-activity crate) references
     // libc++ symbols (std::__ndk1::__hash_memory) but nothing linked
