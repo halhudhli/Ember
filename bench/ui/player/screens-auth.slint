@@ -71,12 +71,14 @@ export component LoginScreen inherits Rectangle {
     in property <bool> busy: false;
     in property <string> error-text;
     in property <string> device-code;
+    in property <string> device-url;
     in property <image> device-qr;
     in property <bool> has-device-qr: false;
     in property <bool> device-expired: false;
     callback submit(string /* email */, string /* password */);
     callback mode-changed(LoginMode);
     callback refresh-device-code();
+    callback text-edit-requested(string);
     property <bool> show-advanced: false;
 
     AuthBackdrop { width: parent.width; height: parent.height; }
@@ -116,9 +118,10 @@ export component LoginScreen inherits Rectangle {
                     }
                     // Mode segmented control (RTL: password first, at right)
                     Rectangle {
-                        height: 48px;
+                        height: 56px;
                         border-radius: 14px;
                         background: #ffffff10;
+                        opacity: root.busy ? 0.5 : 1;
                         HorizontalLayout {
                             padding: 4px;
                             spacing: 4px;
@@ -139,6 +142,7 @@ export component LoginScreen inherits Rectangle {
                                     vertical-alignment: center;
                                 }
                                 TouchArea {
+                                    enabled: !root.busy;
                                     clicked => {
                                         root.mode = tab.mode;
                                         root.mode-changed(tab.mode);
@@ -167,20 +171,25 @@ export component LoginScreen inherits Rectangle {
                     if root.mode == LoginMode.password: VerticalLayout {
                         spacing: 16px;
                         EmberField {
+                            field-id: "email";
                             ltr: true;
                             label: Strings.login-email;
+                            edit-requested(id) => { root.text-edit-requested(id); }
+                            enabled: !root.busy;
                             placeholder: "name@example.com";
                             value <=> root.email;
                         }
                         EmberField {
+                            field-id: "password";
                             label: Strings.login-credential;
+                            edit-requested(id) => { root.text-edit-requested(id); }
+                            enabled: !root.busy;
                             placeholder: "••••••••";
                             password: true;
                             value <=> root.password;
-                            accepted => { root.submit(root.email, root.password); }
                         }
                         Rectangle {
-                            height: 36px;
+                            height: 48px;
                             Text {
                                 text: root.show-advanced ? Strings.login-advanced-hide : Strings.login-advanced;
                                 color: Theme.text-dim;
@@ -200,13 +209,20 @@ export component LoginScreen inherits Rectangle {
                                 wrap: word-wrap;
                             }
                             EmberField {
+                                field-id: "server-url";
                                 ltr: true;
                                 label: Strings.login-server-url;
+                                edit-requested(id) => { root.text-edit-requested(id); }
+                            enabled: !root.busy;
                                 placeholder: "https://…";
                                 value <=> root.server-url;
                             }
                             EmberField {
+                                field-id: "server-key";
+                                ltr: true;
                                 label: Strings.login-server-key;
+                                edit-requested(id) => { root.text-edit-requested(id); }
+                            enabled: !root.busy;
                                 placeholder: "افتراضي";
                                 password: true;
                                 value <=> root.server-key;
@@ -257,15 +273,24 @@ export component LoginScreen inherits Rectangle {
                                     letter-spacing: 8px;
                                     horizontal-alignment: center;
                                 }
+                                if root.device-url != "": Text {
+                                    text: root.device-url;
+                                    color: Theme.accent;
+                                    font-size: 16px;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
                                 Text {
-                                    text: root.device-expired
+                                    text: root.device-code == "…"
+                                        ? Strings.state-loading
+                                        : root.device-expired
                                         ? Strings.login-device-expired
                                         : Strings.login-device-waiting;
                                     color: root.device-expired ? Theme.danger : Theme.text-dim;
                                     font-size: 16px;
                                     horizontal-alignment: center;
                                 }
-                                if root.device-expired: EmberButton {
+                                EmberButton {
                                     label: Strings.login-device-refresh;
                                     clicked => { root.refresh-device-code(); }
                                 }
@@ -282,6 +307,8 @@ export component LoginScreen inherits Rectangle {
 export component ProfilesScreen inherits Rectangle {
     in property <[ProfileItem]> profiles;
     callback profile-selected(string /* profile-id */);
+    callback profiles-retry();
+    callback profiles-sign-out();
 
     AuthBackdrop { width: parent.width; height: parent.height; }
 
@@ -304,9 +331,38 @@ export component ProfilesScreen inherits Rectangle {
                 font-size: 17px;
                 horizontal-alignment: center;
             }
+            HorizontalLayout {
+                alignment: center;
+                EmberButton {
+                    label: Strings.settings-sign-out;
+                    clicked => { root.profiles-sign-out(); }
+                }
+            }
+        }
+        if root.profiles.length == 0: VerticalLayout {
+            spacing: 18px;
+            Text {
+                text: "لا توجد ملفات شخصية في هذا الحساب بعد";
+                color: Theme.text-dim;
+                font-size: 18px;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 14px;
+                EmberButton {
+                    label: "تسجيل الخروج";
+                    clicked => { root.profiles-sign-out(); }
+                }
+                EmberButton {
+                    label: "إعادة المحاولة";
+                    primary: true;
+                    clicked => { root.profiles-retry(); }
+                }
+            }
         }
         flick := Flickable {
-            height: 220px;
+            height: root.profiles.length == 0 ? 0px : 220px;
             property <length> content-w: Theme.page-pad * 2
                 + root.profiles.length * 150px
                 + max(0, root.profiles.length - 1) * 36px;
@@ -416,7 +472,7 @@ export component PinPad inherits Rectangle {
         VerticalLayout {
             alignment: center;
             SmokePanel {
-                width: 380px;
+                width: min(380px, root.width - 32px);
                 height: pin-layout.preferred-height;
                 tint: Theme.smoke-strong;
                 x: root.shake-offsets[root.shake-phase];
@@ -494,6 +550,7 @@ export component PinPad inherits Rectangle {
                     }
                     EmberButton {
                         label: Strings.pin-cancel;
+                        enabled: !root.busy;
                         clicked => { root.cancelled(); }
                     }
                 }
