@@ -1,4 +1,4 @@
-EMBER Phase 1 (0.2.0-phase1, app.ember.player, arm64-v8a, minSdk 35).
+EMBER Phase 1 (0.2.1-phase1, app.ember.player, arm64-v8a, minSdk 35).
 
 Single APK: EMBER login (email/password or device-link) over the
 owner's account, profile picker + server-verified PIN, read-only
