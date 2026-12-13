@@ -1,4 +1,13 @@
-EMBER Phase 1 (0.2.3-phase1, app.ember.player, arm64-v8a, minSdk 35).
+EMBER Phase 1 (0.2.4-phase1, app.ember.player, arm64-v8a, minSdk 35).
+
+Scroll/display smoothness (mawj-equivalent in Rust/Slint): persistent
+models with per-card poster updates (no rebuild, no scroll reset),
+18-item home rows, manual card/row windowing, cheap focused-only
+shadow + 1.07/220ms focus scale, 250ms poster crossfade, 230ms
+focus-backdrop debounce with a single load path, scroll-aware
+decode/cycling pause (resume 220ms after stop), LRU poster cache
+protecting visible cards, continue-watching backdrop cards, and
+scroll frame p50/p95 in Settings diagnostics + exported log.
 
 Single APK: EMBER login (email/password or device-link) over the
 owner's account, profile picker + server-verified PIN, read-only
