@@ -16,4 +16,7 @@ class PlayerGameActivity : BenchGameActivity() {
     // Browsing/login must not pin the screen; playback keep-on is a
     // Phase 2 player concern.
     override val keepScreenOn: Boolean = false
+    // No libmpv/video surface in the Phase 1 shell; local-file
+    // playback lives in Bench. Phase 2 re-enables this.
+    override val useVideoSurface: Boolean = false
 }
