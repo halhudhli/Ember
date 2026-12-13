@@ -37,8 +37,12 @@ object SecureStore {
     private fun dir(context: Context): File =
         File(context.noBackupFilesDir, "secrets").apply { mkdirs() }
 
-    private fun file(context: Context, slot: String): File =
-        File(dir(context), "$slot.v1")
+    private val allowedSlots = setOf("server", "session", "tmdb", "prefs")
+
+    private fun file(context: Context, slot: String): File {
+        require(slot in allowedSlots) { "unknown slot" }
+        return File(dir(context), "$slot.v1")
+    }
 
     private fun alias(slot: String): String = "ember.$slot.v1"
 
@@ -74,8 +78,14 @@ object SecureStore {
         }
         return try {
             generate(strongBox = true)
-        } catch (_: StrongBoxUnavailableException) {
+        } catch (e: Exception) {
+            // Any StrongBox provider failure: drop partial alias, retry.
             Breadcrumbs.mark("secure-store-strongbox-unavailable")
+            try {
+                val ks2 = keyStore()
+                if (ks2.containsAlias(alias(slot))) ks2.deleteEntry(alias(slot))
+            } catch (_: Exception) {
+            }
             generate(strongBox = false)
         }
     }
@@ -100,6 +110,14 @@ object SecureStore {
                 if (!tmp.renameTo(target)) {
                     tmp.delete()
                     return@synchronized false
+                }
+                // Fsync parent dir so power loss cannot resurrect the
+                // previous blob.
+                try {
+                    java.io.RandomAccessFile(dir(context), "r").use {
+                        it.fd.sync()
+                    }
+                } catch (_: Exception) {
                 }
                 true
             } catch (_: Exception) {
@@ -146,11 +164,15 @@ object SecureStore {
                 )
                 cipher.updateAAD(aad(slot))
                 cipher.doFinal(ciphertext)
-            } catch (_: Exception) {
-                // Code-only breadcrumb: never the exception message,
-                // which could echo paths or slot contents.
+            } catch (e: javax.crypto.AEADBadTagException) {
+                // Definitive corruption/wrong key: crypto-shred.
                 Breadcrumbs.mark("secure-store-$slot-unreadable")
                 deleteLocked(context, slot)
+                null
+            } catch (_: Exception) {
+                // Transient IO/Keystore failure: keep the blob, retry
+                // next launch instead of forcing re-login.
+                Breadcrumbs.mark("secure-store-$slot-transient-failure")
                 null
             }
         }
