@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.2.5-phase1";
-pub const USER_AGENT: &str = "EMBER/0.2.5-phase1 (Android)";
+pub const VERSION: &str = "0.3.0-phase2";
+pub const USER_AGENT: &str = "EMBER/0.3.0-phase2 (Android)";
 
 // Default public client config for the hosted account service. The
 // publishable (anon) key is designed to ship in clients; row-level
@@ -1658,6 +1658,256 @@ pub fn arabic_catalog_label(id: &str, name: &str, kind: &str) -> String {
     }
 }
 
+// ------------------------------------------------- streams/subtitles
+
+impl Manifest {
+    pub fn supports_resource(&self, name: &str, kind: &str, item_id: &str) -> bool {
+        self.resources.iter().any(|r| {
+            r.name == name
+                && (r.types.is_empty() || r.types.iter().any(|t| t == kind))
+                && (r.id_prefixes.is_empty()
+                    || r.id_prefixes.iter().any(|p| item_id.starts_with(p.as_str())))
+        })
+    }
+}
+
+/// Strict source separation (owner rule): debrid/cached, cloud and
+/// raw P2P never mix; autoplay only ever picks Debrid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceClass {
+    Debrid,
+    Cloud,
+    P2p,
+}
+
+#[derive(Clone)]
+pub struct StreamSource {
+    pub addon_name: String,
+    pub name: String,
+    pub title: String,
+    pub url: Option<Secret>,
+    pub info_hash: Option<String>,
+    pub class: SourceClass,
+    pub quality: String,
+    pub score: i64,
+}
+
+impl fmt::Debug for StreamSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StreamSource({:?} {} {})", self.class, self.addon_name, self.quality)
+    }
+}
+
+pub fn classify_stream(name: &str, title: &str, has_url: bool, has_hash: bool) -> SourceClass {
+    if has_hash && !has_url {
+        return SourceClass::P2p;
+    }
+    let text = format!("{name} {title}").to_lowercase();
+    let debrid = [
+        "⚡", "cached", "debrid", "torbox", "real-debrid", "realdebrid",
+        "alldebrid", "premiumize", "debrid-link", "[rd", "[tb", "[ad",
+    ];
+    if debrid.iter().any(|k| text.contains(k)) {
+        return SourceClass::Debrid;
+    }
+    // Any other direct URL is treated as cloud/direct: playable
+    // manually, never autoplayed as debrid.
+    SourceClass::Cloud
+}
+
+pub fn stream_score(name: &str, title: &str) -> (String, i64) {
+    let text = format!("{name} {title}").to_lowercase();
+    let (quality, mut score) = if text.contains("2160") || text.contains("4k") {
+        ("4K", 4000)
+    } else if text.contains("1080") {
+        ("1080p", 3000)
+    } else if text.contains("720") {
+        ("720p", 2000)
+    } else if text.contains("480") {
+        ("480p", 1000)
+    } else {
+        ("", 0)
+    };
+    if text.contains("dolby vision") || text.contains(" dv") || text.contains("dovi") {
+        score += 300;
+    }
+    if text.contains("hdr") {
+        score += 200;
+    }
+    if text.contains("atmos") {
+        score += 100;
+    }
+    if text.contains("remux") {
+        score += 150;
+    }
+    (quality.to_string(), score)
+}
+
+fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("streams").and_then(|x| x.as_array()) {
+        for item in arr {
+            let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let title = item
+                .get("title")
+                .or_else(|| item.get("description"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let url = item
+                .get("url")
+                .and_then(|x| x.as_str())
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .map(|u| Secret::new(u.to_string()));
+            let info_hash = item
+                .get("infoHash")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+            if url.is_none() && info_hash.is_none() {
+                continue;
+            }
+            let class = classify_stream(&name, &title, url.is_some(), info_hash.is_some());
+            let (quality, score) = stream_score(&name, &title);
+            out.push(StreamSource {
+                addon_name: addon_name.to_string(),
+                name,
+                title,
+                url,
+                info_hash,
+                class,
+                quality,
+                score,
+            });
+        }
+    }
+    out
+}
+
+/// All stream addons in parallel; results sorted best-first inside
+/// each class. Configured addon URLs stay secret, never logged.
+pub fn fetch_streams(addons: &[Addon], kind: &str, item_id: &str) -> Vec<StreamSource> {
+    let supporting: Vec<&Addon> = addons
+        .iter()
+        .filter(|a| a.manifest.supports_resource("stream", kind, item_id))
+        .collect();
+    let mut all: Vec<StreamSource> = std::thread::scope(|scope| {
+        let handles: Vec<_> = supporting
+            .iter()
+            .map(|addon| {
+                scope.spawn(move || {
+                    let url = with_addon_query(
+                        addon,
+                        format!(
+                            "{}/stream/{}/{}.json",
+                            addon.base.expose(),
+                            encode_segment(kind, false),
+                            encode_segment(item_id, true)
+                        ),
+                    );
+                    match get_json(&url, 8 * 1024 * 1024, &[]) {
+                        Ok(v) => parse_streams(&addon.manifest.name, &v),
+                        Err(_) => Vec::new(),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    all.sort_by(|a, b| b.score.cmp(&a.score));
+    all
+}
+
+#[derive(Clone, Debug)]
+pub struct SubtitleOption {
+    pub lang: String,
+    pub url: Secret,
+}
+
+pub fn fetch_subtitles(addons: &[Addon], kind: &str, item_id: &str) -> Vec<SubtitleOption> {
+    let supporting: Vec<&Addon> = addons
+        .iter()
+        .filter(|a| a.manifest.supports_resource("subtitles", kind, item_id))
+        .collect();
+    let mut all: Vec<SubtitleOption> = std::thread::scope(|scope| {
+        let handles: Vec<_> = supporting
+            .iter()
+            .map(|addon| {
+                scope.spawn(move || {
+                    let url = with_addon_query(
+                        addon,
+                        format!(
+                            "{}/subtitles/{}/{}.json",
+                            addon.base.expose(),
+                            encode_segment(kind, false),
+                            encode_segment(item_id, true)
+                        ),
+                    );
+                    let mut out = Vec::new();
+                    if let Ok(v) = get_json(&url, 4 * 1024 * 1024, &[]) {
+                        if let Some(arr) = v.get("subtitles").and_then(|x| x.as_array()) {
+                            for item in arr {
+                                if let (Some(u), Some(lang)) = (
+                                    item.get("url").and_then(|x| x.as_str()),
+                                    item.get("lang").and_then(|x| x.as_str()),
+                                ) {
+                                    if u.starts_with("https://") {
+                                        out.push(SubtitleOption {
+                                            lang: lang.to_string(),
+                                            url: Secret::new(u.to_string()),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    // Arabic first, then English, then the rest.
+    all.sort_by_key(|s| match s.lang.as_str() {
+        "ara" | "ar" => 0,
+        "eng" | "en" => 1,
+        _ => 2,
+    });
+    all
+}
+
+/// Intro segment (seconds) from IntroDB when available; manual
+/// skip always, auto-skip stays behind a toggle (off default).
+pub fn fetch_intro_segment(imdb_id: &str, season: u32, episode: u32) -> Option<(f64, f64)> {
+    if !imdb_id.starts_with("tt") {
+        return None;
+    }
+    let url = format!(
+        "https://api.introdb.app/segments?imdb_id={}&season={}&episode={}",
+        encode_segment(imdb_id, false),
+        season,
+        episode
+    );
+    let v = get_json(&url, 256 * 1024, &[]).ok()?;
+    let arr = v.as_array()?;
+    for seg in arr {
+        let kind = seg.get("segment_type").and_then(|x| x.as_str()).unwrap_or("");
+        if kind == "intro" || kind == "opening" {
+            let start = seg.get("start_sec").and_then(|x| x.as_f64())?;
+            let end = seg.get("end_sec").and_then(|x| x.as_f64())?;
+            if end > start && start >= 0.0 {
+                return Some((start, end));
+            }
+        }
+    }
+    None
+}
+
 // ----------------------------------------------------------------- TMDB
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1837,6 +2087,21 @@ pub fn tmdb_artwork(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_classification_separates_classes() {
+        assert_eq!(classify_stream("Comet ⚡", "2160p cached", true, false), SourceClass::Debrid);
+        assert_eq!(classify_stream("Torrentio", "1080p", false, true), SourceClass::P2p);
+        assert_eq!(classify_stream("Direct", "720p", true, false), SourceClass::Cloud);
+        let v = serde_json::json!({"streams":[
+            {"name":"A ⚡","title":"2160p DV Atmos","url":"https://example.invalid/a"},
+            {"name":"B","title":"1080p","infoHash":"abc"}
+        ]});
+        let parsed = parse_streams("Addon", &v);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].class, SourceClass::Debrid);
+        assert!(parsed[0].score > parsed[1].score);
+    }
 
     #[test]
     fn secret_debug_is_redacted() {

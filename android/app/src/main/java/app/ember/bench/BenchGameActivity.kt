@@ -74,6 +74,13 @@ open class BenchGameActivity : GameActivity() {
         if (useVideoSurface) installVideoSurfaceBelowSlint()
         Breadcrumbs.mark("video-surface-installed")
         Breadcrumbs.mark("bench-oncreate-done")
+        intent.getStringExtra("stream_url")?.let { url ->
+            PlayerController.loadUrl(
+                this, url,
+                intent.getStringExtra("stream_title") ?: "EMBER",
+                intent.getStringExtra("subtitle_url") ?: "",
+            )
+        }
     }
 
     override fun onStart() {

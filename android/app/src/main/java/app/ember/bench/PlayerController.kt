@@ -177,6 +177,33 @@ object PlayerController : MPVLib.EventObserver {
         Bridge.nativeStatus("يُشغَّل: $displayName")
     }
 
+    /** Phase 2 stream playback: direct URL (debrid/cloud) on the
+     *  same mediacodec_embed path; Arabic subtitle fetched and
+     *  handed to the Slint overlay renderer. */
+    fun loadUrl(context: Context, url: String, title: String, subtitleUrl: String) {
+        Thread {
+            val player = ensurePlayer(context) ?: return@Thread
+            loadedPath = url
+            resumePositionSeconds = 0.0
+            if (surface == null) {
+                Bridge.nativeStatus("بانتظار سطح الفيديو…")
+            } else {
+                player.command(arrayOf("loadfile", url))
+                player.setPropertyBoolean("pause", false)
+                Bridge.nativeStatus("يُشغَّل: $title")
+            }
+            if (subtitleUrl.isNotEmpty()) {
+                try {
+                    val text = java.net.URL(subtitleUrl).openStream()
+                        .bufferedReader(Charsets.UTF_8).readText()
+                    Bridge.nativeSubtitleText(text, "subtitle")
+                } catch (e: Exception) {
+                    Bridge.nativeStatus("تعذر جلب الترجمة")
+                }
+            }
+        }.start()
+    }
+
     fun togglePlay() {
         val player = mpv ?: return
         val paused = player.getPropertyBoolean("pause") ?: true

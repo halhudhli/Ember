@@ -73,3 +73,10 @@ export struct SeasonGroup {
     title: string,           // "الموسم الأول"
     episodes: [EpisodeItem],
 }
+
+export struct SourceItem {
+    id: string,
+    label: string,       // addon + quality, pre-formatted by Rust
+    detail: string,      // release title lines, pre-formatted
+    class-label: string, // ديبرد/سحابي/P2P
+}

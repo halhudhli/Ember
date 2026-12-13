@@ -3,7 +3,7 @@
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import {
-    CatalogRow, PosterItem, TitleMeta, SeasonGroup, LoadState, TmdbState,
+    CatalogRow, PosterItem, TitleMeta, SeasonGroup, LoadState, TmdbState, SourceItem,
     RowKind
 } from "types.slint";
 import {
@@ -246,8 +246,14 @@ export component TitleScreen inherits Rectangle {
     in property <TitleMeta> meta;
     in property <[SeasonGroup]> seasons;
     in property <LoadState> state: LoadState.ready;
+    in property <[SourceItem]> sources;
+    in property <LoadState> sources-state: LoadState.loading;
+    in property <string> sources-note;
     callback back();
     callback retry();
+    callback play-best();
+    callback source-selected(string);
+    callback episode-selected(string);
 
     if root.state == LoadState.loading: StateView {
         width: parent.width; height: parent.height;
@@ -320,15 +326,18 @@ export component TitleScreen inherits Rectangle {
                 alignment: end;
                 spacing: 14px;
                 Text {
-                    text: "التشغيل والمصادر يصلان في مرحلة لاحقة";
+                    text: root.sources-state == LoadState.loading
+                        ? "جارٍ جلب المصادر من إضافاتك…"
+                        : root.sources-note;
                     color: Theme.text-faint;
                     font-size: 15px;
                     vertical-alignment: center;
                 }
                 EmberButton {
-                    label: "▶ التشغيل";
+                    label: "▶ تشغيل الأفضل";
                     primary: true;
-                    enabled: false;
+                    enabled: root.sources-state == LoadState.ready;
+                    clicked => { root.play-best(); }
                 }
             }
             if root.meta.progress >= 0: SmokePanel {
@@ -355,6 +364,43 @@ export component TitleScreen inherits Rectangle {
                         }
                     }
                 }
+            }
+
+            if root.sources.length > 0: Text {
+                text: "المصادر";
+                color: Theme.text;
+                font-size: 26px;
+                font-weight: 700;
+                horizontal-alignment: right;
+            }
+            for source in root.sources: SmokePanel {
+                height: 92px;
+                HorizontalLayout {
+                    padding: 16px;
+                    spacing: 14px;
+                    Chip { label: source.class-label; tint: Theme.accent; }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        alignment: center;
+                        Text {
+                            text: source.label;
+                            color: Theme.text;
+                            font-size: 18px;
+                            font-weight: 600;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                        }
+                        if source.detail != "": Text {
+                            text: source.detail;
+                            color: Theme.text-faint;
+                            font-size: 14px;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                        }
+                    }
+                }
+                TouchArea { clicked => { root.source-selected(source.id); } }
             }
 
             SmokePanel {
@@ -405,6 +451,7 @@ export component TitleScreen inherits Rectangle {
                 }
                 for episode in season.episodes: SmokePanel {
                     height: 118px;
+                    TouchArea { clicked => { root.episode-selected(episode.id); } }
                     HorizontalLayout {
                         padding: 14px;
                         spacing: 16px;

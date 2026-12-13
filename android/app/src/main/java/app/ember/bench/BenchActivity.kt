@@ -89,7 +89,7 @@ open class BenchActivity : Activity() {
                     if (!isFinishing && !isDestroyed) {
                         Breadcrumbs.mark("starting-game-activity")
                         startActivity(
-                            Intent(this@BenchActivity, targetActivity()),
+                            Intent(this@BenchActivity, targetActivity()).putExtras(intent),
                         )
                         finish()
                     }

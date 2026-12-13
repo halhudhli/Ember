@@ -16,11 +16,12 @@ use crate::bridge;
 use crate::core::{
     self, Addon, ArtworkSet, CoreError, DeviceLinkStart, DeviceLinkStatus, LibraryItem,
     MetaDetail, MetaPreview, NuvioClient, Profile, ProgressRecord, Secret, ServerConfig,
+    SourceClass, StreamSource,
     Session, TmdbKeyStatus,
 };
 use crate::images::{self, DecodedImage};
 use crate::{
-    CatalogRow, EpisodeItem, LoadState, LoginMode, PlayerWindow, PosterItem, ProfileItem,
+    CatalogRow, EpisodeItem, LoadState, LoginMode, PlayerWindow, PosterItem, ProfileItem, SourceItem,
     RowKind, Screen, SeasonGroup, TitleMeta, TmdbState,
 };
 
@@ -198,6 +199,8 @@ struct AppState {
     screen_stack: Vec<Screen>,
     title_key: Option<String>,
     title_detail: Option<MetaDetail>,
+    sources: Vec<StreamSource>,
+    sources_for: String,
     tmdb_id_cache: HashMap<String, (String, i64)>,
     last_scroll: Option<Instant>,
 }
@@ -242,6 +245,8 @@ impl Default for AppState {
             screen_stack: vec![Screen::Login],
             title_key: None,
             title_detail: None,
+            sources: Vec::new(),
+            sources_for: String::new(),
             tmdb_id_cache: HashMap::new(),
             last_scroll: None,
         }
@@ -1683,6 +1688,100 @@ fn focus_title(ui: &PlayerWindow, state: &Shared, key: &str) {
     enrich_artwork(state.clone(), ui.as_weak(), title, generation);
 }
 
+fn class_label(class: SourceClass) -> &'static str {
+    match class {
+        SourceClass::Debrid => "ديبرد ⚡",
+        SourceClass::Cloud => "سحابي",
+        SourceClass::P2p => "P2P",
+    }
+}
+
+/// Fetch streams for a movie/episode from all addons in parallel.
+/// P2P sources are excluded entirely while the toggle is off
+/// (default): tab hidden, engine inactive, never autoplayed.
+fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, item_id: String) {
+    std::thread::spawn(move || {
+        let addons = state.lock().unwrap().addons.clone();
+        let all = core::fetch_streams(&addons, &kind, &item_id);
+        let visible: Vec<StreamSource> = all
+            .into_iter()
+            .filter(|src| src.class != SourceClass::P2p && src.url.is_some())
+            .collect();
+        let debrid = visible.iter().filter(|x| x.class == SourceClass::Debrid).count();
+        let cloud = visible.iter().filter(|x| x.class == SourceClass::Cloud).count();
+        let items: Vec<SourceItem> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, src)| SourceItem {
+                id: i.to_string().into(),
+                label: format!(
+                    "{} • {}{}",
+                    src.addon_name,
+                    src.quality,
+                    if src.name.is_empty() { String::new() } else { format!(" • {}", src.name.lines().next().unwrap_or("")) }
+                )
+                .into(),
+                detail: src.title.lines().take(2).collect::<Vec<_>>().join(" ").into(),
+                class_label: class_label(src.class).into(),
+            })
+            .collect();
+        {
+            let mut s = state.lock().unwrap();
+            s.sources = visible;
+            s.sources_for = item_id.clone();
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_title_sources(ModelRc::new(VecModel::from(items)));
+                ui.set_sources_state(if debrid + cloud > 0 {
+                    LoadState::Ready
+                } else {
+                    LoadState::Empty
+                });
+                ui.set_sources_note(
+                    format!("ديبرد {debrid} • سحابي {cloud}").into(),
+                );
+            }
+        });
+    });
+}
+
+/// Play one source: fetch Arabic-first subtitle in parallel, then
+/// hand URL + subtitle to the proven bench player surface.
+fn play_source(state: &Shared, index: Option<usize>) {
+    let (source, kind, item_id) = {
+        let s = state.lock().unwrap();
+        let picked = match index {
+            Some(i) => s.sources.get(i).cloned(),
+            // Play-best: debrid only, best score first.
+            None => s
+                .sources
+                .iter()
+                .find(|x| x.class == SourceClass::Debrid)
+                .cloned(),
+        };
+        let title = s
+            .title_key
+            .as_ref()
+            .and_then(|k| s.titles.get(k))
+            .cloned();
+        (
+            picked,
+            title.as_ref().map(|t| t.kind.clone()).unwrap_or_default(),
+            s.sources_for.clone(),
+        )
+    };
+    let Some(source) = source else { return };
+    let Some(url) = source.url.clone() else { return };
+    let state = state.clone();
+    std::thread::spawn(move || {
+        let addons = state.lock().unwrap().addons.clone();
+        let subs = core::fetch_subtitles(&addons, &kind, &item_id);
+        let sub_url = subs.first().map(|s| s.url.expose().to_string()).unwrap_or_default();
+        bridge::play_stream(url.expose(), &source.addon_name, &sub_url);
+    });
+}
+
 fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
     let title = state.lock().unwrap().titles.get(key).cloned();
     let Some(title) = title else { return };
@@ -1694,7 +1793,17 @@ fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
     ui.set_title_meta(title.to_meta(state.lock().unwrap().focused_logo.as_ref()));
     ui.set_title_seasons(ModelRc::new(VecModel::from(Vec::<SeasonGroup>::new())));
     ui.set_title_state(LoadState::Loading);
+    ui.set_title_sources(ModelRc::new(VecModel::from(Vec::<SourceItem>::new())));
+    ui.set_sources_state(LoadState::Loading);
+    ui.set_sources_note(if title.kind == "series" {
+        "اختر حلقة لجلب مصادرها".into()
+    } else {
+        "".into()
+    });
     set_screen(ui, state, Screen::Title);
+    if title.kind != "series" {
+        fetch_sources(state.clone(), ui.as_weak(), title.kind.clone(), title.id.clone());
+    }
     focus_title(ui, state, key);
 
     let state2 = state.clone();
@@ -2858,6 +2967,35 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                 if let Some(key) = state.lock().unwrap().title_key.clone() {
                     open_title(&ui, &state, &key);
                 }
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        ui.on_play_best(move || play_source(&state, None));
+    }
+    {
+        let state = state.clone();
+        ui.on_source_selected(move |id| {
+            if let Ok(i) = id.parse::<usize>() {
+                play_source(&state, Some(i));
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_episode_selected(move |episode_id| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_sources_state(LoadState::Loading);
+                ui.set_sources_note("جارٍ جلب مصادر الحلقة…".into());
+                fetch_sources(
+                    state.clone(),
+                    ui.as_weak(),
+                    "series".into(),
+                    episode_id.to_string(),
+                );
             }
         });
     }

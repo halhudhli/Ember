@@ -6,7 +6,7 @@ import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import {
     Screen, LoadState, LoginMode, CatalogRow, PosterItem, ProfileItem,
-    TitleMeta, SeasonGroup, TmdbState
+    TitleMeta, SeasonGroup, TmdbState, SourceItem
 } from "types.slint";
 import { SmokePanel, Icon, Chrome } from "components.slint";
 import { LoginScreen, ProfilesScreen, PinPad } from "screens-auth.slint";
@@ -15,7 +15,7 @@ import {
 } from "screens-main.slint";
 
 export { Screen, LoadState, LoginMode, RowKind, TmdbState } from "types.slint";
-export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup } from "types.slint";
+export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem } from "types.slint";
 export { Theme } from "theme.slint";
 export { Strings } from "strings.slint";
 export { Chrome } from "components.slint";
@@ -140,7 +140,13 @@ export component PlayerWindow inherits Window {
     in property <TitleMeta> title-meta;
     in property <[SeasonGroup]> title-seasons;
     in property <LoadState> title-state: LoadState.ready;
+    in property <[SourceItem]> title-sources;
+    in property <LoadState> sources-state: LoadState.loading;
+    in property <string> sources-note;
     callback title-retry();
+    callback play-best();
+    callback source-selected(string);
+    callback episode-selected(string);
 
     // --- library ---
     in property <[PosterItem]> library-items;
@@ -294,8 +300,14 @@ export component PlayerWindow inherits Window {
                 meta: root.title-meta;
                 seasons: root.title-seasons;
                 state: root.title-state;
+                sources: root.title-sources;
+                sources-state: root.sources-state;
+                sources-note: root.sources-note;
                 back => { root.back-requested(); }
                 retry => { root.title-retry(); }
+                play-best => { root.play-best(); }
+                source-selected(id) => { root.source-selected(id); }
+                episode-selected(id) => { root.episode-selected(id); }
             }
             if root.screen == Screen.library: LibraryScreen {
                 width: parent.width; height: parent.height;

@@ -281,13 +281,31 @@ mod android {
         call_bridge_string("cacheDirPath").map(PathBuf::from)
     }
     pub fn version_name() -> String {
-        call_bridge_string("versionName").unwrap_or_else(|| "0.2.4-phase1".into())
+        call_bridge_string("versionName").unwrap_or_else(|| "0.3.0-phase2".into())
     }
     pub fn open_bench() {
         call_bridge("openBench", "()V", &[]);
     }
     pub fn open_diagnostics() {
         call_bridge("openDiagnostics", "()V", &[]);
+    }
+    /// Play a stream URL in the bench player surface (Phase 2).
+    /// URL/subtitle are secrets: passed to Kotlin only, never logged.
+    pub fn play_stream(url: &str, title: &str, subtitle_url: &str) {
+        let Some(vm) = VM.get() else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let Some(class) = bridge_class(&mut env) else { return };
+        let Ok(a) = env.new_string(url) else { return };
+        let Ok(b) = env.new_string(title) else { return };
+        let Ok(c) = env.new_string(subtitle_url) else { return };
+        if env.call_static_method(
+            &class, "playStream",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&a), JValue::Object(&b), JValue::Object(&c)],
+        ).is_err() {
+            let _ = env.exception_clear();
+            stage("play-stream-failed");
+        }
     }
     /// Open the native EditText entry sheet for one field.
     pub fn show_text_entry(
@@ -487,7 +505,7 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{
-    cache_dir_path, export_log, files_dir_path, init, open_bench, open_diagnostics,
+    cache_dir_path, export_log, files_dir_path, init, open_bench, open_diagnostics, play_stream,
     pick_subtitle, pick_video, secure_store_delete, secure_store_get, secure_store_put,
     seek_by, seek_fraction, set_files_dir, set_secure_window, show_text_entry, stage,
     toggle_play, version_name,
@@ -517,12 +535,14 @@ pub fn cache_dir_path() -> Option<std::path::PathBuf> {
 }
 #[cfg(not(target_os = "android"))]
 pub fn version_name() -> String {
-    "0.2.4-phase1".into()
+    "0.3.0-phase2".into()
 }
 #[cfg(not(target_os = "android"))]
 pub fn open_bench() {}
 #[cfg(not(target_os = "android"))]
 pub fn open_diagnostics() {}
+#[cfg(not(target_os = "android"))]
+pub fn play_stream(_url: &str, _title: &str, _subtitle_url: &str) {}
 #[cfg(not(target_os = "android"))]
 pub fn set_secure_window(_on: bool) {}
 #[cfg(not(target_os = "android"))]
