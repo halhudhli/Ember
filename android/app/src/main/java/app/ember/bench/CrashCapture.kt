@@ -100,6 +100,9 @@ class EmberApplication : Application() {
             else -> "app-start"
         }
         Thread { Breadcrumbs.mark(label) }.start()
+        // CA bundle for mpv HTTPS, built in background at app start
+        // so first playback never waits on it (Claude diagnosis).
+        PlayerController.prebuildCaBundle(this)
         // Handler in ALL processes: a Kotlin crash in :player/:bench
         // must leave crash.txt and route to diagnostics, not loop.
         val previous = Thread.getDefaultUncaughtExceptionHandler()

@@ -49,11 +49,21 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
      * tls-verify=yes fails every HTTPS stream (-13). Build a PEM
      * bundle from Android's system CA store and point mpv at it.
      */
+    @Volatile private var caBundlePath: String? = null
+
+    /** Build CA bundle at app start on a background thread (Claude
+     *  diagnosis): first playback must not wait on ~140 certs. */
+    fun prebuildCaBundle(context: Context) {
+        Thread { systemCaBundle(context.applicationContext) }.start()
+    }
+
+    @Synchronized
     private fun systemCaBundle(context: Context): String? {
+        caBundlePath?.let { return it }
         return try {
             val out = File(context.filesDir, "cacert.pem")
-            // Rebuild every launch (~140 roots, cheap) so Mainline
-            // CA updates/revocations are never frozen by a cache.
+            // Rebuild every launch (~140 roots) in background so
+            // Mainline CA updates/revocations are never frozen.
             val sb = StringBuilder()
             val ks = java.security.KeyStore.getInstance("AndroidCAStore")
             ks.load(null, null)
@@ -69,8 +79,12 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
                 sb.append("\n-----END CERTIFICATE-----\n")
             }
             if (sb.length < 10_000) return null
-            out.writeText(sb.toString())
+            // Atomic publish: other processes may read concurrently.
+            val tmp = File(context.filesDir, "cacert.pem.tmp-${android.os.Process.myPid()}")
+            tmp.writeText(sb.toString())
+            if (!tmp.renameTo(out)) { tmp.delete(); return null }
             Breadcrumbs.mark("cacert-bundle bytes=${sb.length}")
+            caBundlePath = out.absolutePath
             out.absolutePath
         } catch (e: Exception) {
             Breadcrumbs.mark("cacert-bundle-failed ${e.javaClass.simpleName}")
@@ -216,9 +230,24 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         player.setOptionString("slang", "ara,ar,eng,en")
         player.setOptionString("tls-verify", "yes")
         appContextRef = context.applicationContext
-        systemCaBundle(context)?.let {
+        val caFile = caBundlePath
+            ?: File(context.filesDir, "cacert.pem")
+                .takeIf { it.length() > 10_000 }?.absolutePath
+            ?: systemCaBundle(context)
+        caFile?.let {
             player.setOptionString("tls-ca-file", it)
         } ?: player.setOptionString("tls-verify", "no")
+        // Debrid link reconnect trial, behind toggle (default off):
+        // SharedPreferences ember_player/reconnect_trial.
+        val reconnectTrial = context.getSharedPreferences("ember_player", Context.MODE_PRIVATE)
+            .getBoolean("reconnect_trial", false)
+        if (reconnectTrial) {
+            player.setOptionString(
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
+            )
+            Breadcrumbs.mark("reconnect-trial-on")
+        }
         player.setOptionString("ytdl", "no")
         player.setOptionString("audio-fallback-to-null", "yes")
         player.setOptionString("volume-max", "200")
@@ -326,15 +355,19 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             "user-agent",
             ua ?: "Mozilla/5.0 (Linux; Android 17) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
         )
-        val fields = headers.entries
-            .filter {
-                !it.key.equals("User-Agent", true) && !it.key.equals("Range", true) &&
-                    it.key.none { c -> c == ':' || c == ',' || c == '\r' || c == '\n' } &&
-                    it.value.none { c -> c == ',' || c == '\r' || c == '\n' }
-            }
-            .joinToString(",") { "${it.key}: ${it.value}" }
-        // Empty list clears any headers from a previous source.
-        player.setPropertyString("http-header-fields", fields)
+        // Clear previous source's headers, then append one by one:
+        // change-list append does not split on commas, so Cookie /
+        // Accept values containing commas survive (Claude diagnosis:
+        // dropping them caused 403 -> -13). CR/LF still rejected.
+        player.setPropertyString("http-header-fields", "")
+        for ((k, v) in headers) {
+            if (k.equals("User-Agent", true) || k.equals("Range", true)) continue
+            if (k.any { it == ':' || it == '\r' || it == '\n' }) continue
+            if (v.any { it == '\r' || it == '\n' }) continue
+            player.command(
+                arrayOf("change-list", "http-header-fields", "append", "$k: $v"),
+            )
+        }
     }
 
     private fun fetchSubtitle(subtitleUrl: String) {
@@ -400,7 +433,15 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             wantPlaying = true
             startLoad(player)
         } else {
-            val tail = logTailText().lines().takeLast(6).joinToString("\n")
+            val lines = logTailText().lines()
+            val cause = lines.lastOrNull {
+                it.contains("HTTP error", true) || it.contains("403") ||
+                    it.contains("404") || it.contains("TLS", true) ||
+                    it.contains("certificate", true) ||
+                    it.contains("Failed to open", true) ||
+                    it.contains("error", true)
+            }?.take(180)
+            val tail = lines.takeLast(6).joinToString("\n")
             appContextRef?.let { ctx ->
                 runCatching {
                     File(ctx.filesDir, "mpv-log.txt").writeText(
@@ -409,7 +450,8 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
                 }
             }
             Bridge.nativeStatus(
-                "تعذر التشغيل: $reason — جرّب مصدرًا آخر من القائمة\n$tail",
+                "تعذر التشغيل: $reason — جرّب مصدرًا آخر من القائمة" +
+                    (cause?.let { "\nالسبب: $it" } ?: "") + "\n$tail",
             )
         }
     }
