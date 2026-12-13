@@ -127,9 +127,9 @@ object Bridge {
     fun versionName(): String = try {
         appContext?.packageManager
             ?.getPackageInfo(appContext!!.packageName, 0)?.versionName
-            ?: "0.2.3-phase1"
+            ?: "0.2.4-phase1"
     } catch (_: Exception) {
-        "0.2.3-phase1"
+        "0.2.4-phase1"
     }
 
     // SecureStore: called from Rust worker threads only.
