@@ -32,7 +32,8 @@ const MAX_ROWS: usize = 32;
 const SCROLL_QUIET: Duration = Duration::from_millis(220);
 /// Focus backdrop/logo/cycle settle debounce (single load path).
 const FOCUS_DEBOUNCE: Duration = Duration::from_millis(80);
-const MAX_POSTERS: usize = 448;
+/// 240 single-copy posters ≈ <120MB (perf-lab target).
+const MAX_POSTERS: usize = 240;
 const MAX_LIBRARY_ITEMS: usize = 300;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -155,6 +156,8 @@ struct Prefs {
     profile_index: Option<u8>,
     tmdb_prompt_dismissed: bool,
     tmdb_status: String,
+    #[serde(default)]
+    reconnect_trial: bool,
 }
 
 struct AppState {
@@ -189,7 +192,9 @@ struct AppState {
     tmdb_generation: u64,
     restoring: bool,
     login_in_flight: bool,
-    poster_order: std::collections::VecDeque<String>,
+    /// LRU stamps: key -> sequence (HashMap, no linear retain).
+    poster_order: HashMap<String, u64>,
+    poster_seq: u64,
     cache_label: String,
     tmdb_status: TmdbState,
     tmdb_masked: String,
@@ -204,7 +209,9 @@ struct AppState {
     sources_generation: u64,
     sources_diag: String,
     tmdb_id_cache: HashMap<String, (String, i64)>,
-    last_scroll: Option<Instant>,
+    /// Play-best pressed while sources still loading: play the
+    /// first excellent debrid source the moment it lands.
+    autoplay_armed: bool,
 }
 
 impl Default for AppState {
@@ -237,7 +244,8 @@ impl Default for AppState {
             tmdb_generation: 0,
             restoring: true,
             login_in_flight: false,
-            poster_order: std::collections::VecDeque::new(),
+            poster_order: HashMap::new(),
+            poster_seq: 0,
             cache_label: "فارغة".into(),
             tmdb_status: TmdbState::None,
             tmdb_masked: String::new(),
@@ -252,7 +260,7 @@ impl Default for AppState {
             sources_generation: 0,
             sources_diag: String::new(),
             tmdb_id_cache: HashMap::new(),
-            last_scroll: None,
+            autoplay_armed: false,
         }
     }
 }
@@ -261,7 +269,6 @@ type Shared = Arc<Mutex<AppState>>;
 static SYNC_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// URLs currently queued/loading across incremental poster spawns,
 /// so streaming rows never double-download the same poster.
-static POSTER_INFLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static SYNC_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
 static FIRST_POSTER_MS: AtomicU64 = AtomicU64::new(0);
 static FIRST_ROW_MS: AtomicU64 = AtomicU64::new(0);
@@ -277,8 +284,19 @@ fn mark_timing(cell: &AtomicU64, label: &str) {
         }
     }
 }
-fn inflight() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
-    POSTER_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+
+/// Last scroll time as perf-clock ms. Atomic, outside AppState:
+/// the rendering notifier reads it every frame and must never
+/// lock state that poster workers hold (Claude batch B).
+static LAST_SCROLL_MS: AtomicU64 = AtomicU64::new(0);
+/// Row index nearest the viewport (poster scheduler priority).
+static VISIBLE_ROW: AtomicU64 = AtomicU64::new(0);
+/// Posters arrived this sync (first-screen 90% perf mark).
+static POSTERS_ARRIVED: AtomicU64 = AtomicU64::new(0);
+
+fn scrolling_recently(window: Duration) -> bool {
+    let last = LAST_SCROLL_MS.load(Ordering::SeqCst);
+    last > 0 && crate::perf::elapsed_ms().saturating_sub(last) < window.as_millis() as u64
 }
 
 fn artwork_dir() -> PathBuf {
@@ -331,6 +349,7 @@ fn clear_profile_state(s: &mut AppState) {
     s.pin_error_count = 0;
     s.pin_busy = false;
     s.offline = false;
+    s.autoplay_armed = false;
     s.sync_status = "لم تتم المزامنة بعد".into();
 }
 
@@ -465,7 +484,7 @@ thread_local! {
 
 fn cached_slint_image(key: &str, img: &DecodedImage) -> slint::Image {
     // Sample checksum guards against a changed poster under same key.
-    let sample: u64 = img.rgba.iter().step_by(4099).map(|&b| b as u64).sum();
+    let sample: u64 = img.rgba_bytes().iter().step_by(4099).map(|&b| b as u64).sum();
     let cache_key = format!("{key}:{}x{}:{sample}", img.width, img.height);
     IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -506,13 +525,23 @@ fn lru_touch(order: &mut VecDeque<String>, key: &str) {
     order.push_back(key.to_string());
 }
 
-/// Oldest evictable key: LRU order, skipping protected (visible /
-/// focused) keys so scrolling never evicts what is on screen.
-fn lru_victim<'a>(
-    order: &'a VecDeque<String>,
+/// Stamp a poster key as most-recently used (O(1)).
+fn poster_touch(s: &mut AppState, key: &str) {
+    s.poster_seq += 1;
+    let seq = s.poster_seq;
+    s.poster_order.insert(key.to_string(), seq);
+}
+
+/// Oldest evictable key by LRU stamp, skipping protected keys.
+fn lru_victim(
+    order: &HashMap<String, u64>,
     protected: &HashSet<String>,
-) -> Option<&'a String> {
-    order.iter().find(|k| !protected.contains(*k))
+) -> Option<String> {
+    order
+        .iter()
+        .filter(|(k, _)| !protected.contains(*k))
+        .min_by_key(|(_, seq)| **seq)
+        .map(|(k, _)| k.clone())
 }
 
 fn poster_storage_key(title_key: &str, wide: bool) -> String {
@@ -714,7 +743,7 @@ fn apply_dirty_posters(state: &Shared, budget: usize) -> usize {
         let n = budget.min(s.dirty_posters.len());
         let taken: Vec<String> = s.dirty_posters.drain(..n).collect();
         for key in &taken {
-            lru_touch(&mut s.poster_order, key);
+            poster_touch(&mut s, key);
         }
         taken
     };
@@ -773,6 +802,63 @@ fn apply_dirty_posters(state: &Shared, budget: usize) -> usize {
     state.lock().unwrap().dirty_posters.len()
 }
 
+/// Perf-lab report (Claude diagnosis): timeline, counters and
+/// targets, shareable as text from Settings. No URLs/secrets:
+/// addon display names + timings only.
+fn perf_report(state: &Shared) -> String {
+    let (sources_diag, poster_bytes, poster_count, sync_status) = {
+        let s = state.lock().unwrap();
+        (
+            s.sources_diag.clone(),
+            s.posters.values().map(|i| i.byte_len()).sum::<usize>(),
+            s.posters.len(),
+            s.sync_status.clone(),
+        )
+    };
+    let (decode_p50, decode_p95) = images::decode_percentiles();
+    let playback = bridge::files_dir_path()
+        .and_then(|d| std::fs::read_to_string(d.join("perf-playback.txt")).ok())
+        .unwrap_or_else(|| "لا تشغيل بعد".into());
+    let mut out = String::from("EMBER — مختبر الأداء\n");
+    out.push_str(&format!("الإصدار: {}\n", core::VERSION));
+    out.push_str(&format!("المزامنة: {sync_status}\n\nالخط الزمني (من فتح التطبيق):\n"));
+    for line in crate::perf::timeline_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "\nأول صف {}ms • أول بوستر {}ms • كتالوجات {}ms • أول مصدر {}ms\n",
+        FIRST_ROW_MS.load(Ordering::SeqCst),
+        FIRST_POSTER_MS.load(Ordering::SeqCst),
+        CATALOG_DONE_MS.load(Ordering::SeqCst),
+        SOURCE_FIRST_MS.load(Ordering::SeqCst),
+    ));
+    out.push_str(&format!("{}\n", images::stats_line()));
+    out.push_str(&format!("{}\n", crate::poster_sched::stats_line()));
+    out.push_str(&format!(
+        "ذروة طلبات HTTP المتزامنة: {} • فك البوستر p50 {}ms p95 {}ms\n",
+        crate::perf::HTTP_PEAK.load(Ordering::SeqCst),
+        decode_p50,
+        decode_p95,
+    ));
+    out.push_str(&format!(
+        "أطول انتظار لقفل الحالة: {}ms • ذاكرة البوسترات: {}MB ({} بوستر)\n",
+        crate::perf::LOCK_WAIT_MAX_MS.load(Ordering::SeqCst),
+        poster_bytes / (1024 * 1024),
+        poster_count,
+    ));
+    out.push_str(&format!("{}\n", frame_stats_line()));
+    if !sources_diag.is_empty() {
+        out.push_str(&format!("{sources_diag}\n"));
+    }
+    out.push_str(&format!("التشغيل (loadfile ← أول إطار): {}\n", playback.trim()));
+    out.push_str(
+        "\nالأهداف: أول صف دافئ <400ms • بارد <2.5s • 90% بوسترات الشاشة الأولى دافئ <800ms • إطار تمرير p95 <8.3ms • أول مصدر <3s • ضغط المصدر ← أول إطار <2.5s • ذاكرة بوسترات <120MB\n",
+    );
+    out.push_str("البروتوكول: إيقاف قسري ثم فتح ×3 (بارد)، خروج للرئيسية وفتح ×3 (دافئ)، تمرير للآخر ×2، فتح نفس 3 أعمال وتشغيل أول مصدر، ثم مشاركة التقرير.\n");
+    out
+}
+
 fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     let s = state.lock().unwrap();
     ui.set_settings_profile_name(
@@ -794,7 +880,9 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     ui.set_settings_cache_size(format!("{} • {} • أول صف {}ms • أول بوستر {}ms • كتالوجات {}ms • أول مصدر {}ms", s.cache_label, images::stats_line(), FIRST_ROW_MS.load(Ordering::SeqCst), FIRST_POSTER_MS.load(Ordering::SeqCst), CATALOG_DONE_MS.load(Ordering::SeqCst), SOURCE_FIRST_MS.load(Ordering::SeqCst)).into());
     ui.set_settings_frame_stats(frame_stats_line().into());
     ui.set_settings_sources_diag(s.sources_diag.clone().into());
+    ui.set_settings_reconnect(s.prefs.reconnect_trial);
     drop(s);
+    ui.set_settings_perf_report(perf_report(state).into());
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ui.set_settings_version(
         VERSION.get_or_init(bridge::version_name).clone().into(),
@@ -846,38 +934,23 @@ fn ensure_fresh_session(state: &Shared) -> bool {
     }
 }
 
-/// Poster queue in visible-first order: column-major across rows
-/// (first items of every row before later items of the first row),
-/// library last, coalesced by URL so duplicates download once.
-/// Continue-watching cards are wide: they use the backdrop image
-/// (16:9) when available, stored under a "#wide" key so the same
-/// title's portrait poster elsewhere is unaffected.
-fn poster_queue(state: &Shared) -> Vec<(String, Vec<String>, bool)> {
-    let s = state.lock().unwrap();
-    let mut by_url: Vec<(String, Vec<String>, bool)> = Vec::new();
-    let push = |storage_key: String, url: String, wide: bool,
-                    by_url: &mut Vec<(String, Vec<String>, bool)>| {
-        if s.posters.contains_key(&storage_key) {
-            return;
-        }
-        if inflight().as_ref().map(|set| set.contains(&format!("{url}|{wide}"))).unwrap_or(false) {
-            return;
-        }
-        if let Some((_, keys, _)) =
-            by_url.iter_mut().find(|(u, _, w)| *u == url && *w == wide)
-        {
-            if !keys.contains(&storage_key) {
-                keys.push(storage_key);
-            }
-        } else {
-            by_url.push((url, vec![storage_key], wide));
-        }
-    };
-    let max_items = s.rows.iter().map(|(_, _, _, items)| items.len()).max().unwrap_or(0);
-    for idx in 0..max_items {
-        for (_, _, kind, items) in &s.rows {
-            if let Some(t) = items.get(idx) {
-                let wide = *kind == RowKind::ContinueWatching;
+/// Poster jobs in visible-first order: priority is (distance of
+/// the row from the visible row, index inside the row), coalesced
+/// by URL so duplicates download once. Continue-watching cards are
+/// wide: backdrop image (16:9) under a "#wide" key.
+fn poster_jobs(state: &Shared) -> Vec<(usize, usize, String, Vec<String>, bool)> {
+    // Snapshot candidates under lock (cheap clones only), dedupe
+    // outside the lock — no linear find under the state lock.
+    let candidates: Vec<(usize, usize, String, String, bool)> = {
+        let s = state.lock().unwrap();
+        let mut out = Vec::new();
+        for (row_idx, (_, _, kind, items)) in s.rows.iter().enumerate() {
+            let wide = *kind == RowKind::ContinueWatching;
+            for (idx, t) in items.iter().enumerate() {
+                let storage_key = poster_storage_key(&t.key, wide);
+                if s.posters.contains_key(&storage_key) {
+                    continue;
+                }
                 let url = if wide {
                     t.background
                         .as_ref()
@@ -887,110 +960,135 @@ fn poster_queue(state: &Shared) -> Vec<(String, Vec<String>, bool)> {
                     t.poster.clone()
                 };
                 if let Some(url) = url {
-                    push(poster_storage_key(&t.key, wide), url, wide, &mut by_url);
+                    out.push((row_idx, idx, storage_key, url, wide));
                 }
             }
         }
-    }
-    for t in &s.library_titles {
-        if let Some(url) = &t.poster {
-            push(t.key.clone(), url.clone(), false, &mut by_url);
+        let library_row = s.rows.len();
+        for (idx, t) in s.library_titles.iter().enumerate() {
+            if s.posters.contains_key(&t.key) {
+                continue;
+            }
+            if let Some(url) = &t.poster {
+                out.push((library_row, idx, t.key.clone(), url.clone(), false));
+            }
+        }
+        out
+    };
+    let visible = VISIBLE_ROW.load(Ordering::SeqCst) as usize;
+    let mut by_url: HashMap<(String, bool), usize> = HashMap::new();
+    let mut jobs: Vec<(usize, usize, String, Vec<String>, bool)> = Vec::new();
+    for (row_idx, idx, storage_key, url, wide) in candidates {
+        let distance = row_idx.abs_diff(visible);
+        match by_url.get(&(url.clone(), wide)) {
+            Some(&i) => {
+                if !jobs[i].3.contains(&storage_key) {
+                    jobs[i].3.push(storage_key);
+                }
+                jobs[i].0 = jobs[i].0.min(distance);
+                jobs[i].1 = jobs[i].1.min(idx);
+            }
+            None => {
+                by_url.insert((url.clone(), wide), jobs.len());
+                jobs.push((distance, idx, url, vec![storage_key], wide));
+            }
         }
     }
-    by_url
+    jobs
 }
 
+/// Enqueue poster work on the single fixed-thread scheduler.
+/// Cheap to call on every row arrival: dedupe lives in the
+/// scheduler, priority puts visible rows first, at most 6
+/// concurrent requests (per-host cap) for the whole app.
 fn spawn_poster_loading(state: Shared, generation: u64) {
-    let queue = Arc::new(poster_queue(&state));
-    if queue.is_empty() {
+    let jobs = poster_jobs(&state);
+    if jobs.is_empty() {
         return;
     }
-    bridge::stage(&format!("posters-queued-{}", queue.len()));
-    {
-        let mut set = inflight();
-        let set = set.get_or_insert_with(HashSet::new);
-        for (url, _, wide) in queue.iter() {
-            set.insert(format!("{url}|{wide}"));
-        }
-    }
-    let next = Arc::new(AtomicU64::new(0));
-    let done = Arc::new(AtomicU64::new(0));
-    // 16 workers: live benchmark optimum for HTTP/1.1 pooled
-    // (32 was slower: handshake contention; mawj caps 5/host on h2).
-    for _ in 0..16.min(queue.len()) {
+    bridge::stage(&format!("posters-queued-{}", jobs.len()));
+    for (distance, idx, url, keys, wide) in jobs {
         let state = state.clone();
-        let queue = queue.clone();
-        let next = next.clone();
-        let done = done.clone();
-        std::thread::spawn(move || {
+        let dedupe_key = format!("{url}|{wide}");
+        crate::poster_sched::submit(distance, idx, dedupe_key, move || {
+            if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            // Decode at card size (portrait 280x420, wide 640x360);
+            // thumbnail disk cache makes warm starts decode-free.
+            let (bucket_w, bucket_h) = if wide { (640, 360) } else { (280, 420) };
             let dir = artwork_dir();
-            loop {
-                if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
-                    return;
+            let Some(img) = images::load_artwork(&dir, &url, bucket_w, bucket_h) else {
+                return;
+            };
+            if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let lock_started = Instant::now();
+            let mut s = state.lock().unwrap();
+            crate::perf::note_lock_wait(lock_started.elapsed().as_millis() as u64);
+            for key in &keys {
+                s.posters.insert(key.clone(), img.clone());
+                poster_touch(&mut s, key);
+                if !s.dirty_posters.contains(key) {
+                    s.dirty_posters.push_back(key.clone());
                 }
-                let i = next.fetch_add(1, Ordering::SeqCst) as usize;
-                let Some((url, keys, wide)) = queue.get(i) else { break };
-                // No scroll pause: posters display during fling,
-                // exactly like mawj/Coil. Virtualized cards keep
-                // frame cost viewport-bound.
-                // Decode at card size (150x225 logical, ~2x on the
-                // tablet): portrait 300x450, wide backdrop 640x360.
-                let (bucket_w, bucket_h) =
-                    if *wide { (640, 360) } else { (280, 420) };
-                if let Some(img) = images::load_artwork(&dir, url, bucket_w, bucket_h) {
-                    let mut s = state.lock().unwrap();
-                    for key in keys {
-                        s.posters.insert(key.clone(), img.clone());
-                        lru_touch(&mut s.poster_order, key);
-                        if !s.dirty_posters.contains(key) {
-                            s.dirty_posters.push_back(key.clone());
-                        }
-                    }
-                    if FIRST_POSTER_MS.load(Ordering::SeqCst) == 0 {
-                        if let Some(t0) = *SYNC_STARTED.lock().unwrap_or_else(|e| e.into_inner()) {
-                            let ms = t0.elapsed().as_millis() as u64;
-                            if FIRST_POSTER_MS.compare_exchange(0, ms, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                                bridge::stage(&format!("first-poster-ms-{ms}"));
-                            }
-                        }
-                    }
-                    // LRU eviction protecting visible/focused keys.
-                    while s.posters.len() > MAX_POSTERS {
-                        let protected = protected_poster_keys(&s);
-                        match lru_victim(&s.poster_order, &protected).cloned() {
-                            Some(old) => {
-                                s.posters.remove(&old);
-                                s.dirty_posters.retain(|k| k != &old);
-                                s.poster_order.retain(|k| k != &old);
-                            }
-                            None => break,
-                        }
+            }
+            let arrived = POSTERS_ARRIVED.fetch_add(1, Ordering::SeqCst) + 1;
+            if arrived == 22 {
+                // ~90% of a first screenful (24 cards).
+                crate::perf::mark_once("posters-first-screen-90pct");
+            }
+            if FIRST_POSTER_MS.load(Ordering::SeqCst) == 0 {
+                if let Some(t0) = *SYNC_STARTED.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if FIRST_POSTER_MS
+                        .compare_exchange(0, ms, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        bridge::stage(&format!("first-poster-ms-{ms}"));
+                        crate::perf::mark_once("first-poster");
                     }
                 }
-                if let Some(set) = inflight().as_mut() {
-                    set.remove(&format!("{url}|{wide}"));
-                }
-                if done.fetch_add(1, Ordering::SeqCst) + 1 == queue.len() as u64 {
-                    bridge::stage(&format!("posters-done {}", images::stats_line()));
+            }
+            // LRU eviction: protected set computed once per batch,
+            // HashMap stamps (no linear retain per poster).
+            if s.posters.len() > MAX_POSTERS {
+                let protected = protected_poster_keys(&s);
+                while s.posters.len() > MAX_POSTERS {
+                    match lru_victim(&s.poster_order, &protected) {
+                        Some(old) => {
+                            s.posters.remove(&old);
+                            s.poster_order.remove(&old);
+                            s.dirty_posters.retain(|k| k != &old);
+                        }
+                        None => break,
+                    }
                 }
             }
         });
     }
 }
 
-// Persisted home snapshot: rows render instantly on cold start
-// (posters from disk cache), then streaming sync refreshes them.
-// Catalog metadata only — no addon URLs, tokens or source links.
+// Persisted home store (store.rs, stale-while-revalidate): rows,
+// library and progress render instantly on cold start, then the
+// streaming sync refreshes them. Catalog metadata only — no addon
+// URLs, tokens or source links ever land on disk here.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct HomeSnapshot {
+    #[serde(default)]
+    saved_at_unix: i64,
+    #[serde(default)]
+    profile: Option<Profile>,
     rows: Vec<(String, String, String, Vec<Title>)>,
     library_titles: Vec<Title>,
+    #[serde(default)]
+    library: Vec<core::LibraryItem>,
+    #[serde(default)]
+    progress: Vec<core::ProgressRecord>,
 }
 fn snapshot_path(profile_index: u8) -> PathBuf {
-    artwork_dir()
-        .parent()
-        .map(|d| d.join(format!("home-snapshot-{profile_index}.json")))
-        .unwrap_or_else(|| PathBuf::from(format!("home-snapshot-{profile_index}.json")))
+    crate::store::sibling(&artwork_dir(), &format!("home-snapshot-{profile_index}.json"))
 }
 fn save_home_snapshot(state: &Shared) {
     let (profile_index, snap) = {
@@ -1010,31 +1108,32 @@ fn save_home_snapshot(state: &Shared) {
             .collect();
         (
             profile.profile_index,
-            HomeSnapshot { rows, library_titles: s.library_titles.clone() },
+            HomeSnapshot {
+                saved_at_unix: core::now_unix(),
+                profile: Some(profile.clone()),
+                rows,
+                library_titles: s.library_titles.clone(),
+                library: s.library.clone(),
+                progress: s.progress.clone(),
+            },
         )
     };
     if snap.rows.is_empty() {
         return;
     }
-    if let Ok(bytes) = serde_json::to_vec(&snap) {
-        let path = snapshot_path(profile_index);
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
+    crate::store::save_json_atomic(&snapshot_path(profile_index), &snap);
 }
 fn load_home_snapshot(state: &Shared, profile_index: u8) -> bool {
-    let Ok(bytes) = std::fs::read(snapshot_path(profile_index)) else {
-        return false;
-    };
-    let Ok(snap) = serde_json::from_slice::<HomeSnapshot>(&bytes) else {
+    let Some(snap) = crate::store::load_json::<HomeSnapshot>(&snapshot_path(profile_index))
+    else {
         return false;
     };
     if snap.rows.is_empty() {
         return false;
     }
     let mut s = state.lock().unwrap();
+    s.library = snap.library;
+    s.progress = snap.progress;
     s.library_titles = snap.library_titles;
     s.rows = snap
         .rows
@@ -1061,6 +1160,48 @@ fn load_home_snapshot(state: &Shared, profile_index: u8) -> bool {
         s.titles.entry(t.key.clone()).or_insert(t);
     }
     true
+}
+
+/// Stored profile for instant warm start (verified in background;
+/// PIN profiles are never auto-entered).
+fn stored_profile(profile_index: u8) -> Option<Profile> {
+    crate::store::load_json::<HomeSnapshot>(&snapshot_path(profile_index))
+        .and_then(|snap| snap.profile)
+        .filter(|p| p.profile_index == profile_index && !p.pin_enabled)
+}
+
+// Manifest cache: parsed manifests keyed by hash of the configured
+// URL (the URL itself never touches disk). Fresh (<24h) manifests
+// are used with zero network wait; refresh runs in background.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct ManifestCache {
+    entries: Vec<(String, i64, core::Manifest)>,
+}
+fn manifest_cache_path(profile_index: u8) -> PathBuf {
+    crate::store::sibling(&artwork_dir(), &format!("manifests-{profile_index}.json"))
+}
+fn load_manifest_cache(profile_index: u8) -> HashMap<String, (i64, core::Manifest)> {
+    crate::store::load_json::<ManifestCache>(&manifest_cache_path(profile_index))
+        .map(|cache| {
+            cache
+                .entries
+                .into_iter()
+                .map(|(key, saved_at, manifest)| (key, (saved_at, manifest)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn save_manifest_cache(
+    profile_index: u8,
+    entries: &HashMap<String, (i64, core::Manifest)>,
+) {
+    let cache = ManifestCache {
+        entries: entries
+            .iter()
+            .map(|(k, (saved_at, manifest))| (k.clone(), *saved_at, manifest.clone()))
+            .collect(),
+    };
+    crate::store::save_json_atomic(&manifest_cache_path(profile_index), &cache);
 }
 
 fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>) {
@@ -1153,7 +1294,10 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
     FIRST_POSTER_MS.store(0, Ordering::SeqCst);
     FIRST_ROW_MS.store(0, Ordering::SeqCst);
     CATALOG_DONE_MS.store(0, Ordering::SeqCst);
+    POSTERS_ARRIVED.store(0, Ordering::SeqCst);
+    crate::perf::mark("sync-start");
     std::thread::spawn(move || {
+        crate::perf::mark("session-restored");
         if !ensure_fresh_session(&state) {
             let state2 = state.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -1200,11 +1344,13 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             Library(Result<Vec<LibraryItem>, CoreError>),
             Progress(Result<Vec<ProgressRecord>, CoreError>),
             AddonRows(Result<Vec<core::AddonRow>, CoreError>),
-            Manifest(Result<Addon, CoreError>),
-            CatalogsDone,
+            /// (result, manifest-cache key, served-from-cache)
+            Manifest(Result<Addon, CoreError>, String, bool),
             Row(usize, String, String, Vec<Title>),
             CatalogFailed(bool),
         }
+        let manifest_cache: Arc<Mutex<HashMap<String, (i64, core::Manifest)>>> =
+            Arc::new(Mutex::new(load_manifest_cache(idx)));
         let (ev_tx, ev_rx) = std::sync::mpsc::channel::<SyncEvent>();
         // Preconnect account + image hosts while pulls run.
         core::preconnect_urls(
@@ -1319,6 +1465,7 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 .collect();
             compose_rows(state, snapshot);
             mark_timing(&FIRST_ROW_MS, "first-row");
+            crate::perf::mark_once("first-row");
             let state2 = state.clone();
             let weak2 = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -1336,6 +1483,7 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             match event {
                 SyncEvent::Library(res) => {
                     pending -= 1;
+                    crate::perf::mark("library-arrived");
                     match res {
                         Ok(library) => state.lock().unwrap().library = library,
                         Err(e) => {
@@ -1348,6 +1496,7 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 }
                 SyncEvent::Progress(res) => {
                     pending -= 1;
+                    crate::perf::mark("progress-arrived");
                     match res {
                         Ok(progress) => state.lock().unwrap().progress = progress,
                         Err(e) => {
@@ -1360,6 +1509,7 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 }
                 SyncEvent::AddonRows(res) => {
                     pending -= 1;
+                    crate::perf::mark("addon-rows-arrived");
                     match res {
                         Ok(rows) => {
                             let enabled: Vec<_> =
@@ -1373,8 +1523,69 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                             }
                             for row in enabled {
                                 let tx = ev_tx.clone();
+                                let cache = manifest_cache.clone();
+                                let idx = idx;
                                 std::thread::spawn(move || {
-                                    let _ = tx.send(SyncEvent::Manifest(core::fetch_addon(&row)));
+                                    let started = Instant::now();
+                                    let key =
+                                        crate::store::hash_key(row.manifest_url.expose());
+                                    let cached = cache
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&key)
+                                        .cloned();
+                                    let fresh = cached
+                                        .as_ref()
+                                        .map(|(saved_at, _)| {
+                                            core::now_unix() - saved_at < 24 * 3600
+                                        })
+                                        .unwrap_or(false);
+                                    if fresh {
+                                        if let Some((_, manifest)) = cached {
+                                            // Zero-wait: catalogs queue now,
+                                            // manifest refreshes in background.
+                                            let name = manifest.name.clone();
+                                            let addon = core::addon_from_cached_manifest(
+                                                &row, manifest,
+                                            );
+                                            crate::perf::mark(&format!(
+                                                "manifest-cached {name} {}ms",
+                                                started.elapsed().as_millis()
+                                            ));
+                                            let _ = tx.send(SyncEvent::Manifest(
+                                                addon, key.clone(), true,
+                                            ));
+                                            if let Ok(fresh_addon) =
+                                                core::fetch_addon(&row)
+                                            {
+                                                let mut cache = cache
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                cache.insert(
+                                                    key,
+                                                    (
+                                                        core::now_unix(),
+                                                        fresh_addon.manifest,
+                                                    ),
+                                                );
+                                                save_manifest_cache(idx, &cache);
+                                            }
+                                            return;
+                                        }
+                                    }
+                                    let result = core::fetch_addon(&row);
+                                    match &result {
+                                        Ok(addon) => crate::perf::mark(&format!(
+                                            "manifest {} {}ms",
+                                            addon.manifest.name,
+                                            started.elapsed().as_millis()
+                                        )),
+                                        Err(_) => crate::perf::mark(&format!(
+                                            "manifest-failed {}ms",
+                                            started.elapsed().as_millis()
+                                        )),
+                                    }
+                                    let _ = tx.send(SyncEvent::Manifest(result, key, false));
                                 });
                             }
                         }
@@ -1385,10 +1596,20 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                         }
                     }
                 }
-                SyncEvent::Manifest(res) => {
+                SyncEvent::Manifest(res, cache_key, from_cache) => {
                     manifests_pending -= 1;
                     match res {
                         Ok(addon) => {
+                            if !from_cache {
+                                let mut cache = manifest_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                cache.insert(
+                                    cache_key,
+                                    (core::now_unix(), addon.manifest.clone()),
+                                );
+                                save_manifest_cache(idx, &cache);
+                            }
                             addons.push(addon.clone());
                             state.lock().unwrap().addons = addons.clone();
                             for decl in addon.manifest.catalogs.iter().filter(|d| d.browsable()) {
@@ -1411,7 +1632,6 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                         job_tx = None; // close catalog pool
                     }
                 }
-                SyncEvent::CatalogsDone => {}
                 SyncEvent::Row(order, id, label, titles) => {
                     catalogs_pending -= 1;
                     catalog_rows.push((order, id, label, titles));
@@ -1452,6 +1672,7 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             failures.push("بعض الكتالوجات");
         }
         mark_timing(&CATALOG_DONE_MS, "catalogs-done");
+        crate::perf::mark("catalogs-done");
         catalog_rows.sort_by_key(|(i, _, _, _)| *i);
         let catalog_rows: Vec<(String, String, Vec<Title>)> = catalog_rows
             .into_iter()
@@ -1531,6 +1752,62 @@ fn after_login(state: Shared, weak: slint::Weak<PlayerWindow>) {
         s.login_in_flight = false;
         s.auth_generation
     };
+    // Warm start: enter the stored profile immediately (snapshot
+    // home renders now); pull_profiles below verifies in the
+    // background and only surfaces if the profile vanished.
+    let stored = state
+        .lock()
+        .unwrap()
+        .prefs
+        .profile_index
+        .and_then(stored_profile);
+    if let Some(profile) = stored {
+        let state2 = state.clone();
+        let weak2 = weak.clone();
+        let entered = profile.profile_index;
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak2.upgrade() {
+                if state2.lock().unwrap().auth_generation == generation {
+                    ui.set_login_busy(false);
+                    ui.set_login_error(SharedString::default());
+                    enter_profile(&ui, &state2, profile);
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let Some((client, session)) = client_and_session(&state) else { return };
+            match client.pull_profiles(&session) {
+                Ok(profiles) => {
+                    if state.lock().unwrap().auth_generation != generation {
+                        return;
+                    }
+                    crate::perf::mark("profiles-verified");
+                    let still_valid = profiles
+                        .iter()
+                        .any(|p| p.profile_index == entered && !p.pin_enabled);
+                    state.lock().unwrap().profiles = profiles;
+                    if !still_valid {
+                        let state2 = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                show_profiles(&ui, &state2);
+                            }
+                        });
+                    }
+                }
+                Err(CoreError::SessionInvalid) => {
+                    let state2 = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            force_login(&ui, &state2, "انتهت الجلسة. سجّل الدخول مجددًا");
+                        }
+                    });
+                }
+                Err(_) => {} // offline: snapshot home stays usable
+            }
+        });
+        return;
+    }
     std::thread::spawn(move || {
         let Some((client, session)) = client_and_session(&state) else {
             let _ = slint::invoke_from_event_loop(move || {
@@ -1599,8 +1876,10 @@ fn enter_profile(ui: &PlayerWindow, state: &Shared, profile: Profile) {
     ui.set_home_state(if snapshot_loaded { LoadState::Ready } else { LoadState::Loading });
     ui.set_library_state(if snapshot_loaded { LoadState::Ready } else { LoadState::Loading });
     set_screen(ui, state, Screen::Home);
+    crate::perf::mark("profile-entered");
     if snapshot_loaded {
         refresh_home_models(ui, state);
+        crate::perf::mark_once("first-row-snapshot");
         spawn_poster_loading(state.clone(), generation);
     }
     refresh_settings(ui, state);
@@ -1813,8 +2092,9 @@ fn focus_title(ui: &PlayerWindow, state: &Shared, key: &str) {
         s.cycle_posters.clear();
         s.focus_generation += 1;
         // Focused poster is protected from LRU eviction.
-        lru_touch(&mut s.poster_order, key);
-        lru_touch(&mut s.poster_order, &poster_storage_key(key, true));
+        poster_touch(&mut s, key);
+        let wide_key = poster_storage_key(key, true);
+        poster_touch(&mut s, &wide_key);
         (s.titles.get(key).cloned(), s.focus_generation)
     };
     let Some(title) = title else { return };
@@ -1933,6 +2213,7 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
         let mut s = state.lock().unwrap();
         s.sources_generation += 1;
         s.sources.clear();
+        s.autoplay_armed = false;
         s.sources_for = item_id.clone();
         s.sources_diag.clear();
         SOURCE_FIRST_MS.store(0, Ordering::SeqCst);
@@ -1951,6 +2232,7 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
             arrived += 1;
             if !sources.is_empty() && SOURCE_FIRST_MS.load(Ordering::SeqCst) == 0 {
                 SOURCE_FIRST_MS.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                crate::perf::mark("first-source");
             }
             diag_lines.push(match &diag.error {
                 Some(e) => format!("{}: {e} ({}ms)", diag.addon_name, diag.ms),
@@ -1992,6 +2274,28 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
                     publish_sources(&ui, &state2, done, pending);
                 }
             });
+            // Autoplay first excellent debrid (Claude batch C):
+            // play-best pressed while loading arms this; the first
+            // excellent cached source plays without waiting for
+            // every addon to answer.
+            let should_play = {
+                let mut s = state.lock().unwrap();
+                if s.autoplay_armed
+                    && s.sources_generation == generation
+                    && s.sources.iter().any(|src| {
+                        src.class == SourceClass::Debrid && src.score >= 3800
+                    })
+                {
+                    s.autoplay_armed = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_play {
+                crate::perf::mark("autoplay-excellent-debrid");
+                play_source(&state, None);
+            }
         });
         if total == 0 {
             let state2 = state.clone();
@@ -2387,6 +2691,7 @@ fn frame_stats_line() -> String {
 // ------------------------------------------------------------- main UI
 
 pub fn run_player() {
+    crate::perf::mark("app-start");
     bridge::stage("player-run-ui-start");
     let ui = PlayerWindow::new().expect("failed to create PlayerWindow");
     let state: Shared = Arc::new(Mutex::new(AppState::default()));
@@ -2419,7 +2724,8 @@ pub fn run_player() {
     // the bench). Only intervals while scrolling recently count;
     // idle gaps between redraws are not frame times.
     {
-        let state = state.clone();
+        // Render thread never locks AppState (Claude batch B):
+        // scroll state is an atomic perf-clock timestamp.
         let _ = ui.window().set_rendering_notifier(move |render_state, _api| {
             if !matches!(render_state, slint::RenderingState::BeforeRendering) {
                 return;
@@ -2431,12 +2737,7 @@ pub fn run_player() {
             if !(1.0..=100.0).contains(&interval_ms) {
                 return;
             }
-            let scrolling = state
-                .lock()
-                .unwrap()
-                .last_scroll
-                .map(|t| t.elapsed() < Duration::from_millis(600))
-                .unwrap_or(false);
+            let scrolling = scrolling_recently(Duration::from_millis(600));
             if scrolling {
                 let mut times = FRAME_INTERVALS_MS.lock().unwrap();
                 times.push_back(interval_ms);
@@ -2459,12 +2760,7 @@ pub fn run_player() {
         tick_timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
             ticks += 1;
             let Some(ui) = weak.upgrade() else { return };
-            let scrolling = state
-                .lock()
-                .unwrap()
-                .last_scroll
-                .map(|t| t.elapsed() < SCROLL_QUIET)
-                .unwrap_or(false);
+            let scrolling = scrolling_recently(SCROLL_QUIET);
             if matches!(ui.get_screen(), Screen::Home | Screen::Library) {
                 // Ordered arrivals applied immediately, even mid-fling.
                 apply_dirty_posters(&state, 128);
@@ -2472,6 +2768,7 @@ pub fn run_player() {
             // Frame stats: live in Settings, breadcrumb every ~10s
             // when new scroll samples arrived (exportable log).
             if ticks % 100 == 0 && ui.get_screen() == Screen::Settings {
+                ui.set_settings_perf_report(perf_report(&state).into());
                 ui.set_settings_frame_stats(frame_stats_line().into());
     ui.set_settings_sources_diag(state.lock().unwrap().sources_diag.clone().into());
             }
@@ -3293,8 +3590,15 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
     }
     {
         let state = state.clone();
-        ui.on_row_scrolled(move |_row| {
-            state.lock().unwrap().last_scroll = Some(Instant::now());
+        ui.on_row_scrolled(move |row| {
+            LAST_SCROLL_MS.store(crate::perf::elapsed_ms(), Ordering::SeqCst);
+            // Visible-row hint for poster priority (row id -> index).
+            if let Ok(s) = state.try_lock() {
+                if let Some(idx) = s.rows.iter().position(|(id, _, _, _)| id == row.as_str())
+                {
+                    VISIBLE_ROW.store(idx as u64, Ordering::SeqCst);
+                }
+            }
         });
     }
     {
@@ -3331,7 +3635,21 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
 
     {
         let state = state.clone();
-        ui.on_play_best(move || play_source(&state, None));
+        ui.on_play_best(move || {
+            let has_debrid = state
+                .lock()
+                .unwrap()
+                .sources
+                .iter()
+                .any(|src| src.class == SourceClass::Debrid);
+            if has_debrid {
+                play_source(&state, None);
+            } else {
+                // Arm autoplay: first excellent debrid plays on
+                // arrival instead of waiting for all addons.
+                state.lock().unwrap().autoplay_armed = true;
+            }
+        });
     }
     {
         let state = state.clone();
@@ -3516,6 +3834,27 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         bridge::stage(&format!("frame-stats {}", frame_stats_line()));
         bridge::export_log();
     });
+    {
+        let state = state.clone();
+        ui.on_share_perf(move || bridge::share_text(&perf_report(&state)));
+    }
+    {
+        let state = state.clone();
+        ui.on_copy_perf(move || bridge::copy_text(&perf_report(&state)));
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_reconnect_toggled(move |on| {
+            state.lock().unwrap().prefs.reconnect_trial = on;
+            bridge::set_reconnect_trial(on);
+            let state2 = state.clone();
+            std::thread::spawn(move || save_prefs(&state2));
+            if let Some(ui) = weak.upgrade() {
+                refresh_settings(&ui, &state);
+            }
+        });
+    }
     ui.on_open_bench(bridge::open_bench);
     ui.on_open_diagnostics(bridge::open_diagnostics);
     // Local-file playback lives in the bench activity (full mpv
@@ -3545,11 +3884,13 @@ mod smoothness_tests {
 
     #[test]
     fn lru_victim_skips_protected_visible_keys() {
-        let order: VecDeque<String> =
-            ["visible", "old", "new"].iter().map(|s| s.to_string()).collect();
+        let order: HashMap<String, u64> = [("visible", 1), ("old", 2), ("new", 3)]
+            .iter()
+            .map(|(k, v)| (k.to_string(), *v))
+            .collect();
         let protected: HashSet<String> = ["visible".to_string()].into_iter().collect();
-        assert_eq!(lru_victim(&order, &protected).map(|s| s.as_str()), Some("old"));
-        let all: HashSet<String> = order.iter().cloned().collect();
+        assert_eq!(lru_victim(&order, &protected).as_deref(), Some("old"));
+        let all: HashSet<String> = order.keys().cloned().collect();
         assert!(lru_victim(&order, &all).is_none());
     }
 

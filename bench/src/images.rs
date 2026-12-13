@@ -25,6 +25,7 @@ pub static STAT_NETWORK: AtomicU64 = AtomicU64::new(0);
 pub static STAT_HTTP_FAIL: AtomicU64 = AtomicU64::new(0);
 pub static STAT_DECODE_FAIL: AtomicU64 = AtomicU64::new(0);
 pub static STAT_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static STAT_THUMB_HIT: AtomicU64 = AtomicU64::new(0);
 pub static STAT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PATTERN: Mutex<String> = Mutex::new(String::new());
 static MS_SAMPLES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -52,9 +53,10 @@ pub fn stats_line() -> String {
         if v.is_empty() { 0 } else { v.sort_unstable(); v[(v.len() * 95 / 100).min(v.len() - 1)] }
     };
     format!(
-        "بوسترات: ناجح {} • كاش {} • شبكة {} • فشل {} • فك {} • متوسط {}ms • p95 {}ms • {}MB • آخر {}",
+        "بوسترات: ناجح {} • كاش {} • مصغّرات {} • شبكة {} • فشل {} • فك {} • متوسط {}ms • p95 {}ms • {}MB • آخر {}",
         ok,
         STAT_CACHE_HIT.load(Ordering::SeqCst),
+        STAT_THUMB_HIT.load(Ordering::SeqCst),
         STAT_NETWORK.load(Ordering::SeqCst),
         STAT_HTTP_FAIL.load(Ordering::SeqCst),
         STAT_DECODE_FAIL.load(Ordering::SeqCst),
@@ -79,22 +81,32 @@ pub fn generation_current(g: u64) -> bool {
     GENERATION.load(Ordering::SeqCst) == g
 }
 
+/// Single-copy poster (Claude batch B): the decoded pixels live in
+/// a SharedPixelBuffer (refcounted, Send). Cloning a DecodedImage
+/// and converting to slint::Image are both O(1) — no second RGBA
+/// copy in a UI-thread cache.
 #[derive(Clone)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// RGBA8, width*height*4.
-    pub rgba: Vec<u8>,
+    pub buffer: slint::SharedPixelBuffer<slint::Rgba8Pixel>,
 }
 
 impl DecodedImage {
-    pub fn to_slint(&self) -> slint::Image {
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
         let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-            &self.rgba,
-            self.width,
-            self.height,
+            &rgba, width, height,
         );
-        slint::Image::from_rgba8(buffer)
+        DecodedImage { width, height, buffer }
+    }
+    pub fn rgba_bytes(&self) -> &[u8] {
+        self.buffer.as_bytes()
+    }
+    pub fn byte_len(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * 4
+    }
+    pub fn to_slint(&self) -> slint::Image {
+        slint::Image::from_rgba8(self.buffer.clone())
     }
 }
 
@@ -276,7 +288,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
     if rgba.len() != npix * 4 {
         return None;
     }
-    Some(DecodedImage { width: w, height: h, rgba })
+    Some(DecodedImage::from_rgba(w, h, rgba))
 }
 
 fn decode_webp(bytes: &[u8]) -> Option<DecodedImage> {
@@ -298,7 +310,7 @@ fn decode_webp(bytes: &[u8]) -> Option<DecodedImage> {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
     }
-    Some(DecodedImage { width: w, height: h, rgba })
+    Some(DecodedImage::from_rgba(w, h, rgba))
 }
 
 fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
@@ -348,7 +360,7 @@ fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
     if rgba.len() != (w as usize) * (h as usize) * 4 {
         return None;
     }
-    Some(DecodedImage { width: w, height: h, rgba })
+    Some(DecodedImage::from_rgba(w, h, rgba))
 }
 
 /// Box-average downscale (integer factor steps then exact resize by
@@ -356,8 +368,8 @@ fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
 /// area-average pass is fast enough off-thread for poster buckets,
 /// and backdrops usually decode near screen size already).
 fn downscale(img: DecodedImage, max_w: u32, max_h: u32) -> DecodedImage {
-    if img.rgba.len() != (img.width as usize) * (img.height as usize) * 4 {
-        return DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 0] };
+    if img.rgba_bytes().len() != (img.width as usize) * (img.height as usize) * 4 {
+        return DecodedImage::from_rgba(1, 1, vec![0, 0, 0, 0]);
     }
     if img.width <= max_w && img.height <= max_h {
         return img;
@@ -381,7 +393,7 @@ fn downscale(img: DecodedImage, max_w: u32, max_h: u32) -> DecodedImage {
                 for x in x0..x1 {
                     let i = row + (x * 4) as usize;
                     for c in 0..4 {
-                        sums[c] += img.rgba[i + c] as u64;
+                        sums[c] += img.rgba_bytes()[i + c] as u64;
                     }
                     count += 1;
                 }
@@ -392,12 +404,58 @@ fn downscale(img: DecodedImage, max_w: u32, max_h: u32) -> DecodedImage {
             }
         }
     }
-    DecodedImage { width: out_w, height: out_h, rgba: out }
+    DecodedImage::from_rgba(out_w, out_h, out)
+}
+
+fn thumb_file(dir: &Path, url: &str, max_w: u32, max_h: u32) -> PathBuf {
+    dir.join(format!("{}-{}x{}.thumb", cache_key(url), max_w, max_h))
+}
+
+/// Final-size thumbnail on disk (raw RGBA + 8-byte header): warm
+/// starts skip JPEG decode + downscale entirely (Claude batch B).
+fn read_thumb(dir: &Path, url: &str, max_w: u32, max_h: u32) -> Option<DecodedImage> {
+    let bytes = std::fs::read(thumb_file(dir, url, max_w, max_h)).ok()?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let h = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if !dimensions_ok(w, h) || w > max_w || h > max_h {
+        return None;
+    }
+    if bytes.len() != 8 + (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    STAT_THUMB_HIT.fetch_add(1, Ordering::SeqCst);
+    Some(DecodedImage::from_rgba(w, h, bytes[8..].to_vec()))
+}
+
+fn write_thumb(dir: &Path, url: &str, max_w: u32, max_h: u32, img: &DecodedImage) {
+    let file = thumb_file(dir, url, max_w, max_h);
+    let mut bytes = Vec::with_capacity(8 + img.byte_len());
+    bytes.extend_from_slice(&img.width.to_le_bytes());
+    bytes.extend_from_slice(&img.height.to_le_bytes());
+    bytes.extend_from_slice(img.rgba_bytes());
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = file.with_extension(format!("tmp{}-{unique}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &file);
+    }
 }
 
 /// Fetch + decode one artwork URL at a bucket. Worker-thread only.
+/// Card-size buckets (posters/stills) use the thumbnail cache;
+/// backdrops/logos decode from the encoded cache as before.
 pub fn load_artwork(cache_dir: &Path, url: &str, max_w: u32, max_h: u32) -> Option<DecodedImage> {
     let started = std::time::Instant::now();
+    let thumbable = max_w <= 640 && max_h <= 640;
+    if thumbable {
+        if let Some(img) = read_thumb(cache_dir, url, max_w, max_h) {
+            STAT_OK.fetch_add(1, Ordering::SeqCst);
+            return Some(img);
+        }
+    }
     let bytes = fetch_encoded(cache_dir, url)?;
     match decode_bucket(&bytes, max_w, max_h) {
         Some(img) => {
@@ -408,6 +466,9 @@ pub fn load_artwork(cache_dir: &Path, url: &str, max_w: u32, max_h: u32) -> Opti
                 if v.len() >= 1024 { v.remove(0); }
                 v.push(elapsed);
             }
+            if thumbable {
+                write_thumb(cache_dir, url, max_w, max_h, &img);
+            }
             Some(img)
         }
         None => {
@@ -417,6 +478,16 @@ pub fn load_artwork(cache_dir: &Path, url: &str, max_w: u32, max_h: u32) -> Opti
             None
         }
     }
+}
+
+/// Decode/load p50+p95 for the perf lab.
+pub fn decode_percentiles() -> (u64, u64) {
+    let mut v = MS_SAMPLES.lock().map(|g| g.clone()).unwrap_or_default();
+    if v.is_empty() {
+        return (0, 0);
+    }
+    v.sort_unstable();
+    (v[v.len() / 2], v[(v.len() * 95 / 100).min(v.len() - 1)])
 }
 
 #[cfg(test)]
@@ -432,14 +503,10 @@ mod tests {
 
     #[test]
     fn downscale_preserves_aspect_and_alpha() {
-        let img = DecodedImage {
-            width: 4,
-            height: 2,
-            rgba: vec![255u8; 4 * 2 * 4],
-        };
+        let img = DecodedImage::from_rgba(4, 2, vec![255u8; 4 * 2 * 4]);
         let out = downscale(img, 2, 2);
         assert_eq!((out.width, out.height), (2, 1));
-        assert!(out.rgba.iter().all(|&b| b == 255));
+        assert!(out.rgba_bytes().iter().all(|&b| b == 255));
     }
 
     #[test]

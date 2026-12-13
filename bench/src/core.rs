@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.3.6-phase2";
-pub const USER_AGENT: &str = "EMBER/0.3.6-phase2 (Android)";
+pub const VERSION: &str = "0.3.8-phase2";
+pub const USER_AGENT: &str = "EMBER/0.3.8-phase2 (Android)";
 
 // Default public client config for the hosted account service. The
 // publishable (anon) key is designed to ship in clients; row-level
@@ -123,29 +123,31 @@ pub type CoreResult<T> = Result<T, CoreError>;
 
 // ---------------------------------------------------------------- HTTP
 
-/// Shared agents: connection pooling + TLS session reuse across all
-/// requests. Creating an Agent per request (the old behaviour) forced
-/// a fresh TCP+TLS handshake for every poster.
-fn agent(timeout_secs: u64) -> ureq::Agent {
+/// One shared pooled agent for everything: connection + TLS reuse
+/// across catalogs/posters/sources. Per-request timeouts override
+/// the agent default via ureq's request-level config, so a 6s
+/// manifest budget is really 6s (the old two-agent split silently
+/// stretched a 15s source budget to 20s, 40s with retry).
+/// No OkHttp/JNI engine (Claude diagnosis): with the poster
+/// scheduler capping concurrency at 6/host, HTTP/1.1 pooled reuse
+/// costs one handshake per connection, not per poster. HTTP/2 is
+/// re-decided only from perf-lab measurements after this batch.
+fn agent() -> ureq::Agent {
     use std::sync::OnceLock;
-    // Two pooled agents only (artwork vs interactive): one pool per
-    // timeout value fragmented connections/TLS sessions per host and
-    // took a global lock on every request.
-    static ART: OnceLock<ureq::Agent> = OnceLock::new();
-    static API: OnceLock<ureq::Agent> = OnceLock::new();
-    let cell = if timeout_secs <= 8 { &ART } else { &API };
-    cell.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(if timeout_secs <= 8 { 8 } else { 20 })))
-            .max_idle_connections(64)
-            .max_idle_connections_per_host(32)
-            .user_agent(USER_AGENT)
-            .http_status_as_error(false)
-            .build()
-            .into()
-    })
-    .clone()
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(5)))
+                .timeout_global(Some(Duration::from_secs(20)))
+                .max_idle_connections(32)
+                .max_idle_connections_per_host(8)
+                .user_agent(USER_AGENT)
+                .http_status_as_error(false)
+                .build()
+                .into()
+        })
+        .clone()
 }
 
 pub struct HttpResponse {
@@ -184,10 +186,8 @@ fn map_status(resp: &HttpResponse) -> CoreResult<()> {
     }
 }
 
-/// One raw request through the fastest engine available: OkHttp
-/// HTTP/2 via the Kotlin shim on Android (measured 64 posters:
-/// h2 2.2s vs ureq HTTP/1.1 pooled 4.0s), ureq on host tests.
-/// URL/headers may carry secrets: never logged here or in Kotlin.
+/// One raw request through pooled ureq with an exact per-request
+/// global timeout. URL/headers may carry secrets: never logged.
 fn http_raw(
     method: &str,
     url: &str,
@@ -196,59 +196,41 @@ fn http_raw(
     timeout_secs: u64,
     cap: usize,
 ) -> CoreResult<HttpResponse> {
-    #[cfg(target_os = "android")]
-    {
-        let mut map = serde_json::Map::new();
-        map.insert(
-            "User-Agent".into(),
-            serde_json::Value::String(USER_AGENT.into()),
-        );
-        for (k, v) in headers {
-            map.insert((*k).into(), serde_json::Value::String((*v).into()));
-        }
-        let headers_json = serde_json::Value::Object(map).to_string();
-        let envelope = crate::bridge::http_request(
-            method,
-            url,
-            &headers_json,
-            body,
-            (timeout_secs * 1000) as i64,
-            cap as i64,
-        )
-        .ok_or(CoreError::Network)?;
-        if envelope.len() < 6 {
-            return Err(CoreError::Network);
-        }
-        let status = u16::from_be_bytes([envelope[0], envelope[1]]);
-        let retry = u32::from_be_bytes([envelope[2], envelope[3], envelope[4], envelope[5]]);
-        return Ok(HttpResponse {
-            status,
-            body: envelope[6..].to_vec(),
-            retry_after_secs: if retry > 0 { Some(retry as u64) } else { None },
-        });
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let resp = if method == "POST" {
-            let mut req = agent(timeout_secs).post(url);
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            req.send(body.unwrap_or(&[]).to_vec())
-        } else {
-            let mut req = agent(timeout_secs).get(url);
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            req.call()
-        }
-        .map_err(|_| CoreError::Network)?;
-        read_capped(resp, cap)
-    }
+    crate::perf::http_enter();
+    let result = http_raw_inner(method, url, headers, body, timeout_secs, cap);
+    crate::perf::http_exit();
+    result
 }
 
-/// Warm DNS+TCP+TLS for the hosts behind these URLs (hostnames
-/// only cross to Kotlin; paths/queries/secrets never do).
+fn http_raw_inner(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout_secs: u64,
+    cap: usize,
+) -> CoreResult<HttpResponse> {
+    let timeout = Some(Duration::from_secs(timeout_secs.max(1)));
+    let resp = if method == "POST" {
+        let mut req = agent().post(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.config().timeout_global(timeout).build()
+            .send(body.unwrap_or(&[]).to_vec())
+    } else {
+        let mut req = agent().get(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.config().timeout_global(timeout).build().call()
+    }
+    .map_err(|_| CoreError::Network)?;
+    read_capped(resp, cap)
+}
+
+/// Warm DNS+TCP+TLS for the hosts behind these URLs on a background
+/// thread (hostnames only; paths/queries/secrets never requested).
 pub fn preconnect_urls<'a>(urls: impl Iterator<Item = &'a str>) {
     let mut hosts: Vec<String> = Vec::new();
     for url in urls {
@@ -259,13 +241,18 @@ pub fn preconnect_urls<'a>(urls: impl Iterator<Item = &'a str>) {
                 hosts.push(host.to_string());
             }
         }
-        if hosts.len() >= 24 {
+        if hosts.len() >= 12 {
             break;
         }
     }
-    if !hosts.is_empty() {
-        crate::bridge::preconnect(&serde_json::json!(hosts).to_string());
+    if hosts.is_empty() {
+        return;
     }
+    std::thread::spawn(move || {
+        for host in hosts {
+            let _ = http_raw("GET", &format!("https://{host}/"), &[], None, 4, 4096);
+        }
+    });
 }
 
 /// GET JSON with size cap. URL is never logged.
@@ -1275,14 +1262,14 @@ pub fn apply_progress_delta(
 
 // ------------------------------------------------- Stremio catalog/meta
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtraDecl {
     pub name: String,
     pub is_required: bool,
     pub options: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogDecl {
     pub id: String,
     pub kind: String,
@@ -1302,14 +1289,14 @@ impl CatalogDecl {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResourceDecl {
     pub name: String,
     pub types: Vec<String>,
     pub id_prefixes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
@@ -1463,8 +1450,26 @@ pub fn fetch_addon(row: &AddonRow) -> CoreResult<Addon> {
         Some(q) => format!("{base}/manifest.json?{q}"),
         None => format!("{base}/manifest.json"),
     };
-    let v = get_json(&url, 256 * 1024, &[])?;
+    let v = get_json_timeout(&url, 256 * 1024, &[], 6)?;
     let manifest = parse_manifest(&v)?;
+    Ok(Addon {
+        display_name: row.name.clone().unwrap_or_else(|| manifest.name.clone()),
+        base: Secret::new(base),
+        query: query.map(Secret::new),
+        manifest,
+    })
+}
+
+/// Rebuild an Addon from a disk-cached manifest + the live row
+/// (base/query come from the secret row in memory, never from disk).
+pub fn addon_from_cached_manifest(row: &AddonRow, manifest: Manifest) -> CoreResult<Addon> {
+    let base = addon_base(row.manifest_url.expose())?;
+    let query = row
+        .manifest_url
+        .expose()
+        .split_once('?')
+        .map(|(_, q)| q.trim().to_string())
+        .filter(|q| !q.is_empty());
     Ok(Addon {
         display_name: row.name.clone().unwrap_or_else(|| manifest.name.clone()),
         base: Secret::new(base),
@@ -1539,6 +1544,12 @@ pub fn tmdb_resize(url: &str, size: &str) -> String {
     const SIZES: [&str; 9] = [
         "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "original",
     ];
+    // Cinemeta/metahub posters: large/medium -> small (card size).
+    if url.contains("images.metahub.space/poster/") {
+        return url
+            .replace("/poster/large/", "/poster/small/")
+            .replace("/poster/medium/", "/poster/small/");
+    }
     if let Some(rest) = url.strip_prefix("https://image.tmdb.org/t/p/") {
         if let Some((seg, tail)) = rest.split_once('/') {
             if SIZES.contains(&seg) {
@@ -1596,7 +1607,7 @@ pub fn fetch_catalog(
         addon,
         catalog_url(addon.base.expose(), &decl.kind, &decl.id, &extras),
     );
-    let v = get_json(&url, 4 * 1024 * 1024, &[])?;
+    let v = get_json_timeout(&url, 4 * 1024 * 1024, &[], 10)?;
     Ok(parse_catalog_response(&v))
 }
 
@@ -1664,7 +1675,7 @@ pub fn fetch_meta(addons: &[Addon], kind: &str, item_id: &str) -> CoreResult<Met
             continue;
         }
         let url = with_addon_query(addon, meta_url(addon.base.expose(), kind, item_id));
-        match get_json(&url, 8 * 1024 * 1024, &[]) {
+        match get_json_timeout(&url, 8 * 1024 * 1024, &[], 8) {
             Ok(v) => {
                 if let Some(meta) = v.get("meta") {
                     if let Ok(mut detail) =
@@ -2115,20 +2126,17 @@ pub fn fetch_streams_streaming<F: FnMut(AddonStreamDiag, Vec<StreamSource>)>(
                     encode_segment(&item_id, true)
                 ),
             );
-            // 15s cap + one retry after 400ms on transient errors
-            // (network/5xx/429); contract errors fail fast.
+            // 10s exact per-request cap + one retry after 400ms
+            // on network failure only; other errors fail fast.
             let mut attempt = 0;
             let result = loop {
                 attempt += 1;
-                match get_json_timeout(&url, 8 * 1024 * 1024, &[], 15) {
+                match get_json_timeout(&url, 8 * 1024 * 1024, &[], 10) {
                     Ok(v) => break Ok(v),
                     Err(e) => {
-                        let transient = matches!(
-                            e,
-                            CoreError::Network
-                                | CoreError::RateLimited { .. }
-                                | CoreError::Server { status: 500..=599 }
-                        );
+                        // Retry once on network failure only:
+                        // 5xx/429 answers are final for this pull.
+                        let transient = matches!(e, CoreError::Network);
                         if transient && attempt < 2 {
                             std::thread::sleep(Duration::from_millis(400));
                             continue;
@@ -2204,7 +2212,7 @@ pub fn fetch_subtitles(addons: &[Addon], kind: &str, item_id: &str) -> Vec<Subti
                         ),
                     );
                     let mut out = Vec::new();
-                    if let Ok(v) = get_json(&url, 4 * 1024 * 1024, &[]) {
+                    if let Ok(v) = get_json_timeout(&url, 4 * 1024 * 1024, &[], 8) {
                         if let Some(arr) = v.get("subtitles").and_then(|x| x.as_array()) {
                             for item in arr {
                                 if let (Some(u), Some(lang)) = (
@@ -2243,7 +2251,7 @@ pub fn fetch_subtitles(addons: &[Addon], kind: &str, item_id: &str) -> Vec<Subti
 /// valid UTF-8 never re-decoded, otherwise Windows-1256
 /// (legacy Arabic). ZIP rejected. URL never logged.
 pub fn download_subtitle_text(url: &str) -> Option<String> {
-    let resp = http_raw("GET", url, &[], None, 15, 8 * 1024 * 1024).ok()?;
+    let resp = http_raw("GET", url, &[], None, 12, 8 * 1024 * 1024).ok()?;
     if !(200..=299).contains(&resp.status) || resp.body.starts_with(b"PK\x03\x04") {
         return None;
     }
@@ -2279,7 +2287,7 @@ pub fn fetch_intro_segment(imdb_id: &str, season: u32, episode: u32) -> Option<(
         season,
         episode
     );
-    let v = get_json(&url, 256 * 1024, &[]).ok()?;
+    let v = get_json_timeout(&url, 256 * 1024, &[], 6).ok()?;
     let arr = v.as_array()?;
     for seg in arr {
         let kind = seg.get("segment_type").and_then(|x| x.as_str()).unwrap_or("");
@@ -2312,13 +2320,13 @@ fn tmdb_get(key: &Secret, path_and_query: &str) -> CoreResult<serde_json::Value>
     if tmdb_is_v4(key.expose()) {
         let url = format!("https://api.themoviedb.org{path_and_query}");
         let auth = format!("Bearer {}", key.expose());
-        get_json(&url, 4 * 1024 * 1024, &[("Authorization", &auth)])
+        get_json_timeout(&url, 4 * 1024 * 1024, &[("Authorization", &auth)], 10)
     } else {
         let url = format!(
             "https://api.themoviedb.org{path_and_query}{sep}api_key={}",
             encode_query(key.expose())
         );
-        get_json(&url, 4 * 1024 * 1024, &[])
+        get_json_timeout(&url, 4 * 1024 * 1024, &[], 10)
     }
 }
 

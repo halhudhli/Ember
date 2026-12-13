@@ -551,71 +551,45 @@ mod android {
         }
     }
 
-    /// OkHttp HTTP/2 engine (Net.kt). Envelope:
-    /// [status:2 BE][retry-after:4 BE][body]; None = transport fail.
-    /// URL/headers may carry secrets: passed to Kotlin only.
-    pub fn http_request(
-        method: &str,
-        url: &str,
-        headers_json: &str,
-        body: Option<&[u8]>,
-        timeout_ms: i64,
-        cap: i64,
-    ) -> Option<Vec<u8>> {
-        let vm = VM.get()?;
-        let mut env = vm.attach_current_thread().ok()?;
-        let class = bridge_class(&mut env)?;
-        let m = env.new_string(method).ok()?;
-        let u = env.new_string(url).ok()?;
-        let h = env.new_string(headers_json).ok()?;
-        let body_obj = match body {
-            Some(bytes) => {
-                let array = env.new_byte_array(bytes.len() as i32).ok()?;
-                let signed: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
-                env.set_byte_array_region(&array, 0, &signed).ok()?;
-                JObject::from(array)
-            }
-            None => JObject::null(),
-        };
-        let value = env
-            .call_static_method(
-                &class,
-                "httpRequest",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[BJJ)[B",
-                &[
-                    JValue::Object(&m),
-                    JValue::Object(&u),
-                    JValue::Object(&h),
-                    JValue::Object(&body_obj),
-                    JValue::Long(timeout_ms),
-                    JValue::Long(cap),
-                ],
-            )
-            .ok()?
-            .l()
-            .ok()?;
-        if value.is_null() {
-            clear_pending(&mut env);
-            return None;
-        }
-        let array = JByteArray::from(value);
-        let len = env.get_array_length(&array).ok()?;
-        let mut buf = vec![0i8; len as usize];
-        env.get_byte_array_region(&array, 0, &mut buf).ok()?;
-        Some(buf.into_iter().map(|b| b as u8).collect())
+    /// Share plain text (perf-lab report) via Android share sheet.
+    pub fn share_text(text: &str) {
+        call_bridge_string_arg("shareText", text);
     }
-
-    pub fn preconnect(hosts_json: &str) {
+    pub fn copy_text(text: &str) {
+        call_bridge_string_arg("copyText", text);
+    }
+    fn call_bridge_string_arg(method: &str, value: &str) {
         let Some(vm) = VM.get() else { return };
         let Ok(mut env) = vm.attach_current_thread() else { return };
         let Some(class) = bridge_class(&mut env) else { return };
-        if let Ok(obj) = env.new_string(hosts_json) {
-            let _ = env.call_static_method(
+        if let Ok(obj) = env.new_string(value) {
+            if env
+                .call_static_method(
+                    &class,
+                    method,
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&obj)],
+                )
+                .is_err()
+            {
+                clear_pending(&mut env);
+            }
+        }
+    }
+    /// mpv reconnect trial toggle (SharedPreferences ember_player).
+    pub fn set_reconnect_trial(on: bool) {
+        let Some(vm) = VM.get() else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let Some(class) = bridge_class(&mut env) else { return };
+        if env
+            .call_static_method(
                 &class,
-                "preconnect",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&obj)],
-            );
+                "setReconnectTrial",
+                "(Z)V",
+                &[JValue::Bool(on as u8)],
+            )
+            .is_err()
+        {
             clear_pending(&mut env);
         }
     }
@@ -693,7 +667,7 @@ pub use android::{
     cache_dir_path, cycle_audio, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
     init, open_bench, open_diagnostics, play_stream, pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
-    http_request, preconnect,
+    copy_text, set_reconnect_trial, share_text,
     set_files_dir, set_secure_window, show_text_entry, stage, toggle_play, version_name,
 };
 
@@ -758,15 +732,8 @@ pub fn secure_store_put(_slot: &str, _bytes: &[u8]) -> bool {
 #[cfg(not(target_os = "android"))]
 pub fn secure_store_delete(_slot: &str) {}
 #[cfg(not(target_os = "android"))]
-pub fn http_request(
-    _method: &str,
-    _url: &str,
-    _headers_json: &str,
-    _body: Option<&[u8]>,
-    _timeout_ms: i64,
-    _cap: i64,
-) -> Option<Vec<u8>> {
-    None
-}
+pub fn share_text(_text: &str) {}
 #[cfg(not(target_os = "android"))]
-pub fn preconnect(_hosts_json: &str) {}
+pub fn copy_text(_text: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn set_reconnect_trial(_on: bool) {}

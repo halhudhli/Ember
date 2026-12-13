@@ -663,6 +663,8 @@ export component SettingsScreen inherits Rectangle {
     in property <string> cache-size;        // "١٢٠ ميغابايت"
     in property <string> frame-stats;       // scroll frame p50/p95
     in property <string> sources-diag;      // per-addon source pull ms/count/error
+    in property <string> perf-report;       // perf lab timeline + targets
+    in property <bool> reconnect: false;    // mpv reconnect trial toggle
     in property <string> version;
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;       // "••••a1b2" — full key never returns to UI
@@ -673,6 +675,9 @@ export component SettingsScreen inherits Rectangle {
     callback tmdb-remove();
     callback clear-cache();
     callback export-log();
+    callback share-perf();
+    callback copy-perf();
+    callback reconnect-toggled(bool);
     callback open-bench();
     callback open-diagnostics();
     callback play-local();
@@ -866,6 +871,67 @@ export component SettingsScreen inherits Rectangle {
                     EmberButton {
                         label: Strings.settings-export-log;
                         clicked => { root.export-log(); }
+                    }
+                }
+            }
+
+            SettingsSection {
+                title: "مختبر الأداء";
+                Text {
+                    text: root.perf-report;
+                    color: Theme.text-dim;
+                    font-size: 14px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    alignment: end;
+                    EmberButton {
+                        label: "نسخ التقرير";
+                        clicked => { root.copy-perf(); }
+                    }
+                    EmberButton {
+                        label: "مشاركة التقرير";
+                        primary: true;
+                        clicked => { root.share-perf(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 16px;
+                    Rectangle {
+                        width: 56px; height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 16px;
+                        background: root.reconnect ? Theme.accent : #ffffff1a;
+                        border-color: Theme.hairline;
+                        border-width: 1px;
+                        Rectangle {
+                            x: root.reconnect ? parent.width - 28px : 4px;
+                            y: 4px; width: 24px; height: 24px; border-radius: 12px;
+                            background: root.reconnect ? #1a1206 : Theme.text-faint;
+                            animate x { duration: 160ms; }
+                        }
+                        TouchArea {
+                            clicked => { root.reconnect-toggled(!root.reconnect); }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text {
+                            text: "إعادة اتصال روابط الديبرد (تجريبي)";
+                            color: Theme.text;
+                            font-size: 17px;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: "يعيد الاتصال تلقائيًا إذا انقطع الرابط وسط التشغيل. يُطبَّق عند التشغيل التالي.";
+                            color: Theme.text-faint;
+                            font-size: 14px;
+                            horizontal-alignment: right;
+                            wrap: word-wrap;
+                        }
                     }
                 }
             }

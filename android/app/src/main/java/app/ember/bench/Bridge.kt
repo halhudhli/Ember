@@ -175,20 +175,35 @@ object Bridge {
         appContext?.let { SecureStore.delete(it, slot) }
     }
 
-    // OkHttp HTTP/2 engine (Net.kt): Rust logic, Kotlin bytes only.
+    /** Share plain text (perf-lab report). */
     @JvmStatic
-    fun httpRequest(
-        method: String,
-        url: String,
-        headersJson: String,
-        body: ByteArray?,
-        timeoutMs: Long,
-        cap: Long,
-    ): ByteArray? = Net.httpRequest(method, url, headersJson, body, timeoutMs, cap)
+    fun shareText(text: String) {
+        activity()?.runOnUiThread {
+            activity()?.let { act ->
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "EMBER — مختبر الأداء")
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                act.startActivity(Intent.createChooser(intent, "مشاركة تقرير الأداء"))
+            }
+        }
+    }
 
     @JvmStatic
-    fun preconnect(hostsJson: String) {
-        Net.preconnect(hostsJson)
+    fun copyText(text: String) {
+        val ctx = appContext ?: return
+        val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+        cm?.setPrimaryClip(
+            android.content.ClipData.newPlainText("EMBER perf", text),
+        )
+    }
+
+    /** mpv reconnect trial toggle, read by PlayerController. */
+    @JvmStatic
+    fun setReconnectTrial(on: Boolean) {
+        appContext?.getSharedPreferences("ember_player", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("reconnect_trial", on)?.apply()
     }
 
     // Implemented in Rust (bench/src/bridge.rs).

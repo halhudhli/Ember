@@ -160,6 +160,8 @@ export component PlayerWindow inherits Window {
     in property <string> settings-cache-size;
     in property <string> settings-frame-stats;
     in property <string> settings-sources-diag;
+    in property <string> settings-perf-report;
+    in property <bool> settings-reconnect: false;
     in property <string> settings-version;
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;
@@ -170,6 +172,9 @@ export component PlayerWindow inherits Window {
     callback tmdb-remove();
     callback clear-cache();
     callback export-log();
+    callback share-perf();
+    callback copy-perf();
+    callback reconnect-toggled(bool);
     callback open-bench();
     callback open-diagnostics();
     callback play-local();
@@ -330,6 +335,8 @@ export component PlayerWindow inherits Window {
                 cache-size: root.settings-cache-size;
                 frame-stats: root.settings-frame-stats;
                 sources-diag: root.settings-sources-diag;
+                perf-report: root.settings-perf-report;
+                reconnect: root.settings-reconnect;
                 version: root.settings-version;
                 tmdb-state: root.tmdb-state;
                 tmdb-masked: root.tmdb-masked;
@@ -340,6 +347,9 @@ export component PlayerWindow inherits Window {
                 tmdb-remove => { root.tmdb-remove(); }
                 clear-cache => { root.clear-cache(); }
                 export-log => { root.export-log(); }
+                share-perf => { root.share-perf(); }
+                copy-perf => { root.copy-perf(); }
+                reconnect-toggled(on) => { root.reconnect-toggled(on); }
                 open-bench => { root.open-bench(); }
                 open-diagnostics => { root.open-diagnostics(); }
                 play-local => { root.play-local(); }

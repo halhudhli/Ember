@@ -110,6 +110,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     private var currentHeaders: Map<String, String> = emptyMap()
     private var streamTitle: String = "EMBER"
     private var retriesLeft: Int = 0
+    @Volatile private var loadStartedAtMs: Long = 0L
     private var lastPosition: Double = -1.0
     private var stalledSinceMs: Long = 0L
     private var speedIndex: Int = 2
@@ -234,9 +235,11 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             ?: File(context.filesDir, "cacert.pem")
                 .takeIf { it.length() > 10_000 }?.absolutePath
             ?: systemCaBundle(context)
+        // Verification stays ON even if the bundle build failed:
+        // silently disabling TLS checks is never the fallback.
         caFile?.let {
             player.setOptionString("tls-ca-file", it)
-        } ?: player.setOptionString("tls-verify", "no")
+        } ?: Breadcrumbs.mark("cacert-missing-tls-verify-stays-on")
         // Debrid link reconnect trial, behind toggle (default off):
         // SharedPreferences ember_player/reconnect_trial.
         val reconnectTrial = context.getSharedPreferences("ember_player", Context.MODE_PRIVATE)
@@ -275,6 +278,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         Breadcrumbs.mark(
             "stream-load host=" + runCatching { java.net.URI(path).host }.getOrNull(),
         )
+        loadStartedAtMs = System.currentTimeMillis()
         player.command(arrayOf("loadfile", path))
         player.setPropertyBoolean("pause", !wantPlaying)
         Bridge.nativeStatus(
@@ -518,8 +522,26 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
 
     override fun event(eventId: Int) {
         when (eventId) {
-            MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED ->
+            MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                 Log.i(TAG, "file loaded")
+                // Perf lab: loadfile -> file-loaded (first frame
+                // proxy), host only, for the Settings report.
+                val started = loadStartedAtMs
+                if (started > 0) {
+                    val ms = System.currentTimeMillis() - started
+                    val host = runCatching {
+                        java.net.URI(loadedPath ?: "").host
+                    }.getOrNull() ?: "-"
+                    Breadcrumbs.mark("playback-first-frame-ms=$ms host=$host")
+                    appContextRef?.let { ctx ->
+                        runCatching {
+                            File(ctx.filesDir, "perf-playback.txt")
+                                .writeText("${ms}ms host=$host")
+                        }
+                    }
+                    loadStartedAtMs = 0L
+                }
+            }
             MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG ->
                 Log.i(TAG, "video reconfig")
         }

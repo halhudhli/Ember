@@ -11,8 +11,8 @@ android {
         applicationId = "app.ember.player"
         minSdk = 35
         targetSdk = 37
-        versionCode = 113
-        versionName = "0.3.7-phase2"
+        versionCode = 114
+        versionName = "0.3.8-phase2"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -74,9 +74,4 @@ dependencies {
     // libmpv + FFmpeg + libplacebo AAR (GPL-3.0-or-later), Kotlin wrapper
     // dev.jdtech.mpv.MPVLib. See THIRD_PARTY.md.
     implementation("io.github.midasvo:libmpv:1.4.0")
-    // OkHttp: HTTP/2 multiplexing + connection pooling for catalog/
-    // poster/source fetching (mawj/TV-app engine). Thin Net.kt shim;
-    // all logic stays in Rust. ureq (HTTP/1.1) measured ~45% slower
-    // on 64-poster batches. See THIRD_PARTY.md.
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

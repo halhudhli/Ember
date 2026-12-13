@@ -12,7 +12,13 @@ mod core;
 #[allow(dead_code)]
 mod images;
 #[allow(dead_code)]
+mod perf;
+#[allow(dead_code)]
 mod player;
+#[allow(dead_code)]
+mod poster_sched;
+#[allow(dead_code)]
+mod store;
 mod srt;
 // Watchdog thread is started from the Android bridge; on host it is
 // compiled for tests only.
