@@ -6,6 +6,13 @@
 //! See PHASE-0A-ACCEPTANCE.md for the binding pass/fail criteria.
 
 mod bridge;
+// Player core is exercised on Android; host builds run contract tests.
+#[allow(dead_code)]
+mod core;
+#[allow(dead_code)]
+mod images;
+#[allow(dead_code)]
+mod player;
 mod srt;
 // Watchdog thread is started from the Android bridge; on host it is
 // compiled for tests only.
@@ -52,7 +59,7 @@ fn format_time(seconds: f64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
-fn run_ui() {
+fn run_bench_ui() {
     bridge::stage("run-ui-start");
     let ui = MainWindow::new().expect("failed to create MainWindow");
     bridge::stage("main-window-created");
@@ -204,12 +211,18 @@ fn android_main(app: i_slint_backend_android_activity::AndroidApp) {
     slint::platform::set_platform(Box::new(platform))
         .expect("failed to set Slint Android platform");
     bridge::stage("slint-platform-set");
-    run_ui();
+    // Mode dispatch: BenchGameActivity -> Phase 0a bench UI;
+    // PlayerGameActivity -> Phase 1 shell. Same cdylib, separate
+    // processes (:bench / :player), so this runs fresh in each.
+    if bridge::is_player_mode() {
+        player::run_player();
+    } else {
+        run_bench_ui();
+    }
 }
 
 #[cfg(not(target_os = "android"))]
 fn main() {
-    // Host build exists for `cargo check` / unit tests only; the bench
-    // itself is Android-only.
-    run_ui();
+    // Host build exists for `cargo check` / unit tests only.
+    run_bench_ui();
 }
