@@ -1275,7 +1275,7 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         images::evict_to_budget(&artwork_dir());
-        let config: Option<ServerConfig> = load_slot_json("server");
+        let config: Option<ServerConfig> = Some(load_slot_json("server").unwrap_or_else(ServerConfig::default_config));
         let session: Option<Session> = load_slot_json("session");
         let prefs: Prefs = load_slot_json("prefs").unwrap_or_default();
         let tmdb_key = bridge::secure_store_get("tmdb")
@@ -1302,6 +1302,7 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak2.upgrade() {
                 ui.set_server_configured(configured);
+                ui.set_server_url(core::DEFAULT_SERVER_URL.into());
                 if let Some(email) = &session_email {
                     ui.set_login_email(email.clone().into());
                 }
@@ -1351,6 +1352,14 @@ fn ensure_config_from_ui(
     }
     let url = ui.get_server_url().to_string();
     let key = ui.get_server_key().to_string();
+    if key.trim().is_empty()
+        && (url.trim().is_empty() || url.trim().trim_end_matches('/') == core::DEFAULT_SERVER_URL)
+    {
+        let config = ServerConfig::default_config();
+        state.lock().unwrap().config = Some(config.clone());
+        ui.set_server_configured(true);
+        return Some(config);
+    }
     match ServerConfig::new(&url, &key) {
         Ok(config) => {
             save_slot_json("server", &config);
@@ -1361,7 +1370,7 @@ fn ensure_config_from_ui(
         }
         Err(_) => {
             ui.set_login_error(
-                "أدخل رابط الخادم ومفتاحه العام أولًا (إعداد مرة واحدة)".into(),
+                "إعداد الخادم غير مكتمل. تحقق من الإعدادات المتقدمة".into(),
             );
             None
         }
@@ -1375,12 +1384,13 @@ fn start_device_link(state: Shared, weak: slint::Weak<PlayerWindow>) {
         s.device_generation
     };
     std::thread::spawn(move || {
-        let config = state.lock().unwrap().config.clone();
+        let config = state.lock().unwrap().config.clone().unwrap_or_else(ServerConfig::default_config);
+        let config = Some(config);
         let Some(config) = config else {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     ui.set_login_error(
-                        "أدخل رابط الخادم ومفتاحه العام في تبويب البريد أولًا (إعداد مرة واحدة)"
+                        "إعداد الخادم غير مكتمل. تحقق من الإعدادات المتقدمة"
                             .into(),
                     );
                     ui.set_device_expired(true);
