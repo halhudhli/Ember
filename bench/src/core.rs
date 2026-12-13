@@ -123,14 +123,24 @@ pub type CoreResult<T> = Result<T, CoreError>;
 
 // ---------------------------------------------------------------- HTTP
 
-fn agent(timeout_secs: u64) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .user_agent(USER_AGENT)
-        .http_status_as_error(false)
-        .build()
-        .into()
+/// Shared agents: connection pooling + TLS session reuse across all
+/// requests. Creating an Agent per request (the old behaviour) forced
+/// a fresh TCP+TLS handshake for every poster.
+fn agent(timeout_secs: u64) -> &'static ureq::Agent {
+    use std::sync::OnceLock;
+    static JSON_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    static BYTES_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let cell = if timeout_secs == 20 { &JSON_AGENT } else { &BYTES_AGENT };
+    cell.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(timeout_secs)))
+            .max_idle_connections(16)
+            .user_agent(USER_AGENT)
+            .http_status_as_error(false)
+            .build()
+            .into()
+    })
 }
 
 pub struct HttpResponse {
@@ -181,15 +191,23 @@ pub fn get_json(url: &str, cap: usize, headers: &[(&str, &str)]) -> CoreResult<s
     serde_json::from_slice(&resp.body).map_err(|_| CoreError::Contract("json"))
 }
 
-/// GET raw bytes (artwork) with size cap.
-pub fn get_bytes(url: &str, cap: usize) -> CoreResult<Vec<u8>> {
-    let resp = agent(30)
+/// GET raw bytes (artwork) with size cap and a short timeout so one
+/// dead image host cannot stall the poster queue. Error is a short
+/// diagnostic tag (never the URL): "network", "http-404", ...
+pub fn get_bytes(url: &str, cap: usize) -> Result<Vec<u8>, String> {
+    let resp = agent(12)
         .get(url)
-        .header("Accept", "image/jpeg,image/png,image/*")
+        .header("Accept", "image/jpeg,image/png,image/webp")
         .call()
-        .map_err(|_| CoreError::Network)?;
-    let resp = read_capped(resp, cap)?;
-    map_status(&resp)?;
+        .map_err(|_| "network".to_string())?;
+    let status = resp.status().as_u16();
+    let resp = read_capped(resp, cap).map_err(|e| match e {
+        CoreError::Contract(_) => "too-large".to_string(),
+        _ => "network".to_string(),
+    })?;
+    if !(200..=299).contains(&status) {
+        return Err(format!("http-{status}"));
+    }
     Ok(resp.body)
 }
 
@@ -1744,13 +1762,13 @@ pub fn select_artwork(v: &serde_json::Value) -> ArtworkSet {
     sort_images(&mut logos, false);
     let img = |size: &str, path: &str| format!("https://image.tmdb.org/t/p/{size}{path}");
     ArtworkSet {
-        backdrop: backdrops.first().map(|i| img("original", &i.file_path)),
+        backdrop: backdrops.first().map(|i| img("w1280", &i.file_path)),
         logo: logos.first().map(|i| img("w500", &i.file_path)),
         has_arabic_poster: posters.iter().any(|p| p.lang.as_deref() == Some("ar")),
         posters: posters
             .iter()
             .take(6)
-            .map(|i| img("w780", &i.file_path))
+            .map(|i| img("w500", &i.file_path))
             .collect(),
     }
 }
