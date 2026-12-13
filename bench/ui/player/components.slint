@@ -189,11 +189,12 @@ export component EmberField inherits Rectangle {
     in property <string> placeholder;
     in property <bool> password: false;
     in property <bool> invalid: false;
+    in property <bool> ltr: false;
     in-out property <string> value;
     in-out property <bool> revealed: false;
     callback accepted();
     callback edited(string);
-    height: 78px;
+    height: 72px;
     VerticalLayout {
         spacing: 6px;
         Text {
@@ -203,7 +204,7 @@ export component EmberField inherits Rectangle {
             horizontal-alignment: right;
         }
         Rectangle {
-            height: 52px;
+            height: 48px;
             border-radius: 14px;
             background: Theme.smoke-soft;
             border-width: 1.5px;
@@ -215,7 +216,7 @@ export component EmberField inherits Rectangle {
                 text: root.placeholder;
                 color: Theme.text-faint;
                 font-size: 17px;
-                horizontal-alignment: right;
+                horizontal-alignment: root.ltr ? left : right;
                 vertical-alignment: center;
             }
             input := TextInput {
@@ -224,7 +225,7 @@ export component EmberField inherits Rectangle {
                 text <=> root.value;
                 color: Theme.text;
                 font-size: 18px;
-                horizontal-alignment: right;
+                horizontal-alignment: root.ltr ? left : right;
                 vertical-alignment: center;
                 input-type: root.password && !root.revealed
                     ? InputType.password : InputType.text;
