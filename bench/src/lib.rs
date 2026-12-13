@@ -14,6 +14,12 @@ mod details;
 #[allow(dead_code)]
 mod images;
 #[allow(dead_code)]
+mod iptv;
+#[allow(dead_code)]
+mod phase4;
+#[allow(dead_code)]
+mod upcoming;
+#[allow(dead_code)]
 mod perf;
 #[allow(dead_code)]
 mod player;

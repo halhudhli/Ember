@@ -120,6 +120,36 @@ export component Icon inherits Rectangle {
         commands: "M9 5 L21 5 L21 19 L9 19 L3 12 Z M12 9.5 L17 14.5 M17 9.5 L12 14.5";
         stroke: root.tint; stroke-width: 2px;
     }
+    if root.name == "tv": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M7 3.5 L12 8 L17 3.5 M3.5 8.5 L20.5 8.5 L20.5 19.5 L3.5 19.5 Z M9 22 L15 22";
+        stroke: root.tint; stroke-width: 2px;
+    }
+    if root.name == "calendar": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 6 L20 6 L20 20.5 L4 20.5 Z M4 10.5 L20 10.5 M8.5 3.5 L8.5 8 M15.5 3.5 L15.5 8";
+        stroke: root.tint; stroke-width: 2px;
+    }
+    if root.name == "star": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 3 L14.7 8.6 L21 9.4 L16.4 13.8 L17.8 20 L12 16.8 L6.2 20 L7.6 13.8 L3 9.4 L9.3 8.6 Z";
+        fill: root.tint;
+    }
+    if root.name == "star-outline": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 3 L14.7 8.6 L21 9.4 L16.4 13.8 L17.8 20 L12 16.8 L6.2 20 L7.6 13.8 L3 9.4 L9.3 8.6 Z";
+        stroke: root.tint; stroke-width: 1.8px;
+    }
+    if root.name == "search": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M10.5 4 A6.5 6.5 0 1 0 10.5 17 A6.5 6.5 0 1 0 10.5 4 M15.5 15.5 L21 21";
+        stroke: root.tint; stroke-width: 2.2px;
+    }
 }
 
 export component EmberButton inherits Rectangle {

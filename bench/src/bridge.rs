@@ -663,6 +663,28 @@ mod android {
     pub fn share_text(text: &str) {
         call_bridge_string_arg("shareText", text);
     }
+    /// Phase 4: post/schedule a release notification (title/body
+    /// only, no secrets). trigger_ms <= now posts immediately.
+    pub fn notify_release(id: &str, title: &str, body: &str, trigger_ms: i64) {
+        let Some(vm) = VM.get() else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let Some(class) = bridge_class(&mut env) else { return };
+        let (Ok(a), Ok(b), Ok(c)) = (env.new_string(id), env.new_string(title), env.new_string(body)) else { return };
+        let _ = env.call_static_method(&class, "notifyRelease",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V",
+            &[JValue::Object(&a), JValue::Object(&b), JValue::Object(&c), JValue::Long(trigger_ms)]);
+        clear_pending(&mut env);
+    }
+    pub fn add_calendar_event(title: &str, begin_ms: i64) {
+        let Some(vm) = VM.get() else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let Some(class) = bridge_class(&mut env) else { return };
+        let Ok(a) = env.new_string(title) else { return };
+        let _ = env.call_static_method(&class, "addCalendarEvent",
+            "(Ljava/lang/String;J)V",
+            &[JValue::Object(&a), JValue::Long(begin_ms)]);
+        clear_pending(&mut env);
+    }
     pub fn copy_text(text: &str) {
         call_bridge_string_arg("copyText", text);
     }
@@ -899,6 +921,10 @@ pub fn secure_store_put(_slot: &str, _bytes: &[u8]) -> bool {
 pub fn secure_store_delete(_slot: &str) {}
 #[cfg(not(target_os = "android"))]
 pub fn share_text(_text: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn notify_release(_id: &str, _t: &str, _b: &str, _ms: i64) {}
+#[cfg(not(target_os = "android"))]
+pub fn add_calendar_event(_t: &str, _ms: i64) {}
 #[cfg(not(target_os = "android"))]
 pub fn copy_text(_text: &str) {}
 #[cfg(not(target_os = "android"))]

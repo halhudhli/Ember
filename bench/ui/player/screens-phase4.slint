@@ -1,0 +1,691 @@
+// EMBER Phase 4 — live TV (IPTV playlists/groups/channels) and upcoming
+// (countdowns + anime). Primitive good-looking, RTL explicit like the
+// Phase 1 screens: layouts are LTR physically, so the first logical
+// element is the last child and rows align to the end (right).
+//
+// NOTE: no std-widgets ListView here — its fluent style embeds SVG
+// icons and this build has Slint image decoders off, so it fails to
+// compile (load_image_from_embedded_data). Channel/countdown lists
+// are windowed Flickables instead, same trick as LibraryScreen.
+//
+// Data conventions for Rust:
+// - live channels are TileItem: title = channel name, subtitle =
+//   now/next EPG line ("" hides it), image/has-image = channel logo,
+//   and `wide` carries the favourite flag (wide has no meaning in a
+//   list row, so the star reads it: true = filled accent star).
+// - groups/playlists/upcoming items are LinkItem: label shown on the
+//   chip/row, detail appended when non-empty (e.g. channel count,
+//   countdown text). Ids are opaque; Rust routes every tap.
+import { Theme } from "theme.slint";
+import { Strings } from "strings.slint";
+import { LoadState, TileItem, LinkItem } from "types.slint";
+import { SmokePanel, EmberButton, Icon, StateView } from "components.slint";
+
+// Compact action button (EmberButton's 150px floor is too wide for the
+// four-button live toolbar in portrait). `active` = accent fill, used
+// for the primary action and for latched toggles (favourites-only).
+component SmallButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 48px;
+    width: min(max(label-text.preferred-width
+        + (root.icon == "" ? 40px : 68px), 104px), 340px);
+    border-radius: 14px;
+    background: root.active ? Theme.accent : Theme.smoke-soft;
+    border-color: root.active ? transparent : Theme.hairline;
+    border-width: 1px;
+    opacity: root.enabled ? 1 : 0.5;
+    animate background { duration: Theme.fade-fast; }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        padding-left: 16px;
+        padding-right: 16px;
+        if root.icon != "": Icon {
+            name: root.icon;
+            width: 20px; height: 20px;
+            y: (parent.height - self.height) / 2;
+            tint: root.active ? Theme.accent-ink : Theme.accent;
+        }
+        label-text := Text {
+            text: root.label;
+            color: root.active ? Theme.accent-ink : Theme.text;
+            font-size: 16.5px;
+            font-weight: root.active ? 700 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Label + switch, label at the right (RTL start). Knob sits right when
+// on, left when off — same convention as the locked settings toggles.
+component ToggleRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> on: false;
+    callback toggled(bool);
+    spacing: 12px;
+    Rectangle {
+        width: 64px; height: 48px;
+        Rectangle {
+            x: 4px; y: (parent.height - self.height) / 2;
+            width: 56px; height: 32px;
+            border-radius: 16px;
+            background: root.on ? Theme.accent : #ffffff1a;
+            border-color: root.on ? transparent : Theme.hairline;
+            border-width: 1px;
+            animate background { duration: Theme.fade-fast; }
+            Rectangle {
+                x: root.on ? parent.width - 28px : 4px;
+                y: 4px; width: 24px; height: 24px; border-radius: 12px;
+                background: root.on ? Theme.accent-ink : Theme.text-faint;
+                animate x { duration: Theme.fade-fast; }
+            }
+        }
+        TouchArea { clicked => { root.toggled(!root.on); } }
+    }
+    Text {
+        text: root.label;
+        color: Theme.text;
+        font-size: 17px;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+    }
+}
+
+component SectionLabel inherits Text {
+    color: Theme.accent;
+    font-size: 18px;
+    font-weight: 700;
+    horizontal-alignment: right;
+}
+
+component ScreenHeader inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> title;
+    alignment: end;
+    spacing: 14px;
+    Icon {
+        name: root.icon;
+        width: 34px; height: 34px;
+        y: (parent.height - self.height) / 2;
+        tint: Theme.accent;
+    }
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: 36px;
+        font-weight: 700;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+// Horizontally scrolling chip row (groups / playlists). Logical item 0
+// sits at the right edge; the flickable starts scrolled to that end,
+// mirroring RowView. Reversed indexing keeps model order logical.
+component ChipRow inherits Flickable {
+    in property <[LinkItem]> items;
+    callback selected(string);
+    height: 48px;
+    content-width: max(self.width, chip-layout.preferred-width);
+    content-height: self.height;
+    interactive: true;
+    init => {
+        self.content-x = min(0px, self.width - self.content-width);
+    }
+    changed content-width => {
+        // Data often arrives after first layout; re-anchor to the right
+        // end only if the user has not scrolled away from the start.
+        if (self.content-x == 0px) {
+            self.content-x = min(0px, self.width - self.content-width);
+        }
+    }
+    chip-layout := HorizontalLayout {
+        width: parent.content-width;
+        height: parent.height;
+        alignment: end;
+        spacing: 10px;
+        for idx in root.items.length: Rectangle {
+            property <LinkItem> item: root.items[root.items.length - 1 - idx];
+            height: 44px;
+            width: min(max(chip-text.preferred-width + 36px, 92px), 380px);
+            border-radius: Theme.radius-chip;
+            background: Theme.smoke-soft;
+            border-color: Theme.hairline;
+            border-width: 1px;
+            chip-text := Text {
+                x: 14px;
+                width: parent.width - 28px;
+                height: parent.height;
+                text: parent.item.detail == "" ? parent.item.label
+                    : parent.item.label + " (" + parent.item.detail + ")";
+                color: Theme.text;
+                font-size: 16px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            TouchArea { clicked => { root.selected(parent.item.id); } }
+        }
+    }
+}
+
+// One channel: logo (or tv fallback) at the right, name + now/next
+// line, star favourite button at the left with its own TouchArea so it
+// never triggers playback. `item.wide` = is-favourite (see header).
+component ChannelRow inherits SmokePanel {
+    in property <TileItem> item;
+    callback selected();
+    callback favorite-toggle();
+    height: 88px;
+    tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
+    row-touch := TouchArea { clicked => { root.selected(); } }
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 16px;
+        Rectangle {
+            width: 52px; height: 52px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: root.item.wide ? Theme.accent-dim : transparent;
+            Icon {
+                name: root.item.wide ? "star" : "star-outline";
+                width: 28px; height: 28px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                tint: root.item.wide ? Theme.accent : Theme.text-faint;
+            }
+            TouchArea { clicked => { root.favorite-toggle(); } }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: root.item.title;
+                color: Theme.text;
+                font-size: 19px;
+                font-weight: 600;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.item.subtitle != "": Text {
+                text: root.item.subtitle;
+                color: Theme.text-dim;
+                font-size: 15px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            width: 80px; height: 60px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-card;
+            background: #ffffff10;
+            clip: true;
+            if root.item.has-image: Image {
+                width: parent.width; height: parent.height;
+                source: root.item.image;
+                image-fit: contain;
+            }
+            if !root.item.has-image: Icon {
+                name: "tv";
+                width: 30px; height: 30px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                tint: Theme.text-faint;
+            }
+        }
+    }
+}
+
+export component LiveScreen inherits Rectangle {
+    in property <[LinkItem]> groups;
+    in property <[TileItem]> channels;
+    in property <[LinkItem]> playlists;
+    in property <LoadState> state: LoadState.loading;
+    in property <string> note;
+    in property <bool> favorites-only: false;
+    in property <string> query;
+    in property <bool> live-enabled: false;
+    in property <bool> health-enabled: false;
+    callback refresh();
+    callback add(string);
+    callback group-selected(string);
+    callback channel-selected(string);
+    callback favorite-toggle(string);
+    callback search();
+    callback favorites-toggled(bool);
+    callback health();
+    callback playlist-selected(string);
+    callback playlist-remove();
+    callback live-enabled-toggled(bool);
+    callback health-toggled(bool);
+
+    VerticalLayout {
+        padding: Theme.page-pad;
+        spacing: 14px;
+        ScreenHeader { icon: "tv"; title: Strings.live-title; }
+        if root.note != "": Text {
+            text: root.note;
+            color: Theme.text-dim;
+            font-size: 15.5px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
+        }
+        // Feature toggles live here (SettingsScreen is Phase 1/3-owned):
+        // master live switch + automatic health checks.
+        SmokePanel {
+            height: 64px;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                alignment: end;
+                spacing: 40px;
+                ToggleRow {
+                    label: Strings.live-health-enabled;
+                    on: root.health-enabled;
+                    toggled(on) => { root.health-toggled(on); }
+                }
+                ToggleRow {
+                    label: Strings.live-enabled;
+                    on: root.live-enabled;
+                    toggled(on) => { root.live-enabled-toggled(on); }
+                }
+            }
+        }
+        if !root.live-enabled: Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: center;
+                spacing: 16px;
+                HorizontalLayout {
+                    alignment: center;
+                    Icon {
+                        name: "tv"; width: 54px; height: 54px;
+                        tint: Theme.text-faint;
+                    }
+                }
+                Text {
+                    text: Strings.live-disabled-title;
+                    color: Theme.text;
+                    font-size: 26px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: Strings.live-disabled-body;
+                    color: Theme.text-dim;
+                    font-size: 17px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    EmberButton {
+                        label: Strings.live-enabled;
+                        primary: true;
+                        clicked => { root.live-enabled-toggled(true); }
+                    }
+                }
+            }
+        }
+        if root.live-enabled: HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
+            SmallButton {
+                label: Strings.live-health;
+                icon: "check";
+                clicked => { root.health(); }
+            }
+            SmallButton {
+                label: Strings.live-favorites;
+                icon: "star";
+                active: root.favorites-only;
+                clicked => { root.favorites-toggled(!root.favorites-only); }
+            }
+            SmallButton {
+                label: root.query == "" ? Strings.live-search
+                    : Strings.live-search + ": " + root.query;
+                icon: "search";
+                active: root.query != "";
+                clicked => { root.search(); }
+            }
+            SmallButton {
+                label: Strings.live-refresh;
+                icon: "refresh";
+                active: true;
+                clicked => { root.refresh(); }
+            }
+        }
+        if root.live-enabled: HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
+            SmallButton {
+                label: Strings.live-add-stalker;
+                clicked => { root.add("stalker"); }
+            }
+            SmallButton {
+                label: Strings.live-add-xtream;
+                clicked => { root.add("xtream"); }
+            }
+            SmallButton {
+                label: Strings.live-add-m3u;
+                clicked => { root.add("m3u"); }
+            }
+            Text {
+                text: Strings.live-add;
+                color: Theme.text-dim;
+                font-size: 17px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+        if root.live-enabled && root.playlists.length > 0: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                SmallButton {
+                    label: Strings.live-playlist-remove;
+                    icon: "delete";
+                    clicked => { root.playlist-remove(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                SectionLabel { text: Strings.live-playlists; }
+            }
+            ChipRow {
+                items: root.playlists;
+                selected(id) => { root.playlist-selected(id); }
+            }
+        }
+        if root.live-enabled && root.groups.length > 0: VerticalLayout {
+            spacing: 8px;
+            SectionLabel { text: Strings.live-groups; }
+            ChipRow {
+                items: root.groups;
+                selected(id) => { root.group-selected(id); }
+            }
+        }
+        if root.live-enabled && root.state == LoadState.loading: StateView {
+            vertical-stretch: 1;
+            state: LoadState.loading;
+            title: Strings.live-loading;
+            body: "";
+        }
+        if root.live-enabled && root.state == LoadState.error: StateView {
+            vertical-stretch: 1;
+            state: LoadState.error;
+            title: Strings.state-error-title;
+            body: root.note == "" ? Strings.live-error-body : root.note;
+            retry => { root.refresh(); }
+        }
+        if root.live-enabled && root.state == LoadState.empty: StateView {
+            vertical-stretch: 1;
+            state: LoadState.empty;
+            title: Strings.live-empty-title;
+            body: Strings.live-empty-body;
+            retry => { root.refresh(); }
+        }
+        if root.live-enabled && root.state == LoadState.ready
+                && root.channels.length == 0: Rectangle {
+            vertical-stretch: 1;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.favorites-only ? Strings.live-no-favorites
+                    : root.query != "" ? Strings.live-no-results
+                    : Strings.live-no-channels;
+                color: Theme.text-dim;
+                font-size: 18px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+        if root.live-enabled && root.state == LoadState.ready
+                && root.channels.length > 0: chan-flick := Flickable {
+            vertical-stretch: 1;
+            content-height: root.channels.length * 98px - 10px;
+            // Windowed: only rows near the viewport (+1 buffer row)
+            // instantiate, however many channels the playlist has.
+            for channel[idx] in root.channels: Rectangle {
+                y: idx * 98px;
+                width: parent.width;
+                height: 88px;
+                if self.y + 98px > -chan-flick.content-y - 98px
+                        && self.y < -chan-flick.content-y
+                            + chan-flick.height + 98px: ChannelRow {
+                    width: parent.width;
+                    item: channel;
+                    selected => { root.channel-selected(channel.id); }
+                    favorite-toggle => { root.favorite-toggle(channel.id); }
+                }
+            }
+        }
+    }
+}
+
+// One countdown row: label (title / episode) + detail (when), calendar
+// mark at the right. Whole row is the tap target.
+component UpcomingRow inherits SmokePanel {
+    in property <LinkItem> item;
+    callback selected();
+    height: 80px;
+    tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
+    row-touch := TouchArea { clicked => { root.selected(); } }
+    HorizontalLayout {
+        padding: 16px;
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: root.item.label;
+                color: Theme.text;
+                font-size: 19px;
+                font-weight: 600;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.item.detail != "": Text {
+                text: root.item.detail;
+                color: Theme.accent;
+                font-size: 15.5px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+        Icon {
+            name: "calendar";
+            width: 30px; height: 30px;
+            y: (parent.height - self.height) / 2;
+            tint: Theme.accent;
+        }
+    }
+}
+
+// Anime tile: poster-ish artwork (contain, so wide art still fits),
+// title + next-episode line under it. No dead tiles — tap routes out.
+component AnimeTile inherits Rectangle {
+    in property <TileItem> item;
+    callback selected();
+    width: 150px;
+    height: 252px;
+    VerticalLayout {
+        spacing: 8px;
+        SmokePanel {
+            height: 190px;
+            border-radius: Theme.radius-card;
+            if root.item.has-image: Image {
+                width: parent.width; height: parent.height;
+                source: root.item.image;
+                image-fit: cover;
+            }
+            if !root.item.has-image: Icon {
+                name: "calendar";
+                width: 40px; height: 40px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                tint: Theme.text-faint;
+            }
+        }
+        Text {
+            text: root.item.title;
+            color: Theme.text;
+            font-size: 16px;
+            font-weight: 600;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        if root.item.subtitle != "": Text {
+            text: root.item.subtitle;
+            color: Theme.text-dim;
+            font-size: 14px;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+    }
+    TouchArea { clicked => { root.selected(); } }
+}
+
+export component UpcomingScreen inherits Rectangle {
+    in property <[LinkItem]> items;
+    in property <[TileItem]> anime;
+    in property <LoadState> state: LoadState.loading;
+    in property <string> note;
+    in property <bool> notify-enabled: false;
+    callback refresh();
+    callback item-selected(string);
+    callback anime-selected(string);
+    callback notify-toggled(bool);
+    callback check-notify();
+
+    property <bool> nothing: root.items.length == 0 && root.anime.length == 0;
+
+    VerticalLayout {
+        padding: Theme.page-pad;
+        spacing: 14px;
+        ScreenHeader { icon: "calendar"; title: Strings.upcoming-title; }
+        if root.note != "": Text {
+            text: root.note;
+            color: Theme.text-dim;
+            font-size: 15.5px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            ToggleRow {
+                label: Strings.upcoming-notify;
+                on: root.notify-enabled;
+                toggled(on) => { root.notify-toggled(on); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            SmallButton {
+                label: Strings.upcoming-check-notify;
+                icon: "check";
+                clicked => { root.check-notify(); }
+            }
+            SmallButton {
+                label: Strings.upcoming-refresh;
+                icon: "refresh";
+                active: true;
+                clicked => { root.refresh(); }
+            }
+        }
+        if root.state == LoadState.loading: StateView {
+            vertical-stretch: 1;
+            state: LoadState.loading;
+            title: Strings.upcoming-loading;
+            body: "";
+        }
+        if root.state == LoadState.error: StateView {
+            vertical-stretch: 1;
+            state: LoadState.error;
+            title: Strings.state-error-title;
+            body: root.note == "" ? Strings.upcoming-error-body : root.note;
+            retry => { root.refresh(); }
+        }
+        if (root.state == LoadState.empty
+                || (root.state == LoadState.ready && root.nothing))
+                && root.nothing: StateView {
+            vertical-stretch: 1;
+            state: LoadState.empty;
+            title: Strings.upcoming-empty-title;
+            body: Strings.upcoming-empty-body;
+            retry => { root.refresh(); }
+        }
+        if root.state != LoadState.loading && root.state != LoadState.error
+                && !root.nothing: SectionLabel {
+            text: Strings.upcoming-section;
+        }
+        if root.state != LoadState.loading && root.state != LoadState.error
+                && root.items.length == 0 && root.anime.length > 0: Text {
+            text: Strings.upcoming-empty-body;
+            color: Theme.text-dim;
+            font-size: 16px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
+        }
+        if root.state != LoadState.loading && root.state != LoadState.error
+                && root.items.length > 0: items-flick := Flickable {
+            vertical-stretch: 1;
+            content-height: root.items.length * 90px - 10px;
+            for entry[idx] in root.items: Rectangle {
+                y: idx * 90px;
+                width: parent.width;
+                height: 80px;
+                if self.y + 90px > -items-flick.content-y - 90px
+                        && self.y < -items-flick.content-y
+                            + items-flick.height + 90px: UpcomingRow {
+                    width: parent.width;
+                    item: entry;
+                    selected => { root.item-selected(entry.id); }
+                }
+            }
+        }
+        if root.state != LoadState.loading && root.state != LoadState.error
+                && root.anime.length > 0: VerticalLayout {
+            spacing: 10px;
+            SectionLabel { text: Strings.upcoming-anime; }
+            anime-flick := Flickable {
+                height: 252px;
+                content-width: max(self.width,
+                    root.anime.length * 150px
+                        + max(0, root.anime.length - 1) * 16px);
+                content-height: self.height;
+                interactive: true;
+                init => {
+                    self.content-x = min(0px, self.width - self.content-width);
+                }
+                changed content-width => {
+                    if (self.content-x == 0px) {
+                        self.content-x = min(0px,
+                            self.width - self.content-width);
+                    }
+                }
+                HorizontalLayout {
+                    width: parent.content-width;
+                    height: parent.height;
+                    alignment: end;
+                    spacing: 16px;
+                    for idx in root.anime.length: AnimeTile {
+                        property <TileItem> tile:
+                            root.anime[root.anime.length - 1 - idx];
+                        item: self.tile;
+                        selected => { root.anime-selected(self.tile.id); }
+                    }
+                }
+            }
+        }
+    }
+}

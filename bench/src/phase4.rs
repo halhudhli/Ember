@@ -1,0 +1,1156 @@
+//! EMBER Phase 4 integration logic: network fetching on top of the
+//! pure `crate::iptv` (M3U / Xtream / Stalker / XMLTV / health
+//! policy) and `crate::upcoming` (countdown items, AniList) modules.
+//!
+//! Everything here is blocking and must run on a worker thread,
+//! never the UI thread. Secrets (playlist passwords, MAC, stream
+//! URLs, EPG URLs, TMDB key) are never logged and never appear in
+//! errors or `Debug` output; errors are Arabic strings for the UI.
+//!
+//! HTTP plumbing: `core::get_json_timeout` covers Xtream/Stalker
+//! JSON and `core::tmdb_get` / `core::tmdb_resolve` cover TMDB.
+//! `core` has no text GET, no POST and no raw-status probe
+//! (`get_bytes` is an 8s image fetch), so those three live here on
+//! a private pooled `ureq` agent mirroring core's configuration.
+//! Caps: M3U 32 MiB, Xtream live-streams JSON 32 MiB, XMLTV
+//! 64 MiB, other JSON 4 MiB, AniList 4 MiB, health probe body
+//! discarded after 1 KiB. A `.gz` XMLTV *file* body is not decoded
+//! (no flate2 dependency); `Content-Encoding: gzip` is handled by
+//! ureq. M3U/XMLTV text is decoded lossy UTF-8 (legacy cp1256
+//! playlists will show replacement characters in names).
+//!
+//! The caller owns persistence: [`PlaylistConfig`] is serde for
+//! the encrypted store only — never write it to plain disk.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::{get_json_timeout, now_unix, tmdb_get, tmdb_resolve, CoreError, Secret};
+use crate::iptv::{self, Channel, EpgProgram, Playlist, PlaylistKind};
+use crate::upcoming::{
+    self, anime_season_for_date, civil_date_at, episode_type_is_finale, is_season_finale,
+    parse_anilist_seasonal, AnilistTitle, AnimeSeason, CivilDate, CountdownItem,
+};
+
+/// EPG guide keyed by guide channel id (`tvg-id` /
+/// `epg_channel_id` / XMLTV channel id). Each list is sorted by
+/// start and pruned to roughly [now-6h, now+8d] at fetch time.
+pub type EpgGuide = HashMap<String, Vec<EpgProgram>>;
+
+/// One library entry for [`fetch_upcoming`]:
+/// `(kind, id, name, poster)` where kind is `"movie"`/`"series"`
+/// ( `"tv"` tolerated) and id is `"tt…"` or `"tmdb:<id>"`.
+pub type UpcomingLibraryItem = (String, String, String, Option<String>);
+
+pub const M3U_CAP: usize = 32 * 1024 * 1024;
+pub const XTREAM_STREAMS_CAP: usize = 32 * 1024 * 1024;
+pub const XMLTV_CAP: usize = 64 * 1024 * 1024;
+pub const JSON_CAP: usize = 4 * 1024 * 1024;
+/// Saudi Arabia fixed offset; EMBER's home timezone for labels.
+pub const SA_TZ_OFFSET_SECS: i64 = 3 * 3600;
+/// Ceiling on library titles checked per `fetch_upcoming` call so
+/// a huge library cannot hammer TMDB; first entries win.
+pub const MAX_UPCOMING_TITLES: usize = 1000;
+
+// ------------------------------------------------------------ config
+
+/// One user-added playlist. Stored encrypted by the caller.
+/// `url` is the M3U link / Xtream base / Stalker portal URL;
+/// `username`+`password` are Xtream-only, `mac` Stalker-only.
+/// `health_opt_in` defaults off (PLAN.md: health checks opt-in
+/// per playlist; see `iptv::HealthPolicy` / `HealthChecker`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: PlaylistKind,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub health_opt_in: bool,
+}
+
+impl PlaylistConfig {
+    pub fn new_m3u(id: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
+        PlaylistConfig {
+            id: id.into(),
+            name: name.into(),
+            kind: PlaylistKind::M3u,
+            url: url.into(),
+            username: String::new(),
+            password: String::new(),
+            mac: String::new(),
+            health_opt_in: false,
+        }
+    }
+    pub fn new_xtream(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        url: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        PlaylistConfig {
+            id: id.into(),
+            name: name.into(),
+            kind: PlaylistKind::Xtream,
+            url: url.into(),
+            username: username.into(),
+            password: password.into(),
+            mac: String::new(),
+            health_opt_in: false,
+        }
+    }
+    pub fn new_stalker(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        url: impl Into<String>,
+        mac: impl Into<String>,
+    ) -> Self {
+        PlaylistConfig {
+            id: id.into(),
+            name: name.into(),
+            kind: PlaylistKind::Stalker,
+            url: url.into(),
+            username: String::new(),
+            password: String::new(),
+            mac: mac.into(),
+            health_opt_in: false,
+        }
+    }
+
+    /// Validate shape before saving/fetching. Arabic error, no
+    /// secret echoed. Xtream credentials may be recoverable from a
+    /// pasted `get.php?username=…` link, so empty fields are only
+    /// an error when the link does not carry them either.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.url.trim().is_empty() {
+            return Err("أدخل رابط الخادم أولًا".into());
+        }
+        match self.kind {
+            PlaylistKind::M3u => {
+                if is_http_url(self.url.trim()) {
+                    Ok(())
+                } else {
+                    Err(iptv::IptvError::InvalidUrl.arabic())
+                }
+            }
+            PlaylistKind::Xtream => iptv::XtreamConfig::new(&self.url, &self.username, &self.password)
+                .map(|_| ())
+                .map_err(|e| e.arabic()),
+            PlaylistKind::Stalker => iptv::StalkerConfig::new(&self.url, &self.mac)
+                .map(|_| ())
+                .map_err(|e| e.arabic()),
+        }
+    }
+}
+
+impl fmt::Debug for PlaylistConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let present = |s: &str| if s.is_empty() { "" } else { "\u{2022}\u{2022}\u{2022}" };
+        f.debug_struct("PlaylistConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &iptv::redact_url_host(&self.url))
+            .field("username", &present(&self.username))
+            .field("password", &present(&self.password))
+            .field("mac", &present(&self.mac))
+            .field("health_opt_in", &self.health_opt_in)
+            .finish()
+    }
+}
+
+// ------------------------------------------------------- HTTP helpers
+
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && url.split("://").nth(1).is_some_and(|rest| {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            !host.is_empty() && !host.chars().any(|c| c.is_whitespace())
+        })
+}
+
+fn arabic_http_error(status: u16) -> String {
+    match status {
+        401 | 403 => "رفض المزود بيانات الدخول أو الوصول".into(),
+        404 => "لم يُعثر على الرابط لدى المزود (404)".into(),
+        429 => "طلبات كثيرة الآن. انتظر قليلًا ثم حاول مجددًا".into(),
+        451 => "المحتوى غير متاح في منطقتك لدى هذا المزود".into(),
+        s => format!("خطأ من الخادم ({s}). حاول مجددًا"),
+    }
+}
+
+fn arabic_network_error() -> String {
+    "تعذّر الاتصال بالمزود. تحقق من الاتصال والرابط ثم حاول مجددًا".into()
+}
+
+/// Map a core error in an IPTV context (core's own Arabic for 401
+/// talks about the Nuvio session, which is wrong here).
+fn map_core_error(e: CoreError) -> String {
+    match e {
+        CoreError::Network => arabic_network_error(),
+        CoreError::RateLimited { retry_after_secs } => {
+            format!("طلبات كثيرة الآن. حاول بعد {retry_after_secs} ثانية")
+        }
+        CoreError::SessionInvalid | CoreError::InvalidCredentials => {
+            "رفض المزود بيانات الدخول. تحقق منها وحاول مجددًا".into()
+        }
+        CoreError::Server { status } => arabic_http_error(status),
+        CoreError::Contract("response-too-large") => {
+            "رد المزود أكبر من الحد المسموح. لا يمكن تحميل هذه القائمة".into()
+        }
+        _ => "رد غير متوقع من مزود القنوات. حاول مجددًا".into(),
+    }
+}
+
+/// Private pooled agent for text/POST/probe (see module docs).
+fn agent() -> ureq::Agent {
+    use std::sync::OnceLock;
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(5)))
+                .timeout_global(Some(Duration::from_secs(20)))
+                .max_idle_connections(16)
+                .max_idle_connections_per_host(4)
+                .user_agent(crate::core::USER_AGENT)
+                .http_status_as_error(false)
+                .build()
+                .into()
+        })
+        .clone()
+}
+
+fn read_capped(resp: ureq::http::Response<ureq::Body>, cap: usize) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((cap + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|_| arabic_network_error())?;
+    if body.len() > cap {
+        return Err("رد المزود أكبر من الحد المسموح. لا يمكن تحميل هذه القائمة".into());
+    }
+    Ok(body)
+}
+
+/// GET raw bytes with cap + explicit timeout. URL never logged.
+fn get_bytes_capped(
+    url: &str,
+    cap: usize,
+    headers: &[(&str, &str)],
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    if !is_http_url(url) {
+        return Err(iptv::IptvError::InvalidUrl.arabic());
+    }
+    let mut req = agent().get(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req
+        .config()
+        .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
+        .build()
+        .call()
+        .map_err(|_| arabic_network_error())?;
+    let status = resp.status().as_u16();
+    if !(200..=299).contains(&status) {
+        return Err(arabic_http_error(status));
+    }
+    read_capped(resp, cap)
+}
+
+/// GET text (lossy UTF-8) with cap + explicit timeout.
+/// `pub(crate)` so the UI layer can reuse it for other text
+/// endpoints core does not cover.
+pub(crate) fn get_text(
+    url: &str,
+    cap: usize,
+    headers: &[(&str, &str)],
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let bytes = get_bytes_capped(url, cap, headers, timeout_secs)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// POST a JSON body, parse a JSON answer (AniList GraphQL).
+fn post_json(
+    url: &str,
+    body: &serde_json::Value,
+    cap: usize,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let payload = serde_json::to_vec(body)
+        .map_err(|_| "رد غير متوقع من الخادم. حاول مجددًا".to_string())?;
+    let resp = agent()
+        .post(url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .config()
+        .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
+        .build()
+        .send(payload)
+        .map_err(|_| arabic_network_error())?;
+    let status = resp.status().as_u16();
+    if !(200..=299).contains(&status) {
+        return Err(arabic_http_error(status));
+    }
+    let bytes = read_capped(resp, cap)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| "رد غير متوقع من الخادم. حاول مجددًا".to_string())
+}
+
+/// Resolve a possibly-relative EPG URL against the playlist URL.
+fn resolve_relative(base: &str, rel: &str) -> String {
+    let rel = rel.trim();
+    if is_http_url(rel) {
+        return rel.to_string();
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return rel.to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some(path) = rel.strip_prefix("//") {
+        return format!("{scheme}://{path}");
+    }
+    if rel.starts_with('/') {
+        return format!("{scheme}://{authority}{rel}");
+    }
+    // Relative to the base's directory.
+    let base_path = rest[authority.len()..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let dir = match base_path.rfind('/') {
+        Some(i) => &base_path[..=i],
+        None => "/",
+    };
+    format!("{scheme}://{authority}{dir}{rel}")
+}
+
+// ---------------------------------------------------------------- EPG
+
+/// Group programmes into a guide: pruned to [now-6h, now+8d],
+/// deduped, each channel sorted by start.
+fn guide_from_programmes(programmes: Vec<EpgProgram>, now: i64) -> EpgGuide {
+    let mut guide: EpgGuide = HashMap::new();
+    let mut seen: HashSet<(String, i64, i64, String)> = HashSet::new();
+    for p in programmes {
+        if p.end_unix <= now - 6 * 3600 || p.start_unix >= now + 8 * 86_400 {
+            continue;
+        }
+        if !seen.insert((
+            p.channel_id.clone(),
+            p.start_unix,
+            p.end_unix,
+            p.title.clone(),
+        )) {
+            continue;
+        }
+        guide.entry(p.channel_id.clone()).or_default().push(p);
+    }
+    for list in guide.values_mut() {
+        list.sort_by_key(|p| p.start_unix);
+    }
+    guide
+}
+
+/// Best-effort XMLTV download+parse. Any failure (network, cap,
+/// gzip file body, empty guide) yields an empty guide — a broken
+/// EPG must never block the channel list itself.
+fn fetch_xmltv_guide(url: &str) -> EpgGuide {
+    let Ok(bytes) = get_bytes_capped(
+        url,
+        XMLTV_CAP,
+        &[("Accept", "application/xml,text/xml,*/*")],
+        45,
+    ) else {
+        return EpgGuide::new();
+    };
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return EpgGuide::new(); // .gz file body; see module docs
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    guide_from_programmes(iptv::parse_xmltv(&text).programmes, now_unix())
+}
+
+// ------------------------------------------------------- fetch playlist
+
+/// Fetch one playlist plus its EPG guide (empty when the source
+/// has none or the guide failed — channels still load).
+/// Arabic error string on failure; never contains secrets.
+///
+/// * M3U: download + parse; XMLTV from the `#EXTM3U` EPG hint.
+/// * Xtream: account (auth/expiry checked) → categories + live
+///   streams in parallel → XMLTV guide, best effort.
+/// * Stalker: handshake → profile → genres + all-channels
+///   (ordered-list paging fallback). No guide (portals expose no
+///   XMLTV endpoint in this protocol path).
+pub fn fetch_playlist(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
+    match config.kind {
+        PlaylistKind::M3u => fetch_m3u(config),
+        PlaylistKind::Xtream => fetch_xtream(config),
+        PlaylistKind::Stalker => fetch_stalker(config),
+    }
+}
+
+fn finish_playlist(
+    config: &PlaylistConfig,
+    mut playlist: Playlist,
+) -> Result<Playlist, String> {
+    if playlist.channels.is_empty() {
+        return Err("لم تُوجد قنوات في هذه القائمة. تحقق من الرابط وبيانات الدخول".into());
+    }
+    playlist.id = config.id.clone();
+    playlist.name = config.name.clone();
+    playlist.kind = config.kind;
+    playlist.fetched_at_unix = now_unix();
+    Ok(playlist)
+}
+
+fn fetch_m3u(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
+    let bytes = get_bytes_capped(
+        config.url.trim(),
+        M3U_CAP,
+        &[("Accept", "application/x-mpegurl,text/plain,*/*")],
+        30,
+    )?;
+    let mut playlist = iptv::parse_m3u_bytes(&bytes);
+    if let Some(epg) = playlist.epg_url.take() {
+        playlist.epg_url = Some(resolve_relative(config.url.trim(), &epg));
+    }
+    let guide = match &playlist.epg_url {
+        Some(url) => fetch_xmltv_guide(url),
+        None => EpgGuide::new(),
+    };
+    Ok((finish_playlist(config, playlist)?, guide))
+}
+
+fn fetch_xtream(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
+    let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
+        .map_err(|e| e.arabic())?;
+    let account_json = get_json_timeout(&xc.account_url(), JSON_CAP, &[], 15)
+        .map_err(map_core_error)?;
+    let account = iptv::parse_xtream_account(&account_json).map_err(|e| e.arabic())?;
+    if !account.is_active() {
+        return Err(match account.status.to_ascii_lowercase().as_str() {
+            "expired" => "انتهى اشتراكك لدى هذا المزود".into(),
+            "banned" | "disabled" => iptv::IptvError::Blocked.arabic(),
+            _ => "حسابك لدى هذا المزود غير مفعّل حاليًا".into(),
+        });
+    }
+    // Categories are decoration (group names/order); streams are
+    // the payload. Fetch both at once, keep streams mandatory.
+    let (categories_json, streams_json) = std::thread::scope(|scope| {
+        let cat = scope.spawn(|| get_json_timeout(&xc.live_categories_url(), JSON_CAP, &[], 20));
+        let streams =
+            scope.spawn(|| get_json_timeout(&xc.live_streams_url(None), XTREAM_STREAMS_CAP, &[], 30));
+        (
+            cat.join().unwrap_or(Err(CoreError::Network)),
+            streams.join().unwrap_or(Err(CoreError::Network)),
+        )
+    });
+    let streams_json = streams_json.map_err(map_core_error)?;
+    let categories_json = categories_json.unwrap_or(serde_json::Value::Array(Vec::new()));
+    let playlist = iptv::xtream_playlist(
+        &config.id,
+        &config.name,
+        &xc,
+        account.preferred_ext(),
+        &categories_json,
+        &streams_json,
+    );
+    let playlist = finish_playlist(config, playlist)?;
+    let guide = match &playlist.epg_url {
+        Some(url) => fetch_xmltv_guide(url),
+        None => EpgGuide::new(),
+    };
+    Ok((playlist, guide))
+}
+
+/// `(total_items, max_page_items)` from an ordered-list answer.
+fn stalker_page_info(v: &serde_json::Value) -> (usize, usize) {
+    let js = v.get("js").unwrap_or(v);
+    let num = |key: &str| match js.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
+        Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    };
+    (num("total_items"), num("max_page_items"))
+}
+
+fn stalker_get(req: &iptv::StalkerRequest, cap: usize) -> Result<serde_json::Value, String> {
+    get_json_timeout(&req.url, cap, &req.header_refs(), 20).map_err(map_core_error)
+}
+
+fn fetch_stalker(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
+    let sc = iptv::StalkerConfig::new(&config.url, &config.mac).map_err(|e| e.arabic())?;
+    let handshake = stalker_get(&sc.handshake_request(), JSON_CAP)?;
+    let session = iptv::parse_stalker_handshake(&handshake).map_err(|e| e.arabic())?;
+    let profile = stalker_get(&sc.profile_request(&session), JSON_CAP)?;
+    iptv::parse_stalker_profile(&profile).map_err(|e| e.arabic())?;
+
+    let genres = stalker_get(&sc.genres_request(&session), JSON_CAP)
+        .map(|v| iptv::parse_stalker_genres(&v))
+        .unwrap_or_default();
+
+    let mut channels: Vec<Channel> = Vec::new();
+    let all = stalker_get(&sc.all_channels_request(&session), XTREAM_STREAMS_CAP);
+    if let Ok(v) = &all {
+        channels = iptv::parse_stalker_channels(v, Some(&sc), &genres);
+    }
+    if channels.is_empty() {
+        // Paged fallback: some portals cap or refuse all-channels.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut page = 0u32;
+        loop {
+            let v = match stalker_get(
+                &sc.ordered_list_request(&session, None, page),
+                XTREAM_STREAMS_CAP,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    if channels.is_empty() {
+                        return Err(match all {
+                            Err(first) => first,
+                            Ok(_) => e,
+                        });
+                    }
+                    break;
+                }
+            };
+            let (total, _per_page) = stalker_page_info(&v);
+            let mut fresh = 0usize;
+            for c in iptv::parse_stalker_channels(&v, Some(&sc), &genres) {
+                if seen.insert(c.id.clone()) {
+                    channels.push(c);
+                    fresh += 1;
+                }
+            }
+            page += 1;
+            if fresh == 0
+                || (total > 0 && channels.len() >= total)
+                || channels.len() >= iptv::MAX_CHANNELS
+                || page >= 500
+            {
+                break;
+            }
+        }
+    }
+
+    let mut playlist = Playlist::new(&config.id, &config.name, PlaylistKind::Stalker, channels);
+    if !genres.is_empty() {
+        playlist.groups = genres;
+        playlist.refresh_groups();
+    }
+    Ok((finish_playlist(config, playlist)?, EpgGuide::new()))
+}
+
+// ---------------------------------------------------- resolve + health
+
+const MAG_USER_AGENT: &str = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 \
+     (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
+
+/// Playable `(url, headers)` for a channel. Direct URLs pass
+/// through with the channel's own headers; Xtream channels whose
+/// URL was not cached are rebuilt from the account; Stalker
+/// `cmd`s are exchanged via a fresh handshake + `create_link`
+/// (the portal cookie/MAC is NOT forwarded to the stream host,
+/// only the MAG user-agent some CDNs check for).
+pub fn resolve_channel_url(
+    config: &PlaylistConfig,
+    channel: &Channel,
+) -> Result<(String, Vec<(String, String)>), String> {
+    if let Some(url) = channel.url.as_deref().filter(|u| !u.is_empty()) {
+        return Ok((url.to_string(), channel.headers.clone()));
+    }
+    match config.kind {
+        PlaylistKind::Xtream => {
+            let stream_id = channel
+                .id
+                .strip_prefix("xtream:")
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| "لا يوجد رابط تشغيل لهذه القناة".to_string())?;
+            let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
+                .map_err(|e| e.arabic())?;
+            Ok((xc.stream_url(stream_id, "ts"), channel.headers.clone()))
+        }
+        PlaylistKind::Stalker => {
+            let cmd = channel
+                .resolve_cmd
+                .as_deref()
+                .ok_or_else(|| "لا يوجد رابط تشغيل لهذه القناة".to_string())?;
+            let sc = iptv::StalkerConfig::new(&config.url, &config.mac)
+                .map_err(|e| e.arabic())?;
+            let handshake = stalker_get(&sc.handshake_request(), JSON_CAP)?;
+            let session = iptv::parse_stalker_handshake(&handshake).map_err(|e| e.arabic())?;
+            let answer = stalker_get(&sc.create_link_request(&session, cmd), JSON_CAP)?;
+            let url = iptv::parse_stalker_create_link(&answer)
+                .ok_or_else(|| "رفض المزود إصدار رابط لهذه القناة الآن".to_string())?;
+            let mut headers = channel.headers.clone();
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            {
+                headers.push(("User-Agent".into(), MAG_USER_AGENT.into()));
+            }
+            Ok((url, headers))
+        }
+        PlaylistKind::M3u => Err("لا يوجد رابط تشغيل لهذه القناة".into()),
+    }
+}
+
+/// One health probe: `Some(status)` for any HTTP answer, `None`
+/// for network failure / invalid URL. HEAD first (5s); only a
+/// 405/501 (method refused) falls back to a ranged GET
+/// (`Range: bytes=0-0`, body discarded after 1 KiB) so a refusal
+/// status (403/429/451 — see `iptv::health_status_is_refusal`)
+/// is reported as-is and the caller's policy can stop the run.
+/// Concurrency/delay/playback rules are the caller's
+/// `iptv::HealthChecker` job, not this function's.
+pub fn health_probe(url: &str, headers: &[(String, String)]) -> Option<u16> {
+    if !is_http_url(url) {
+        return None;
+    }
+    let timeout = Some(Duration::from_secs(5));
+    let mut req = agent().head(url);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = req.config().timeout_global(timeout).build().call().ok()?;
+    let status = resp.status().as_u16();
+    if status != 405 && status != 501 {
+        return Some(status);
+    }
+    let mut req = agent().get(url).header("Range", "bytes=0-0");
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("range") {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    let resp = req.config().timeout_global(timeout).build().call().ok()?;
+    let status = resp.status().as_u16();
+    // Discard a bounded slice so the connection can be reused;
+    // never download the stream itself.
+    let _ = read_capped(resp, 1024);
+    Some(status)
+}
+
+// --------------------------------------------------------- now / next
+
+fn guide_lookup<'a>(guide: &'a EpgGuide, channel: &Channel) -> Option<&'a [EpgProgram]> {
+    let mut keys: Vec<&str> = Vec::new();
+    if let Some(epg_id) = channel.epg_id.as_deref().filter(|s| !s.is_empty()) {
+        keys.push(epg_id);
+    }
+    keys.push(channel.id.as_str());
+    keys.push(channel.name.as_str());
+    for key in &keys {
+        if let Some(list) = guide.get(*key) {
+            return Some(list);
+        }
+    }
+    // Case-insensitive fallback (panels disagree on tvg-id case).
+    for key in &keys {
+        if let Some((_, list)) = guide
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            return Some(list);
+        }
+    }
+    None
+}
+
+fn hhmm_sa(unix: i64) -> String {
+    let secs = (unix + SA_TZ_OFFSET_SECS).rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
+/// Arabic now/next line for a channel row, e.g.
+/// `"الآن: نشرة الأخبار • التالي: فيلم السهرة 21:00"` (Saudi
+/// time). Empty string when the guide has nothing for this
+/// channel — the UI hides the line instead of showing a stub.
+pub fn now_next_label(guide: &EpgGuide, channel: &Channel, now_unix: i64) -> String {
+    let Some(programs) = guide_lookup(guide, channel) else {
+        return String::new();
+    };
+    let (now, next) = iptv::now_next(programs, now_unix);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = now.filter(|p| !p.title.is_empty()) {
+        parts.push(format!("الآن: {}", p.title));
+    }
+    if let Some(p) = next.filter(|p| !p.title.is_empty()) {
+        parts.push(format!("التالي: {} {}", p.title, hhmm_sa(p.start_unix)));
+    }
+    parts.join(" • ")
+}
+
+// ------------------------------------------------------------ upcoming
+
+fn jstr(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Pure TMDB-details → countdown item. `tmdb_kind` is the resolved
+/// `"tv"`/`"movie"`; `library` supplies fallback title/poster and
+/// the stable title id. Items released more than 7 days ago (the
+/// notify grace window) or with no date are dropped honestly.
+/// Cast ids: followed actors first (scanning the full cast), then
+/// billing order, capped at 30.
+fn countdown_from_tmdb_details(
+    v: &serde_json::Value,
+    tmdb_kind: &str,
+    library: &UpcomingLibraryItem,
+    followed_actors: &[i64],
+    now_unix: i64,
+) -> Option<CountdownItem> {
+    let (_kind, item_id, lib_name, lib_poster) = library;
+    let title = {
+        let t = if tmdb_kind == "tv" {
+            jstr(v, "name")
+        } else {
+            jstr(v, "title")
+        };
+        if t.is_empty() {
+            lib_name.clone()
+        } else {
+            t
+        }
+    };
+    if title.is_empty() {
+        return None;
+    }
+    let poster = lib_poster.clone().filter(|p| !p.trim().is_empty()).or_else(|| {
+        let path = jstr(v, "poster_path");
+        if path.is_empty() {
+            None
+        } else {
+            Some(format!("https://image.tmdb.org/t/p/w342{path}"))
+        }
+    });
+
+    let cast_ids: Vec<i64> = v
+        .get("credits")
+        .and_then(|c| c.get("cast"))
+        .and_then(|c| c.as_array())
+        .map(|cast| {
+            cast.iter()
+                .filter_map(|m| m.get("id").and_then(|x| x.as_i64()))
+                .filter(|id| *id > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut person_ids: Vec<i64> = cast_ids
+        .iter()
+        .copied()
+        .filter(|id| followed_actors.contains(id))
+        .collect();
+    for id in cast_ids {
+        if person_ids.len() >= 30 {
+            break;
+        }
+        if !person_ids.contains(&id) {
+            person_ids.push(id);
+        }
+    }
+
+    let today_days = civil_date_at(now_unix, SA_TZ_OFFSET_SECS).to_days();
+    let recent_enough = |date: &str| {
+        CivilDate::parse(date).is_some_and(|d| d.to_days() >= today_days - 7)
+    };
+
+    let item = if tmdb_kind == "tv" {
+        let next = v.get("next_episode_to_air").filter(|n| !n.is_null())?;
+        let air_date = jstr(next, "air_date");
+        if !recent_enough(&air_date) {
+            return None;
+        }
+        let season = next
+            .get("season_number")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            .max(0) as u32;
+        let episode = next
+            .get("episode_number")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            .max(0) as u32;
+        let season_episode_count = v
+            .get("seasons")
+            .and_then(|s| s.as_array())
+            .and_then(|seasons| {
+                seasons.iter().find(|s| {
+                    s.get("season_number").and_then(|x| x.as_i64()) == Some(season as i64)
+                })
+            })
+            .and_then(|s| s.get("episode_count").and_then(|x| x.as_i64()))
+            .unwrap_or(0)
+            .max(0) as u32;
+        let finale = episode_type_is_finale(&jstr(next, "episode_type"))
+            || is_season_finale(episode, season_episode_count);
+        CountdownItem::episode(item_id.clone(), title, season, episode, air_date)
+            .with_detail(jstr(next, "name"))
+            .with_finale(finale)
+    } else {
+        let release_date = jstr(v, "release_date");
+        if !recent_enough(&release_date) {
+            return None;
+        }
+        CountdownItem::movie(item_id.clone(), title, release_date)
+    };
+    Some(
+        item.with_poster(poster)
+            .with_followed(true)
+            .with_person_ids(person_ids),
+    )
+}
+
+fn fetch_one_upcoming(
+    key: &Secret,
+    library: &UpcomingLibraryItem,
+    followed_actors: &[i64],
+    now: i64,
+) -> Option<CountdownItem> {
+    let (kind, item_id, _, _) = library;
+    let app_kind = if kind == "series" || kind == "tv" {
+        "series"
+    } else {
+        "movie"
+    };
+    // tmdb_resolve: "tmdb:<id>" direct, "tt…" via /find (imdb).
+    // Other id spaces (kitsu:, …) resolve to Err and are skipped.
+    let mut cache: HashMap<String, (String, i64)> = HashMap::new();
+    let (tmdb_kind, tmdb_id) = tmdb_resolve(key, app_kind, item_id, &mut cache).ok()?;
+    // Lighter than details::tmdb_details (credits only): upcoming
+    // needs next_episode_to_air / release_date / status / cast ids.
+    let v = tmdb_get(
+        key,
+        &format!("/3/{tmdb_kind}/{tmdb_id}?language=ar-SA&append_to_response=credits"),
+    )
+    .ok()?;
+    countdown_from_tmdb_details(&v, &tmdb_kind, library, followed_actors, now)
+}
+
+/// Upcoming episodes/releases for library titles, soonest first.
+/// Honest empty vec without a TMDB key (or with an empty key /
+/// empty library) — never invented dates. At most 6 worker
+/// threads; per-title failures (unresolvable id, network, ended
+/// series, old release) skip that title only.
+pub fn fetch_upcoming(
+    tmdb_key: Option<&Secret>,
+    library: &[UpcomingLibraryItem],
+    followed_actors: &[i64],
+) -> Vec<CountdownItem> {
+    let Some(key) = tmdb_key.filter(|k| !k.is_empty()) else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let titles: Vec<UpcomingLibraryItem> = library
+        .iter()
+        .filter(|(kind, id, _, _)| seen.insert((kind.clone(), id.clone())))
+        .take(MAX_UPCOMING_TITLES)
+        .cloned()
+        .collect();
+    if titles.is_empty() {
+        return Vec::new();
+    }
+    let now = now_unix();
+    let next_index = AtomicUsize::new(0);
+    let results: Mutex<Vec<CountdownItem>> = Mutex::new(Vec::new());
+    let workers = titles.len().min(6);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next_index.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = titles.get(i) else { break };
+                if let Some(found) = fetch_one_upcoming(key, item, followed_actors, now) {
+                    results.lock().unwrap().push(found);
+                }
+            });
+        }
+    });
+    let mut items = results.into_inner().unwrap_or_default();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    items.retain(|item| seen_ids.insert(item.id.clone()));
+    upcoming::sort_upcoming(&mut items, SA_TZ_OFFSET_SECS);
+    items
+}
+
+// -------------------------------------------------------------- AniList
+
+/// Current AniList season at an instant (Saudi date).
+fn current_anime_season(now_unix: i64) -> (AnimeSeason, i32) {
+    anime_season_for_date(civil_date_at(now_unix, SA_TZ_OFFSET_SECS))
+}
+
+/// Seasonal anime for an explicit season: top 100 by popularity
+/// (two GraphQL pages of 50, sequential — AniList rate limits).
+pub fn fetch_anilist_season(
+    season: AnimeSeason,
+    season_year: i32,
+) -> Result<Vec<AnilistTitle>, String> {
+    let mut titles: Vec<AnilistTitle> = Vec::new();
+    for page in 1..=2u32 {
+        let body = upcoming::anilist_seasonal_request(season, season_year, page, 50);
+        let v = post_json(upcoming::ANILIST_GRAPHQL_URL, &body, JSON_CAP, 15)?;
+        let parsed = parse_anilist_seasonal(&v)
+            .map_err(|_| "رد غير متوقع من AniList. حاول مجددًا".to_string())?;
+        let has_next = parsed.page_info.has_next_page;
+        titles.extend(parsed.titles);
+        if !has_next {
+            break;
+        }
+    }
+    Ok(titles)
+}
+
+/// This season's anime (see [`fetch_anilist_season`]).
+pub fn fetch_anilist_seasonal() -> Result<Vec<AnilistTitle>, String> {
+    let (season, year) = current_anime_season(now_unix());
+    fetch_anilist_season(season, year)
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(id: &str, epg_id: Option<&str>) -> Channel {
+        let mut c = Channel::new(id, "قناة الاختبار");
+        c.epg_id = epg_id.map(str::to_string);
+        c
+    }
+
+    fn program(channel_id: &str, title: &str, start: i64, end: i64) -> EpgProgram {
+        EpgProgram {
+            channel_id: channel_id.into(),
+            title: title.into(),
+            description: None,
+            start_unix: start,
+            end_unix: end,
+        }
+    }
+
+    #[test]
+    fn config_debug_redacted_and_serde_defaults() {
+        let cfg = PlaylistConfig::new_xtream(
+            "p1",
+            "قائمتي",
+            "http://host.example:8080/get.php?username=u&password=p",
+            "secret-user",
+            "secret-pass",
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret"), "{dbg}");
+        assert!(!dbg.contains("password=p"), "{dbg}");
+        assert!(dbg.contains("host.example"), "{dbg}");
+        // Old stored JSON without the newer fields still loads.
+        let old: PlaylistConfig = serde_json::from_str(
+            r#"{"id":"p1","name":"x","kind":"stalker","url":"http://h.example","mac":"00:1A:79:00:00:01"}"#,
+        )
+        .unwrap();
+        assert!(!old.health_opt_in);
+        assert_eq!(old.username, "");
+        assert!(old.validate().is_ok());
+        assert!(PlaylistConfig::new_m3u("p", "x", "ftp://h.example/x.m3u")
+            .validate()
+            .is_err());
+        assert!(PlaylistConfig::new_xtream("p", "x", "http://h.example", "", "")
+            .validate()
+            .is_err());
+        // Credentials recovered from a pasted get.php link validate.
+        assert!(PlaylistConfig::new_xtream(
+            "p",
+            "x",
+            "http://h.example/get.php?username=u&password=p",
+            "",
+            ""
+        )
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn guide_prunes_sorts_dedupes() {
+        let now = 1_800_000_000;
+        let guide = guide_from_programmes(
+            vec![
+                program("a", "التالي", now + 3600, now + 7200),
+                program("a", "الآن", now - 1800, now + 1800),
+                program("a", "الآن", now - 1800, now + 1800), // dup
+                program("a", "قديم", now - 90_000, now - 80_000),
+                program("b", "بعيد", now + 30 * 86_400, now + 30 * 86_400 + 3600),
+            ],
+            now,
+        );
+        let a = &guide["a"];
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].title, "الآن");
+        assert_eq!(a[1].title, "التالي");
+        assert!(!guide.contains_key("b"));
+    }
+
+    #[test]
+    fn now_next_label_variants() {
+        // 2026-12-13 18:00 UTC = 21:00 Saudi.
+        let now = 1_797_120_000 + 18 * 3600;
+        let mut guide: EpgGuide = HashMap::new();
+        guide.insert(
+            "News.TV".into(),
+            vec![
+                program("News.TV", "نشرة الأخبار", now - 1800, now + 1800),
+                program("News.TV", "فيلم السهرة", now + 1800, now + 7200),
+            ],
+        );
+        // epg_id lookup is case-insensitive against guide keys.
+        let label = now_next_label(&guide, &channel("m3u:1", Some("news.tv")), now);
+        assert_eq!(label, "الآن: نشرة الأخبار • التالي: فيلم السهرة 21:30");
+        // Nothing known -> empty (UI hides the line).
+        assert_eq!(now_next_label(&guide, &channel("m3u:2", None), now), "");
+        assert_eq!(now_next_label(&EpgGuide::new(), &channel("x", None), now), "");
+        // Gap: only next.
+        let label = now_next_label(&guide, &channel("m3u:1", Some("News.TV")), now - 7200);
+        assert_eq!(label, "التالي: نشرة الأخبار 20:30");
+    }
+
+    #[test]
+    fn resolve_direct_and_xtream_fallback() {
+        let mut ch = channel("m3u:1", None);
+        ch.url = Some("http://cdn.example/live.m3u8".into());
+        ch.headers = vec![("User-Agent".into(), "X".into())];
+        let cfg = PlaylistConfig::new_m3u("p", "x", "http://h.example/list.m3u");
+        let (url, headers) = resolve_channel_url(&cfg, &ch).unwrap();
+        assert_eq!(url, "http://cdn.example/live.m3u8");
+        assert_eq!(headers.len(), 1);
+        // M3U channel without a URL cannot resolve.
+        assert!(resolve_channel_url(&cfg, &channel("m3u:2", None)).is_err());
+        // Xtream channel id rebuilds the stream URL from account.
+        let cfg = PlaylistConfig::new_xtream("p", "x", "http://h.example:8080", "u", "p");
+        let (url, _) = resolve_channel_url(&cfg, &channel("xtream:42", None)).unwrap();
+        assert_eq!(url, "http://h.example:8080/live/u/p/42.ts");
+    }
+
+    #[test]
+    fn health_probe_rejects_non_http_without_network() {
+        assert_eq!(health_probe("", &[]), None);
+        assert_eq!(health_probe("ftp://h.example/x", &[]), None);
+        assert_eq!(health_probe("not a url", &[]), None);
+    }
+
+    #[test]
+    fn relative_epg_url_resolution() {
+        assert_eq!(
+            resolve_relative("http://h.example/lists/a.m3u", "epg.xml"),
+            "http://h.example/lists/epg.xml"
+        );
+        assert_eq!(
+            resolve_relative("http://h.example/lists/a.m3u?token=t", "/epg.xml"),
+            "http://h.example/epg.xml"
+        );
+        assert_eq!(
+            resolve_relative("http://h.example/a.m3u", "https://e.example/g.xml"),
+            "https://e.example/g.xml"
+        );
+    }
+
+    #[test]
+    fn stalker_page_info_tolerant() {
+        let v = serde_json::json!({"js": {"total_items": "120", "max_page_items": 14}});
+        assert_eq!(stalker_page_info(&v), (120, 14));
+        assert_eq!(stalker_page_info(&serde_json::json!({})), (0, 0));
+    }
+
+    #[test]
+    fn upcoming_from_tmdb_tv_movie_and_stale() {
+        // 2026-12-13 03:00 Saudi.
+        let now = 1_797_120_000;
+        let lib: UpcomingLibraryItem = (
+            "series".into(),
+            "tt123".into(),
+            "اسم المكتبة".into(),
+            None,
+        );
+        let v = serde_json::json!({
+            "name": "مسلسل",
+            "status": "Returning Series",
+            "poster_path": "/p.jpg",
+            "seasons": [{"season_number": 2, "episode_count": 8}],
+            "next_episode_to_air": {
+                "air_date": "2026-12-18", "season_number": 2,
+                "episode_number": 8, "name": "الختام", "episode_type": "standard"
+            },
+            "credits": {"cast": [{"id": 10}, {"id": 20}, {"id": 30}]}
+        });
+        let item = countdown_from_tmdb_details(&v, "tv", &lib, &[30], now).unwrap();
+        assert_eq!(item.title, "مسلسل");
+        assert_eq!(item.date, "2026-12-18");
+        assert!(item.is_finale); // ep 8 of 8 by numbering
+        assert!(item.followed);
+        assert_eq!(item.person_ids[0], 30); // followed actor first
+        assert_eq!(
+            item.poster.as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/p.jpg")
+        );
+
+        // Ended series: no next episode -> no item.
+        let ended = serde_json::json!({
+            "name": "منتهٍ", "status": "Ended", "next_episode_to_air": null
+        });
+        assert!(countdown_from_tmdb_details(&ended, "tv", &lib, &[], now).is_none());
+
+        let movie_lib: UpcomingLibraryItem =
+            ("movie".into(), "tmdb:9".into(), "فيلم".into(), Some("http://x/p.jpg".into()));
+        let movie = serde_json::json!({
+            "title": "فيلم قادم", "status": "Post Production",
+            "release_date": "2027-01-01", "credits": {"cast": []}
+        });
+        let item = countdown_from_tmdb_details(&movie, "movie", &movie_lib, &[], now).unwrap();
+        assert_eq!(item.date, "2027-01-01");
+        assert_eq!(item.poster.as_deref(), Some("http://x/p.jpg"));
+
+        // Long-released movie is not upcoming.
+        let old = serde_json::json!({
+            "title": "قديم", "status": "Released", "release_date": "2020-01-01"
+        });
+        assert!(countdown_from_tmdb_details(&old, "movie", &movie_lib, &[], now).is_none());
+    }
+
+    #[test]
+    fn upcoming_without_key_is_honest_empty() {
+        let lib = vec![("movie".into(), "tt1".into(), "x".into(), None)];
+        assert!(fetch_upcoming(None, &lib, &[1]).is_empty());
+        assert!(fetch_upcoming(Some(&Secret::new("")), &lib, &[]).is_empty());
+        assert!(fetch_upcoming(Some(&Secret::new("k")), &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn current_season_december_is_next_winter() {
+        // 2026-12-13 (Saudi) -> Winter 2027 per AniList.
+        assert_eq!(
+            current_anime_season(1_797_120_000),
+            (AnimeSeason::Winter, 2027)
+        );
+    }
+}

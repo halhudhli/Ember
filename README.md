@@ -10,7 +10,7 @@ Phase 1 acceptance: [PHASE-1-ACCEPTANCE.md](PHASE-1-ACCEPTANCE.md) ·
 Phase 0a acceptance: [PHASE-0A-ACCEPTANCE.md](PHASE-0A-ACCEPTANCE.md) ·
 Architecture notes: [docs/ARCHITECTURE-0A.md](docs/ARCHITECTURE-0A.md)
 
-## Status: Phase 1 player shell (0.2.4-phase1)
+## Status: Phase 4 live TV + upcoming (0.5.0-phase4)
 
 Single APK `app.ember.player` (arm64-v8a, minSdk 35, targetSdk 37):
 EMBER login (email/password or device-link) over the owner's Nuvio

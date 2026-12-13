@@ -174,7 +174,7 @@ impl Title {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Prefs {
     profile_index: Option<u8>,
     tmdb_prompt_dismissed: bool,
@@ -185,6 +185,25 @@ struct Prefs {
     mdblist_status: String,
     #[serde(default)]
     omdb_status: String,
+    #[serde(default = "default_true")]
+    live_enabled: bool,
+    #[serde(default)]
+    health_enabled: bool,
+    #[serde(default)]
+    notify_enabled: bool,
+    #[serde(default)]
+    followed_actors: Vec<i64>,
+    #[serde(default)]
+    notified: HashMap<String, i64>,
+}
+fn default_true() -> bool { true }
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { profile_index: None, tmdb_prompt_dismissed: false, tmdb_status: String::new(),
+            reconnect_trial: false, mdblist_status: String::new(), omdb_status: String::new(),
+            live_enabled: true, health_enabled: false, notify_enabled: false,
+            followed_actors: Vec::new(), notified: HashMap::new() }
+    }
 }
 
 /// Per-title personal data, local only (files_dir JSON, atomic):
@@ -329,6 +348,28 @@ struct AppState {
     /// Play-best pressed while sources still loading: play the
     /// first excellent debrid source the moment it lands.
     autoplay_armed: bool,
+    // Phase 4
+    playlists: Vec<crate::phase4::PlaylistConfig>,
+    live_current: String,
+    live_playlist: Option<crate::iptv::Playlist>,
+    live_guide: crate::phase4::EpgGuide,
+    live_group: String,
+    live_query: String,
+    live_favorites: crate::iptv::Favorites,
+    live_favorites_only: bool,
+    live_state: LoadState,
+    live_note: String,
+    live_generation: u64,
+    live_loaded: bool,
+    live_logos: HashMap<String, DecodedImage>,
+    pending_playlist_kind: String,
+    pending_playlist_url: String,
+    pending_playlist_user: String,
+    upcoming_items: Vec<crate::upcoming::CountdownItem>,
+    upcoming_anime: Vec<crate::upcoming::AnilistTitle>,
+    upcoming_state: LoadState,
+    upcoming_note: String,
+    upcoming_generation: u64,
 }
 
 impl Default for AppState {
@@ -409,6 +450,15 @@ impl Default for AppState {
             sources_diag: String::new(),
             tmdb_id_cache: HashMap::new(),
             autoplay_armed: false,
+            playlists: Vec::new(), live_current: String::new(), live_playlist: None,
+            live_guide: HashMap::new(), live_group: String::new(), live_query: String::new(),
+            live_favorites: crate::iptv::Favorites::default(), live_favorites_only: false,
+            live_state: LoadState::Empty, live_note: String::new(), live_generation: 0,
+            live_loaded: false, live_logos: HashMap::new(),
+            pending_playlist_kind: String::new(), pending_playlist_url: String::new(),
+            pending_playlist_user: String::new(),
+            upcoming_items: Vec::new(), upcoming_anime: Vec::new(),
+            upcoming_state: LoadState::Empty, upcoming_note: String::new(), upcoming_generation: 0,
         }
     }
 }
@@ -514,6 +564,9 @@ fn clear_profile_state(s: &mut AppState) {
     s.pin_busy = false;
     s.offline = false;
     s.autoplay_armed = false;
+    s.upcoming_items.clear();
+    s.upcoming_anime.clear();
+    s.upcoming_generation += 1;
     s.sync_status = "لم تتم المزامنة بعد".into();
 }
 
@@ -3375,7 +3428,11 @@ fn publish_detail(ui: &PlayerWindow, state: &Shared) {
             image,
             items,
             s.detail_state,
-            if s.detail_link_url.is_empty() {
+            if s.detail_key.starts_with("actor:") {
+                let id = s.detail_key[6..].parse::<i64>().unwrap_or(0);
+                if s.prefs.followed_actors.contains(&id) { "إلغاء متابعة الممثل".to_string() }
+                else { "متابعة الممثل للإصدارات".to_string() }
+            } else if s.detail_link_url.is_empty() {
                 String::new()
             } else {
                 "الموقع الرسمي".to_string()
@@ -4716,6 +4773,22 @@ fn request_text_edit(ui: &PlayerWindow, field_id: &str) {
                 "حفظ والتحقق",
             );
         }
+        "iptv-url" => {
+            bridge::set_secure_window(true);
+            bridge::show_text_entry("iptv-url", "رابط القائمة / الخادم", "", "url", "https://…", "التالي");
+        }
+        "iptv-user" => {
+            bridge::show_text_entry("iptv-user", "اسم المستخدم", "", "text", "اسم المستخدم", "التالي");
+        }
+        "iptv-pass" => {
+            bridge::show_text_entry("iptv-pass", "كلمة المرور", "", "password", "كلمة المرور", "إضافة");
+        }
+        "iptv-mac" => {
+            bridge::show_text_entry("iptv-mac", "عنوان MAC", "", "text", "00:1A:79:…", "إضافة");
+        }
+        "live-search" => {
+            bridge::show_text_entry("live-search", "بحث في القنوات", "", "search", "اسم القناة…", "بحث");
+        }
         "title-note" => {
             bridge::show_text_entry(
                 "title-note",
@@ -4738,7 +4811,7 @@ fn apply_text_result(
     accepted: bool,
 ) {
     if !accepted {
-        if matches!(field_id, "tmdb-key" | "mdblist-key" | "omdb-key") {
+        if matches!(field_id, "tmdb-key" | "mdblist-key" | "omdb-key" | "iptv-url" | "iptv-user" | "iptv-pass" | "iptv-mac") {
             bridge::set_secure_window(false);
         }
         return;
@@ -4783,6 +4856,31 @@ fn apply_text_result(
             if !key.trim().is_empty() {
                 ui.invoke_omdb_save(key);
             }
+        }
+        "iptv-url" => {
+            let kind = {
+                let mut s = state.lock().unwrap();
+                s.pending_playlist_url = value.trim().to_string();
+                s.pending_playlist_kind.clone()
+            };
+            match kind.as_str() {
+                "xtream" => request_text_edit(ui, "iptv-user"),
+                "stalker" => request_text_edit(ui, "iptv-mac"),
+                _ => finish_add_playlist(ui, state, "", ""),
+            }
+        }
+        "iptv-user" => {
+            state.lock().unwrap().pending_playlist_user = value.trim().to_string();
+            request_text_edit(ui, "iptv-pass");
+        }
+        "iptv-pass" => {
+            let user = state.lock().unwrap().pending_playlist_user.clone();
+            finish_add_playlist(ui, state, &user, value.trim());
+        }
+        "iptv-mac" => finish_add_playlist(ui, state, "", value.trim()),
+        "live-search" => {
+            state.lock().unwrap().live_query = value.trim().to_string();
+            publish_live(ui, state);
         }
         "title-note" => {
             let note = value.trim().to_string();
@@ -4884,6 +4982,540 @@ fn handle_key_remove(ui: &PlayerWindow, state: &Shared, slot: &'static str) {
     });
 }
 
+// ---------- Phase 4: live TV + upcoming ----------
+
+fn publish_live(ui: &PlayerWindow, state: &Shared) {
+    let (groups, channels, playlists, st, note, fav_only, query, enabled, health, logo_jobs) = {
+        let s = state.lock().unwrap();
+        let playlists: Vec<LinkItem> = s.playlists.iter().map(|p| LinkItem {
+            id: p.id.clone().into(), label: p.name.clone().into(),
+            detail: match p.kind { crate::iptv::PlaylistKind::M3u => "M3U", crate::iptv::PlaylistKind::Xtream => "Xtream", crate::iptv::PlaylistKind::Stalker => "Stalker" }.into(),
+        }).collect();
+        let mut groups = vec![LinkItem { id: "".into(), label: "الكل".into(), detail: "".into() }];
+        let mut channels = Vec::new();
+        let mut logo_jobs: Vec<(String, String)> = Vec::new();
+        if let Some(pl) = &s.live_playlist {
+            for g in &pl.groups {
+                groups.push(LinkItem { id: g.id.clone().into(), label: g.name.clone().into(), detail: g.channel_count.to_string().into() });
+            }
+            let group = pl.groups.iter().find(|g| g.id == s.live_group);
+            let favs = if s.live_favorites_only { Some(&s.live_favorites) } else { None };
+            let filtered = crate::iptv::filter_channels(pl, group, favs, &s.live_query);
+            let now = core::now_unix();
+            for ch in filtered.iter().take(400) {
+                let logo = s.live_logos.get(&ch.id).cloned();
+                if logo.is_none() {
+                    if let Some(u) = &ch.logo_url { if logo_jobs.len() < 60 { logo_jobs.push((ch.id.clone(), u.clone())); } }
+                }
+                let nn = crate::phase4::now_next_label(&s.live_guide, ch, now);
+                let sub = if nn.is_empty() { ch.group.clone().unwrap_or_default() } else { nn };
+                channels.push(TileItem {
+                    id: ch.id.clone().into(), title: ch.name.clone().into(),
+                    subtitle: sub.into(),
+                    image: logo.as_ref().map(|i| i.to_slint()).unwrap_or_default(),
+                    has_image: logo.is_some(),
+                    wide: s.live_favorites.contains(&pl.id, &ch.id),
+                });
+            }
+        }
+        (groups, channels, playlists, s.live_state, s.live_note.clone(),
+         s.live_favorites_only, s.live_query.clone(), s.prefs.live_enabled, s.prefs.health_enabled, logo_jobs)
+    };
+    ui.set_live_groups(ModelRc::new(VecModel::from(groups)));
+    ui.set_live_channels(ModelRc::new(VecModel::from(channels)));
+    ui.set_live_playlists(ModelRc::new(VecModel::from(playlists)));
+    ui.set_live_state(st);
+    ui.set_live_note(note.into());
+    ui.set_live_favorites_only(fav_only);
+    ui.set_live_query(query.into());
+    ui.set_live_enabled(enabled);
+    ui.set_health_enabled(health);
+    if !logo_jobs.is_empty() {
+        let weak = ui.as_weak();
+        for (idx, (cid, url)) in logo_jobs.into_iter().enumerate() {
+            let state2 = state.clone();
+            let weak2 = weak.clone();
+            crate::poster_sched::submit(0, idx, format!("logo:{cid}"), move || {
+                if let Some(img) = images::load_artwork(&artwork_dir(), &url, 320, 180) {
+                    let mut s = state2.lock().unwrap();
+                    if s.live_logos.len() < 300 { s.live_logos.insert(cid, img); }
+                    drop(s);
+                    let state3 = state2.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak2.upgrade() {
+                            if ui.get_screen() == Screen::Live { publish_live(&ui, &state3); }
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+fn save_playlists(state: &Shared) {
+    let (list, favs) = {
+        let s = state.lock().unwrap();
+        (s.playlists.clone(), s.live_favorites.clone())
+    };
+    save_slot_json("iptv", &serde_json::json!({"playlists": list, "favorites": favs}));
+}
+
+fn refresh_live(ui: &PlayerWindow, state: &Shared) {
+    let config = {
+        let mut s = state.lock().unwrap();
+        if s.playlists.is_empty() && !s.live_loaded {
+            s.live_loaded = true;
+            drop(s);
+            let state2 = state.clone();
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                if let Some(v) = load_slot_json::<serde_json::Value>("iptv") {
+                    let mut s = state2.lock().unwrap();
+                    if let Ok(list) = serde_json::from_value::<Vec<crate::phase4::PlaylistConfig>>(v["playlists"].clone()) {
+                        s.playlists = list;
+                    }
+                    if let Ok(f) = serde_json::from_value::<crate::iptv::Favorites>(v["favorites"].clone()) {
+                        s.live_favorites = f;
+                    }
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() { refresh_live(&ui, &state2); }
+                });
+            });
+            return;
+        }
+        let cfg = s.playlists.iter().find(|p| p.id == s.live_current).cloned()
+            .or_else(|| s.playlists.first().cloned());
+        if let Some(c) = &cfg { s.live_current = c.id.clone(); }
+        s.live_generation += 1;
+        s.live_state = LoadState::Loading;
+        (cfg, s.live_generation)
+    };
+    publish_live(ui, state);
+    let (Some(config), generation) = config else {
+        let mut s = state.lock().unwrap();
+        s.live_state = LoadState::Empty;
+        s.live_note = "أضف قائمة M3U أو Xtream أو Stalker لبدء البث المباشر".into();
+        drop(s);
+        publish_live(ui, state);
+        return;
+    };
+    let state = state.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        crate::perf::mark("live-fetch-start");
+        let result = crate::phase4::fetch_playlist(&config);
+        let ms = t0.elapsed().as_millis();
+        crate::perf::mark(&format!("live-fetch-done {ms}ms"));
+        {
+            let mut s = state.lock().unwrap();
+            if s.live_generation != generation { return; }
+            match result {
+                Ok((pl, guide)) => {
+                    let n = pl.channels.len();
+                    s.live_note = format!("{} قناة • {} مجموعة • جُلبت في {}ms", n, pl.groups.len(), ms);
+                    s.live_playlist = Some(pl);
+                    s.live_guide = guide;
+                    s.live_state = if n == 0 { LoadState::Empty } else { LoadState::Ready };
+                }
+                Err(e) => { s.live_state = LoadState::Error; s.live_note = e; }
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() { publish_live(&ui, &state); }
+        });
+    });
+}
+
+fn play_channel(state: &Shared, channel_id: &str) {
+    let (config, channel) = {
+        let s = state.lock().unwrap();
+        let cfg = s.playlists.iter().find(|p| p.id == s.live_current).cloned();
+        let ch = s.live_playlist.as_ref().and_then(|pl| pl.channel_by_id(channel_id).cloned());
+        (cfg, ch)
+    };
+    let (Some(config), Some(channel)) = (config, channel) else { return };
+    std::thread::spawn(move || {
+        match crate::phase4::resolve_channel_url(&config, &channel) {
+            Ok((url, headers)) => {
+                let headers_json = serde_json::Value::Object(
+                    headers.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect(),
+                ).to_string();
+                bridge::clear_sidecar();
+                bridge::play_stream(&url, &channel.name, "", &headers_json, "[]", 0.0, "");
+            }
+            Err(e) => bridge::set_status(e),
+        }
+    });
+}
+
+fn run_health_check(ui: &PlayerWindow, state: &Shared) {
+    let (config, channels) = {
+        let s = state.lock().unwrap();
+        (s.playlists.iter().find(|p| p.id == s.live_current).cloned(),
+         s.live_playlist.as_ref().map(|pl| pl.channels.clone()).unwrap_or_default())
+    };
+    let Some(config) = config else { return };
+    if channels.is_empty() { return; }
+    {
+        let mut s = state.lock().unwrap();
+        s.live_note = "فحص الصحة جارٍ…".into();
+    }
+    publish_live(ui, state);
+    let state = state.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        // Strict policy: opt-in enforced by caller toggle/button,
+        // Xtream/Stalker exactly 1 concurrent, never during
+        // playback (shell has no playback; channel tap cancels by
+        // generation), refusal 403/429/451 stops the whole run.
+        let mut checker = crate::iptv::HealthChecker::new(
+            crate::iptv::HealthPolicy::new(config.kind, true, 8), channels.len());
+        let t0 = Instant::now();
+        let now_ms = |t0: &Instant| t0.elapsed().as_millis() as u64;
+        let _ = checker.start(now_ms(&t0), channels.len());
+        let (mut ok, mut bad) = (0usize, 0usize);
+        let mut stopped = String::new();
+        loop {
+            match checker.try_dispatch(now_ms(&t0)) {
+                Some(idx) => {
+                    let ch = &channels[idx];
+                    let status = crate::phase4::resolve_channel_url(&config, ch)
+                        .ok()
+                        .and_then(|(url, headers)| crate::phase4::health_probe(&url, &headers));
+                    match status { Some(s) if crate::iptv::health_status_is_ok(s) => ok += 1, _ => bad += 1 }
+                    let ev = checker.on_result(now_ms(&t0), status, None);
+                    if matches!(ev, crate::iptv::HealthEvent::StoppedRefusal { .. }) {
+                        stopped = " — توقف الفحص: المزود رفض (حماية حسابك)".into();
+                        break;
+                    }
+                    if matches!(ev, crate::iptv::HealthEvent::Finished) { break; }
+                }
+                None => {
+                    if checker.is_done() { break; }
+                    std::thread::sleep(Duration::from_millis(200));
+                    if t0.elapsed() > Duration::from_secs(600) { break; }
+                }
+            }
+        }
+        crate::perf::mark(&format!("live-health ok={ok} bad={bad}"));
+        {
+            let mut s = state.lock().unwrap();
+            s.live_note = format!("فحص الصحة: {ok} تعمل، {bad} لا تستجيب{stopped}");
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() { publish_live(&ui, &state); }
+        });
+    });
+}
+
+fn publish_upcoming(ui: &PlayerWindow, state: &Shared) {
+    let (items, anime, st, note, notify) = {
+        let s = state.lock().unwrap();
+        let now = core::now_unix();
+        let tz = crate::phase4::SA_TZ_OFFSET_SECS;
+        let mut rows: Vec<LinkItem> = Vec::new();
+        for g in crate::upcoming::group_by_day(&s.upcoming_items, now, tz, true) {
+            rows.push(LinkItem { id: format!("day:{}", g.date.to_string_iso()).into(), label: g.label_ar.clone().into(), detail: "".into() });
+            for it in &g.items {
+                let cd = crate::upcoming::countdown(it, now, tz);
+                let detail = cd.map(|c| c.label_ar).unwrap_or_default();
+                let ep = it.episode_label_ar();
+                let label = if ep.is_empty() { it.title.clone() } else { format!("{} — {}", it.title, ep) };
+                rows.push(LinkItem { id: it.id.clone().into(), label: label.into(), detail: detail.into() });
+            }
+        }
+        let anime: Vec<TileItem> = s.upcoming_anime.iter().take(50).map(|a| TileItem {
+            id: format!("anilist:{}", a.id).into(), title: a.title.clone().into(),
+            subtitle: a.status_label_ar().into(),
+            image: slint::Image::default(), has_image: false, wide: false,
+        }).collect();
+        (rows, anime, s.upcoming_state, s.upcoming_note.clone(), s.prefs.notify_enabled)
+    };
+    ui.set_upcoming_items(ModelRc::new(VecModel::from(items)));
+    ui.set_upcoming_anime(ModelRc::new(VecModel::from(anime)));
+    ui.set_upcoming_state(st);
+    ui.set_upcoming_note(note.into());
+    ui.set_notify_enabled(notify);
+}
+
+fn check_release_notifications(state: &Shared) {
+    let (items, prefs_notify, followed_actors, already) = {
+        let s = state.lock().unwrap();
+        (s.upcoming_items.clone(), s.prefs.notify_enabled,
+         s.prefs.followed_actors.clone(),
+         s.prefs.notified.keys().cloned().collect::<HashSet<String>>())
+    };
+    if !prefs_notify { return; }
+    let mut np = crate::upcoming::NotifyPrefs::default();
+    np.enabled = true;
+    np.followed_person_ids = followed_actors.into_iter().collect();
+    np.followed_title_ids = items.iter().map(|i| i.title_id.clone()).collect();
+    let now = core::now_unix();
+    let due = crate::upcoming::due_notifications(&items, &np, &already, now, crate::phase4::SA_TZ_OFFSET_SECS);
+    // Schedule near-future releases too (next 7 days) via alarm.
+    let mut scheduled: Vec<(String, String, String, i64)> = Vec::new();
+    for it in &items {
+        let rel = it.effective_unix(crate::phase4::SA_TZ_OFFSET_SECS).unwrap_or(0);
+        if rel > now && rel < now + 7 * 86400 && !already.contains(&it.dedupe_id()) {
+            scheduled.push((it.dedupe_id(), "EMBER".into(),
+                format!("صدر الآن: {}", it.title), rel * 1000));
+        }
+    }
+    if due.is_empty() && scheduled.is_empty() { return; }
+    {
+        let mut s = state.lock().unwrap();
+        for n in &due { s.prefs.notified.insert(n.dedupe_id.clone(), now); }
+        for (id, _, _, _) in &scheduled { s.prefs.notified.insert(id.clone(), now); }
+        s.prefs.notified = crate::upcoming::prune_notified(&s.prefs.notified, now, 30 * 86400);
+    }
+    save_prefs(state);
+    for n in due { bridge::notify_release(&n.dedupe_id, "EMBER", &n.body_ar, 0); }
+    for (id, t, b, ms) in scheduled { bridge::notify_release(&id, &t, &b, ms); }
+}
+
+fn refresh_upcoming(ui: &PlayerWindow, state: &Shared) {
+    let (library, followed, generation) = {
+        let mut s = state.lock().unwrap();
+        s.upcoming_generation += 1;
+        s.upcoming_state = LoadState::Loading;
+        let lib: Vec<crate::phase4::UpcomingLibraryItem> = s.library.iter()
+            .map(|i| (i.content_type.clone(), i.content_id.clone(), i.name.clone(), i.poster.clone())).collect();
+        (lib, s.prefs.followed_actors.clone(), s.upcoming_generation)
+    };
+    publish_upcoming(ui, state);
+    let state = state.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        crate::perf::mark("upcoming-fetch-start");
+        let key = secret_slot("tmdb");
+        let items = crate::phase4::fetch_upcoming(key.as_ref(), &library, &followed);
+        let anime = crate::phase4::fetch_anilist_seasonal().unwrap_or_default();
+        let ms = t0.elapsed().as_millis();
+        crate::perf::mark(&format!("upcoming-fetch-done {ms}ms items={} anime={}", items.len(), anime.len()));
+        {
+            let mut s = state.lock().unwrap();
+            if s.upcoming_generation != generation { return; }
+            s.upcoming_note = if key.is_none() {
+                "العد التنازلي يحتاج مفتاح TMDB من الإعدادات — أنمي الموسم يعمل بدونه".into()
+            } else {
+                format!("{} إصدار قادم من مكتبتك • أنمي الموسم {} • {}ms", items.len(), anime.len(), ms)
+            };
+            s.upcoming_state = if items.is_empty() && anime.is_empty() { LoadState::Empty } else { LoadState::Ready };
+            s.upcoming_items = items;
+            s.upcoming_anime = anime;
+        }
+        check_release_notifications(&state);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() { publish_upcoming(&ui, &state); }
+        });
+    });
+}
+
+fn finish_add_playlist(ui: &PlayerWindow, state: &Shared, user: &str, secret: &str) {
+    bridge::set_secure_window(false);
+    let (kind, url) = {
+        let s = state.lock().unwrap();
+        (s.pending_playlist_kind.clone(), s.pending_playlist_url.clone())
+    };
+    if url.is_empty() { return; }
+    let id = format!("pl{}", core::now_unix());
+    let name = match kind.as_str() {
+        "xtream" => format!("Xtream {}", crate::iptv::redact_url_host(&url)),
+        "stalker" => format!("Stalker {}", crate::iptv::redact_url_host(&url)),
+        _ => format!("M3U {}", crate::iptv::redact_url_host(&url)),
+    };
+    let config = match kind.as_str() {
+        "xtream" => crate::phase4::PlaylistConfig::new_xtream(id, name, url, user, secret),
+        "stalker" => crate::phase4::PlaylistConfig::new_stalker(id, name, url, secret),
+        _ => crate::phase4::PlaylistConfig::new_m3u(id, name, url),
+    };
+    if let Err(e) = config.validate() {
+        state.lock().unwrap().live_note = e;
+        publish_live(ui, state);
+        return;
+    }
+    {
+        let mut s = state.lock().unwrap();
+        s.live_current = config.id.clone();
+        s.playlists.push(config);
+        s.live_group.clear();
+    }
+    let st2 = state.clone();
+    std::thread::spawn(move || save_playlists(&st2));
+    refresh_live(ui, state);
+}
+
+fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
+    macro_rules! cb {
+        ($method:ident, $body:expr) => {{
+            let weak = ui.as_weak();
+            let state = state.clone();
+            ui.$method(move || {
+                if let Some(ui) = weak.upgrade() { let f: &dyn Fn(&PlayerWindow, &Shared) = &$body; f(&ui, &state); }
+            });
+        }};
+    }
+    cb!(on_live_refresh, |ui: &PlayerWindow, st: &Shared| refresh_live(ui, st));
+    cb!(on_live_health, |ui: &PlayerWindow, st: &Shared| run_health_check(ui, st));
+    cb!(on_upcoming_refresh, |ui: &PlayerWindow, st: &Shared| refresh_upcoming(ui, st));
+    cb!(on_upcoming_check_notify, |ui: &PlayerWindow, st: &Shared| {
+        check_release_notifications(st);
+        publish_upcoming(ui, st);
+    });
+    cb!(on_live_search, |ui: &PlayerWindow, st: &Shared| {
+        request_text_edit(ui, "live-search");
+        let _ = st;
+    });
+    cb!(on_live_playlist_remove, |ui: &PlayerWindow, st: &Shared| {
+        {
+            let mut s = st.lock().unwrap();
+            let cur = s.live_current.clone();
+            s.playlists.retain(|p| p.id != cur);
+            s.live_current = s.playlists.first().map(|p| p.id.clone()).unwrap_or_default();
+            s.live_playlist = None;
+            s.live_guide.clear();
+        }
+        let st2 = st.clone();
+        std::thread::spawn(move || save_playlists(&st2));
+        refresh_live(ui, st);
+    });
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_add(move |kind| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().pending_playlist_kind = kind.to_string();
+                request_text_edit(&ui, "iptv-url");
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_group_selected(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().live_group = id.to_string();
+                publish_live(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_playlist_selected(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                { let mut s = state.lock().unwrap(); s.live_current = id.to_string(); s.live_group.clear(); }
+                refresh_live(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_live_channel_selected(move |id| play_channel(&state, &id));
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_favorite_toggle(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                {
+                    let mut s = state.lock().unwrap();
+                    let pl = s.live_current.clone();
+                    s.live_favorites.toggle(&pl, &id);
+                }
+                let st2 = state.clone();
+                std::thread::spawn(move || save_playlists(&st2));
+                publish_live(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_favorites_toggled(move |on| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().live_favorites_only = on;
+                publish_live(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_enabled_toggled(move |on| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().prefs.live_enabled = on;
+                let st2 = state.clone();
+                std::thread::spawn(move || save_prefs(&st2));
+                publish_live(&ui, &state);
+                if on { refresh_live(&ui, &state); }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_health_toggled(move |on| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().prefs.health_enabled = on;
+                let st2 = state.clone();
+                std::thread::spawn(move || save_prefs(&st2));
+                publish_live(&ui, &state);
+                if on { run_health_check(&ui, &state); }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_notify_toggled(move |on| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().prefs.notify_enabled = on;
+                let st2 = state.clone();
+                std::thread::spawn(move || save_prefs(&st2));
+                publish_upcoming(&ui, &state);
+                if on { check_release_notifications(&state); }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_upcoming_item_selected(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                if id.starts_with("day:") { return; }
+                let found = {
+                    let s = state.lock().unwrap();
+                    s.upcoming_items.iter().find(|i| i.id == id.as_str()).cloned()
+                };
+                if let Some(it) = found {
+                    // Tap: add to calendar + open title when in library.
+                    let rel = it.effective_unix(crate::phase4::SA_TZ_OFFSET_SECS).unwrap_or(0);
+                    bridge::add_calendar_event(&format!("EMBER: {}", it.title), rel * 1000);
+                    let key = {
+                        let s = state.lock().unwrap();
+                        s.titles.values().find(|t| t.id == it.title_id).map(|t| t.key.clone())
+                    };
+                    if let Some(key) = key { open_title(&ui, &state, &key); }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_anime_selected(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                let found = {
+                    let s = state.lock().unwrap();
+                    s.upcoming_anime.iter().find(|a| format!("anilist:{}", a.id) == id.as_str()).cloned()
+                };
+                if let Some(a) = found {
+                    if let Some(it) = a.to_countdown_item(crate::phase4::SA_TZ_OFFSET_SECS) {
+                        let rel = it.effective_unix(crate::phase4::SA_TZ_OFFSET_SECS).unwrap_or(0);
+                        bridge::add_calendar_event(&format!("EMBER: {}", a.title), rel * 1000);
+                    }
+                    bridge::set_status(format!("أُضيف «{}» للتقويم", a.title));
+                }
+            }
+        });
+    }
+}
+
+
 fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
 
     // Native text entry: Slint tap -> Kotlin EditText sheet -> result.
@@ -4920,6 +5552,14 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                 bridge::set_secure_window(false);
                 if screen == Screen::Settings {
                     refresh_settings(&ui, &state);
+                }
+                if screen == Screen::Live {
+                    publish_live(&ui, &state);
+                    if state.lock().unwrap().prefs.live_enabled { refresh_live(&ui, &state); }
+                }
+                if screen == Screen::Upcoming {
+                    publish_upcoming(&ui, &state);
+                    refresh_upcoming(&ui, &state);
                 }
             }
         });
@@ -4976,7 +5616,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     ui.set_screen(Screen::Viewer);
                     publish_viewer(&ui, &state);
                 }
-                Screen::Library | Screen::Settings | Screen::Home => {
+                Screen::Library | Screen::Settings | Screen::Home | Screen::Live | Screen::Upcoming => {
                     ui.set_screen(previous.screen);
                 }
                 _ => {}
@@ -5489,8 +6129,23 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
     {
         let state = state.clone();
         ui.on_detail_link_selected(move || {
-            let link = state.lock().unwrap().detail_link_url.clone();
-            if link.starts_with("https://") {
+            let (key, link) = {
+                let s = state.lock().unwrap();
+                (s.detail_key.clone(), s.detail_link_url.clone())
+            };
+            if let Some(id) = key.strip_prefix("actor:").and_then(|v| v.parse::<i64>().ok()) {
+                let mut s = state.lock().unwrap();
+                if let Some(pos) = s.prefs.followed_actors.iter().position(|x| *x == id) {
+                    s.prefs.followed_actors.remove(pos);
+                    bridge::set_status("أُلغيت متابعة الممثل".into());
+                } else {
+                    s.prefs.followed_actors.push(id);
+                    bridge::set_status("تتابع هذا الممثل — سنعلمك بإصداراته".into());
+                }
+                drop(s);
+                let st2 = state.clone();
+                std::thread::spawn(move || save_prefs(&st2));
+            } else if link.starts_with("https://") {
                 bridge::open_url(&link);
             }
         });
@@ -5738,6 +6393,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             }
         });
     }
+    wire_phase4(ui, state);
     ui.on_open_bench(bridge::open_bench);
     ui.on_open_diagnostics(bridge::open_diagnostics);
     // Local-file playback lives in the bench activity (full mpv

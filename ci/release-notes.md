@@ -1,28 +1,21 @@
-EMBER Phase 3 (0.4.1-phase3, app.ember.player, arm64-v8a, minSdk 35).
+EMBER Phase 4 (0.5.0-phase4, app.ember.player, arm64-v8a, minSdk 35).
 
-Title page streams in sections over an instant preview: TMDB details
-(one request: credits, videos, images, Saudi providers, external ids,
-similar, recommendations, keywords), cast/company/network pages,
-media centre with fullscreen viewer, trailers (external player),
-season/episode TMDB ratings, collection parts, where-to-watch (SA,
-JustWatch attribution), more-about, and local notes / watched-
-elsewhere / my-rating (per profile, on-device only). Optional
-MDBList + OMDb keys (Keystore-encrypted, masked) add IMDb / Rotten
-Tomatoes / Metacritic chips; missing ratings stay hidden. Home gains
-because-you-watched and unfinished rows. No TMDB key: sections hide,
-addon data still renders, app fully works.
+Live TV: user-added M3U / Xtream / Stalker playlists (credentials only
+in the Keystore-encrypted vault, never logged or in the repo),
+channels/groups/search/favorites, XMLTV + short-EPG now/next guide,
+logos via the poster scheduler, playback on the proven
+mediacodec_embed path. Health check is opt-in: Xtream/Stalker exactly
+1 concurrent probe, never during playback, delay between probes, and
+403/429/451 refusal stops the whole run to protect the account.
 
-Player stays in the :bench process (isolation); mediacodec_embed
-only, no frame-copy path. Test on the MagicPad 3: open a title
-(preview instant, sections stream), tap cast/company/media/trailer/
-provider/similar, back through each, add MDBList/OMDb keys in
-Settings and reopen a title for rating chips.
+Upcoming: countdown/calendar for library episodes and movies (TMDB,
+Arabic labels, finale flags), series status, release notifications
+(incl. followed actors from the actor page) via inexact alarms, tap a
+release to add it to the calendar, AniList seasonal anime. Toggles for
+live TV, health check and notifications; perf-lab marks for live and
+upcoming fetch times. No TMDB key: countdown explains itself, AniList
+still works.
 
-Player gaps: embedded subtitles render in Slint (mpv sub-text),
-track sheet with current audio/subtitle/speed labels, speed reset
-fixed, subtitle offset ±0.5s for sidecar+embedded, seek preview
-timestamp/delta + chapter ticks (no thumbnails), per-series
-playback memory, audio focus + media session + mediaPlayback
-foreground service, picture-in-picture with remote actions, stream
-mode hides bench tools/HUD, finished state with local progress
-shared back to continue watching (no Nuvio write-back yet).
+Test on the MagicPad 3: add a playlist in البث المباشر, browse groups,
+search, favorite a channel, play it; open القادم, enable notifications,
+follow an actor, tap a release for the calendar.

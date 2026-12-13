@@ -79,6 +79,10 @@
             android:exported="false"
             android:process=":bench"
             android:foregroundServiceType="mediaPlayback" />
+        <!-- Phase 4 release reminders (inexact alarm receiver). -->
+        <receiver
+            android:name=".ReleaseReceiver"
+            android:exported="false" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="app.ember.player.fileprovider"

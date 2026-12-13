@@ -13,6 +13,7 @@ import { LoginScreen, ProfilesScreen, PinPad } from "screens-auth.slint";
 import {
     HomeScreen, TitleScreen, LibraryScreen, SettingsScreen, DetailScreen, ViewerScreen
 } from "screens-main.slint";
+import { LiveScreen, UpcomingScreen } from "screens-phase4.slint";
 
 export { Screen, LoadState, LoginMode, RowKind, TmdbState } from "types.slint";
 export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem, TileItem, LinkItem } from "types.slint";
@@ -30,7 +31,7 @@ component NavItem inherits Rectangle {
     in property <bool> active: false;
     in property <bool> horizontal: false;
     callback clicked();
-    width: root.horizontal ? 110px : Theme.nav-rail-width - 16px;
+    width: root.horizontal ? 88px : Theme.nav-rail-width - 16px;
     height: root.horizontal ? 56px : 72px;
     border-radius: 16px;
     background: root.active ? #f5a62326 : transparent;
@@ -51,6 +52,7 @@ component NavItem inherits Rectangle {
             font-size: 13px;
             font-weight: root.active ? 700 : 500;
             horizontal-alignment: center;
+            wrap: root.horizontal ? no-wrap : word-wrap;
         }
     }
     if root.active && !root.horizontal: Rectangle {
@@ -198,6 +200,41 @@ export component PlayerWindow inherits Window {
     callback library-poster-tapped(string);
     callback library-retry();
 
+    // --- live TV (Phase 4) ---
+    in property <[LinkItem]> live-groups;
+    in property <[TileItem]> live-channels;
+    in property <[LinkItem]> live-playlists;
+    in property <LoadState> live-state: LoadState.loading;
+    in property <string> live-note;
+    in property <bool> live-favorites-only: false;
+    in property <string> live-query;
+    in property <bool> live-enabled: false;
+    in property <bool> health-enabled: false;
+    callback live-refresh();
+    callback live-add(string);
+    callback live-group-selected(string);
+    callback live-channel-selected(string);
+    callback live-favorite-toggle(string);
+    callback live-search();
+    callback live-favorites-toggled(bool);
+    callback live-health();
+    callback live-playlist-selected(string);
+    callback live-playlist-remove();
+    callback live-enabled-toggled(bool);
+    callback health-toggled(bool);
+
+    // --- upcoming (Phase 4) ---
+    in property <[LinkItem]> upcoming-items;
+    in property <[TileItem]> upcoming-anime;
+    in property <LoadState> upcoming-state: LoadState.loading;
+    in property <string> upcoming-note;
+    in property <bool> notify-enabled: false;
+    callback upcoming-refresh();
+    callback upcoming-item-selected(string);
+    callback anime-selected(string);
+    callback notify-toggled(bool);
+    callback upcoming-check-notify();
+
     // --- settings ---
     in property <string> settings-profile-name;
     in property <string> settings-sync-status;
@@ -237,6 +274,8 @@ export component PlayerWindow inherits Window {
     property <bool> portrait: root.width < root.height;
     property <bool> show-nav: root.screen == Screen.home
         || root.screen == Screen.library
+        || root.screen == Screen.live
+        || root.screen == Screen.upcoming
         || root.screen == Screen.settings;
 
     // Background crossfade completion -> tell Rust to free the old decode.
@@ -298,6 +337,8 @@ export component PlayerWindow inherits Window {
                 background: Theme.bg-deep;
                 opacity: root.screen == Screen.settings
                     || root.screen == Screen.library
+                    || root.screen == Screen.live
+                    || root.screen == Screen.upcoming
                     || root.screen == Screen.actor
                     || root.screen == Screen.company ? 0.45 : 0;
                 animate opacity { duration: Theme.fade-med; }
@@ -432,6 +473,43 @@ export component PlayerWindow inherits Window {
                 scrolled => { root.row-scrolled("library"); }
                 retry => { root.library-retry(); }
             }
+            if root.screen == Screen.live: LiveScreen {
+                width: parent.width; height: parent.height;
+                groups: root.live-groups;
+                channels: root.live-channels;
+                playlists: root.live-playlists;
+                state: root.live-state;
+                note: root.live-note;
+                favorites-only: root.live-favorites-only;
+                query: root.live-query;
+                live-enabled: root.live-enabled;
+                health-enabled: root.health-enabled;
+                refresh => { root.live-refresh(); }
+                add(kind) => { root.live-add(kind); }
+                group-selected(id) => { root.live-group-selected(id); }
+                channel-selected(id) => { root.live-channel-selected(id); }
+                favorite-toggle(id) => { root.live-favorite-toggle(id); }
+                search => { root.live-search(); }
+                favorites-toggled(on) => { root.live-favorites-toggled(on); }
+                health => { root.live-health(); }
+                playlist-selected(id) => { root.live-playlist-selected(id); }
+                playlist-remove => { root.live-playlist-remove(); }
+                live-enabled-toggled(on) => { root.live-enabled-toggled(on); }
+                health-toggled(on) => { root.health-toggled(on); }
+            }
+            if root.screen == Screen.upcoming: UpcomingScreen {
+                width: parent.width; height: parent.height;
+                items: root.upcoming-items;
+                anime: root.upcoming-anime;
+                state: root.upcoming-state;
+                note: root.upcoming-note;
+                notify-enabled: root.notify-enabled;
+                refresh => { root.upcoming-refresh(); }
+                item-selected(id) => { root.upcoming-item-selected(id); }
+                anime-selected(id) => { root.anime-selected(id); }
+                notify-toggled(on) => { root.notify-toggled(on); }
+                check-notify => { root.upcoming-check-notify(); }
+            }
             if root.screen == Screen.settings: SettingsScreen {
                 width: parent.width; height: parent.height;
                 profile-name: root.settings-profile-name;
@@ -505,6 +583,16 @@ export component PlayerWindow inherits Window {
                     active: root.screen == Screen.library;
                     clicked => { root.nav-selected(Screen.library); }
                 }
+                NavItem {
+                    icon: "tv"; label: Strings.nav-live;
+                    active: root.screen == Screen.live;
+                    clicked => { root.nav-selected(Screen.live); }
+                }
+                NavItem {
+                    icon: "calendar"; label: Strings.nav-upcoming;
+                    active: root.screen == Screen.upcoming;
+                    clicked => { root.nav-selected(Screen.upcoming); }
+                }
                 Rectangle { vertical-stretch: 1; }
                 NavItem {
                     icon: "settings"; label: Strings.nav-settings;
@@ -526,6 +614,16 @@ export component PlayerWindow inherits Window {
                     icon: "settings"; label: Strings.nav-settings; horizontal: true;
                     active: root.screen == Screen.settings;
                     clicked => { root.nav-selected(Screen.settings); }
+                }
+                NavItem {
+                    icon: "calendar"; label: Strings.nav-upcoming; horizontal: true;
+                    active: root.screen == Screen.upcoming;
+                    clicked => { root.nav-selected(Screen.upcoming); }
+                }
+                NavItem {
+                    icon: "tv"; label: Strings.nav-live; horizontal: true;
+                    active: root.screen == Screen.live;
+                    clicked => { root.nav-selected(Screen.live); }
                 }
                 NavItem {
                     icon: "library"; label: Strings.nav-library; horizontal: true;

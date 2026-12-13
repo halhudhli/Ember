@@ -37,7 +37,7 @@ object SecureStore {
     private fun dir(context: Context): File =
         File(context.noBackupFilesDir, "secrets").apply { mkdirs() }
 
-    private val allowedSlots = setOf("server", "session", "tmdb", "prefs", "mdblist", "omdb")
+    private val allowedSlots = setOf("server", "session", "tmdb", "prefs", "mdblist", "omdb", "iptv")
 
     private fun file(context: Context, slot: String): File {
         require(slot in allowedSlots) { "unknown slot" }

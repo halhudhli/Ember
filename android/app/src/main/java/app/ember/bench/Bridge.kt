@@ -190,9 +190,9 @@ object Bridge {
     fun versionName(): String = try {
         appContext?.packageManager
             ?.getPackageInfo(appContext!!.packageName, 0)?.versionName
-            ?: "0.4.1-phase3"
+            ?: "0.5.0-phase4"
     } catch (_: Exception) {
-        "0.4.1-phase3"
+        "0.5.0-phase4"
     }
 
     // SecureStore: called from Rust worker threads only.
@@ -207,6 +207,32 @@ object Bridge {
     @JvmStatic
     fun secureStoreDelete(slot: String) {
         appContext?.let { SecureStore.delete(it, slot) }
+    }
+
+    /** Phase 4 release notification / scheduled alarm. */
+    @JvmStatic
+    fun notifyRelease(id: String, title: String, body: String, triggerMs: Long) {
+        val ctx = appContext ?: return
+        ReleaseNotifier.notifyOrSchedule(ctx, id, title, body, triggerMs)
+        activity()?.runOnUiThread { activity()?.requestNotificationPermission() }
+    }
+
+    /** Phase 4: add release to the user's calendar app. */
+    @JvmStatic
+    fun addCalendarEvent(title: String, beginMs: Long) {
+        activity()?.runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_INSERT).apply {
+                    data = android.provider.CalendarContract.Events.CONTENT_URI
+                    putExtra(android.provider.CalendarContract.Events.TITLE, title)
+                    putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, beginMs)
+                    putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, beginMs + 3600_000L)
+                }
+                activity()?.startActivity(intent)
+            } catch (_: Exception) {
+                Bridge.nativeStatus("لا تطبيق تقويم متاح")
+            }
+        }
     }
 
     /** Share plain text (perf-lab report). */
