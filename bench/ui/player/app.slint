@@ -159,6 +159,7 @@ export component PlayerWindow inherits Window {
     in property <string> settings-sync-status;
     in property <string> settings-cache-size;
     in property <string> settings-frame-stats;
+    in property <string> settings-sources-diag;
     in property <string> settings-version;
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;
@@ -328,6 +329,7 @@ export component PlayerWindow inherits Window {
                 sync-status: root.settings-sync-status;
                 cache-size: root.settings-cache-size;
                 frame-stats: root.settings-frame-stats;
+                sources-diag: root.settings-sources-diag;
                 version: root.settings-version;
                 tmdb-state: root.tmdb-state;
                 tmdb-masked: root.tmdb-masked;

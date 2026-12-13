@@ -662,6 +662,7 @@ export component SettingsScreen inherits Rectangle {
     in property <string> sync-status;       // "آخر مزامنة: قبل ٥ دقائق"
     in property <string> cache-size;        // "١٢٠ ميغابايت"
     in property <string> frame-stats;       // scroll frame p50/p95
+    in property <string> sources-diag;      // per-addon source pull ms/count/error
     in property <string> version;
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;       // "••••a1b2" — full key never returns to UI
@@ -833,6 +834,13 @@ export component SettingsScreen inherits Rectangle {
 
             SettingsSection {
                 title: Strings.settings-diagnostics;
+                if root.sources-diag != "": Text {
+                    text: root.sources-diag;
+                    color: Theme.text-dim;
+                    font-size: 15px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
                 if root.frame-stats != "": Text {
                     text: root.frame-stats;
                     color: Theme.text-dim;

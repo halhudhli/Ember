@@ -138,6 +138,13 @@ object PlayerController : MPVLib.EventObserver {
         player.setOptionString("terminal", "no")
         player.setOptionString("msg-level", "all=warn")
         player.setOptionString("cache-dir", File(context.cacheDir, "mpv").absolutePath)
+        // Fastest start + freeze prevention: generous forward cache so
+        // brief network dips never stall the picture, bounded memory.
+        player.setOptionString("cache", "yes")
+        player.setOptionString("cache-secs", "120")
+        player.setOptionString("demuxer-max-bytes", "150MiB")
+        player.setOptionString("demuxer-max-back-bytes", "50MiB")
+        player.setOptionString("network-timeout", "30")
         Breadcrumbs.mark("mpv-init-start")
         player.init()
         Breadcrumbs.mark("mpv-init-done")

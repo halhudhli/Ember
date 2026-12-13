@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.3.0-phase2";
-pub const USER_AGENT: &str = "EMBER/0.3.0-phase2 (Android)";
+pub const VERSION: &str = "0.3.1-phase2";
+pub const USER_AGENT: &str = "EMBER/0.3.1-phase2 (Android)";
 
 // Default public client config for the hosted account service. The
 // publishable (anon) key is designed to ship in clients; row-level
@@ -188,7 +188,18 @@ fn map_status(resp: &HttpResponse) -> CoreResult<()> {
 
 /// GET JSON with size cap. URL is never logged.
 pub fn get_json(url: &str, cap: usize, headers: &[(&str, &str)]) -> CoreResult<serde_json::Value> {
-    let mut req = agent(20).get(url).header("Accept", "application/json");
+    get_json_timeout(url, cap, headers, 20)
+}
+
+/// GET JSON with explicit global timeout (stream addons get a short
+/// one so a dead addon never holds the source list hostage).
+pub fn get_json_timeout(
+    url: &str,
+    cap: usize,
+    headers: &[(&str, &str)],
+    timeout_secs: u64,
+) -> CoreResult<serde_json::Value> {
+    let mut req = agent(timeout_secs).get(url).header("Accept", "application/json");
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -1690,6 +1701,11 @@ pub struct StreamSource {
     pub class: SourceClass,
     pub quality: String,
     pub score: i64,
+    pub size_bytes: Option<u64>,
+    pub seeders: Option<u32>,
+    pub codec: String,
+    pub audio: String,
+    pub filename: String,
 }
 
 impl fmt::Debug for StreamSource {
@@ -1731,16 +1747,126 @@ pub fn stream_score(name: &str, title: &str) -> (String, i64) {
     if text.contains("dolby vision") || text.contains(" dv") || text.contains("dovi") {
         score += 300;
     }
-    if text.contains("hdr") {
+    if text.contains("hdr10+") {
+        score += 250;
+    } else if text.contains("hdr") {
         score += 200;
     }
     if text.contains("atmos") {
         score += 100;
     }
+    // Cached on the debrid service first; uncached last.
+    if text.contains("cached") || text.contains('⚡') {
+        score += 400;
+    }
+    if text.contains("uncached") || text.contains('⏳') {
+        score -= 400;
+    }
     if text.contains("remux") {
         score += 150;
     }
+    if text.contains("bluray") || text.contains("blu-ray") {
+        score += 80;
+    }
+    if text.contains("web-dl") || text.contains("webdl") {
+        score += 60;
+    }
+    // CAM/TS recordings are never "best" (mawj smart-source rule).
+    if [" cam", "hdcam", "hdtc", " telesync", " ts ", "scr "]
+        .iter()
+        .any(|k| text.contains(k))
+    {
+        score -= 2500;
+    }
     (quality.to_string(), score)
+}
+
+/// Parse size ("18.5 GB", "700 MB", "💾 1.4GB") from release text.
+/// Dirty copies (CAM/TS/SCR) hidden by default; shown only when
+/// nothing clean exists.
+pub fn is_dirty_copy(name: &str, title: &str) -> bool {
+    let text = format!(" {name} {title} ").to_lowercase();
+    [" cam", "hdcam", "hdtc", " telesync", " ts ", " hdts", "scr ", "dvdscr"]
+        .iter()
+        .any(|k| text.contains(k))
+}
+
+fn parse_size_bytes(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    for (unit, mult) in [("gb", 1_000_000_000f64), ("mb", 1_000_000f64), ("tb", 1_000_000_000_000f64)] {
+        let mut search = 0;
+        while let Some(pos) = lower[search..].find(unit) {
+            let end = search + pos;
+            let num: String = lower[..end]
+                .chars()
+                .rev()
+                .skip_while(|c| *c == ' ')
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(v) = num.parse::<f64>() {
+                if v > 0.0 {
+                    return Some((v * mult) as u64);
+                }
+            }
+            search = end + unit.len();
+        }
+    }
+    None
+}
+
+/// Parse seeders ("👤 123", "Seeders: 45", "S: 45").
+fn parse_seeders(text: &str) -> Option<u32> {
+    for marker in ["👤", "seeders", "seeds", "s:"] {
+        if let Some(pos) = text.to_lowercase().find(marker) {
+            let rest = &text[pos + marker.len()..];
+            let num: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = num.parse::<u32>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_codec(text: &str) -> String {
+    let t = text.to_lowercase();
+    if t.contains("av1") {
+        "AV1".into()
+    } else if t.contains("hevc") || t.contains("x265") || t.contains("h.265") || t.contains("h265") {
+        "HEVC".into()
+    } else if t.contains("x264") || t.contains("h.264") || t.contains("h264") || t.contains("avc") {
+        "H.264".into()
+    } else {
+        String::new()
+    }
+}
+
+fn parse_audio(text: &str) -> String {
+    let t = text.to_lowercase();
+    if t.contains("atmos") {
+        "Atmos".into()
+    } else if t.contains("dts-hd") || t.contains("dts:x") || t.contains("dtsx") {
+        "DTS-HD".into()
+    } else if t.contains("dts") {
+        "DTS".into()
+    } else if t.contains("truehd") {
+        "TrueHD".into()
+    } else if t.contains("ddp") || t.contains("dd+") || t.contains("eac3") {
+        "DD+".into()
+    } else if t.contains("aac") {
+        "AAC".into()
+    } else if t.contains("ac3") || t.contains("dd5") {
+        "DD".into()
+    } else {
+        String::new()
+    }
 }
 
 fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
@@ -1766,8 +1892,29 @@ fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
             if url.is_none() && info_hash.is_none() {
                 continue;
             }
+            let hints = item.get("behaviorHints");
+            let filename = hints
+                .and_then(|h| h.get("filename"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text = format!("{name} {title} {filename}");
+            let size_bytes = hints
+                .and_then(|h| h.get("videoSize"))
+                .and_then(|x| x.as_u64())
+                .filter(|n| *n > 0)
+                .or_else(|| parse_size_bytes(&text));
             let class = classify_stream(&name, &title, url.is_some(), info_hash.is_some());
-            let (quality, score) = stream_score(&name, &title);
+            let (quality, mut score) = stream_score(&name, &text);
+            // Bigger file at same quality usually means higher bitrate;
+            // capped so size never outranks a quality tier.
+            if let Some(bytes) = size_bytes {
+                score += ((bytes / 1_000_000_000) as i64 * 10).min(200);
+            }
+            let seeders = parse_seeders(&text);
+            if let Some(sd) = seeders {
+                score += (sd as i64).min(100);
+            }
             out.push(StreamSource {
                 addon_name: addon_name.to_string(),
                 name,
@@ -1777,46 +1924,148 @@ fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
                 class,
                 quality,
                 score,
+                size_bytes,
+                seeders,
+                codec: parse_codec(&text),
+                audio: parse_audio(&text),
+                filename,
             });
         }
     }
     out
 }
 
+/// Per-addon fetch diagnostic: name + timing + count + error tag.
+/// Never carries the configured URL or any secret.
+#[derive(Clone, Debug)]
+pub struct AddonStreamDiag {
+    pub addon_name: String,
+    pub ms: u128,
+    pub count: usize,
+    pub error: Option<String>,
+}
+
+/// Deduplicate by URL / info-hash, keeping the best-scored copy.
+pub fn dedupe_streams(all: Vec<StreamSource>) -> Vec<StreamSource> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<StreamSource> = Vec::new();
+    for src in all {
+        let key = match (&src.url, &src.info_hash) {
+            (Some(u), _) => format!("u:{}", u.expose()),
+            (None, Some(h)) => format!("h:{}", h.to_lowercase()),
+            _ => format!("t:{}:{}", src.addon_name, src.title),
+        };
+        match seen.get(&key) {
+            Some(&i) => {
+                if src.score > out[i].score {
+                    out[i] = src;
+                }
+            }
+            None => {
+                seen.insert(key, out.len());
+                out.push(src);
+            }
+        }
+    }
+    out
+}
+
+/// Sort best-first inside each class; classes stay separated in UI.
+pub fn sort_streams(all: &mut [StreamSource]) {
+    all.sort_by(|a, b| b.score.cmp(&a.score));
+}
+
+/// Mawj-style source pull: every supporting addon in parallel, each
+/// result published the moment it lands (never wait for the slowest
+/// addon), short timeout + one retry on transient failure, per-addon
+/// diagnostics. Configured addon URLs stay secret, never logged.
+pub fn fetch_streams_streaming<F: FnMut(AddonStreamDiag, Vec<StreamSource>)>(
+    addons: &[Addon],
+    kind: &str,
+    item_id: &str,
+    mut publish: F,
+) {
+    let supporting: Vec<Addon> = addons
+        .iter()
+        .filter(|a| a.manifest.supports_resource("stream", kind, item_id))
+        .cloned()
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel::<(AddonStreamDiag, Vec<StreamSource>)>();
+    for addon in supporting {
+        let tx = tx.clone();
+        let kind = kind.to_string();
+        let item_id = item_id.to_string();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let url = with_addon_query(
+                &addon,
+                format!(
+                    "{}/stream/{}/{}.json",
+                    addon.base.expose(),
+                    encode_segment(&kind, false),
+                    encode_segment(&item_id, true)
+                ),
+            );
+            // 15s cap + one retry after 400ms on transient errors
+            // (network/5xx/429); contract errors fail fast.
+            let mut attempt = 0;
+            let result = loop {
+                attempt += 1;
+                match get_json_timeout(&url, 8 * 1024 * 1024, &[], 15) {
+                    Ok(v) => break Ok(v),
+                    Err(e) => {
+                        let transient = matches!(
+                            e,
+                            CoreError::Network
+                                | CoreError::RateLimited { .. }
+                                | CoreError::Server { status: 500..=599 }
+                        );
+                        if transient && attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(400));
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                }
+            };
+            let (sources, error) = match result {
+                Ok(v) => (parse_streams(&addon.manifest.name, &v), None),
+                Err(e) => (Vec::new(), Some(error_tag(&e))),
+            };
+            let diag = AddonStreamDiag {
+                addon_name: addon.manifest.name.clone(),
+                ms: started.elapsed().as_millis(),
+                count: sources.len(),
+                error,
+            };
+            let _ = tx.send((diag, sources));
+        });
+    }
+    drop(tx);
+    for (diag, sources) in rx {
+        publish(diag, sources);
+    }
+}
+
+fn error_tag(e: &CoreError) -> String {
+    match e {
+        CoreError::Network => "شبكة/مهلة".into(),
+        CoreError::RateLimited { .. } => "حد طلبات".into(),
+        CoreError::Server { status } => format!("خادم {status}"),
+        CoreError::Contract(_) => "رد غير صالح".into(),
+        _ => "خطأ".into(),
+    }
+}
+
 /// All stream addons in parallel; results sorted best-first inside
 /// each class. Configured addon URLs stay secret, never logged.
 pub fn fetch_streams(addons: &[Addon], kind: &str, item_id: &str) -> Vec<StreamSource> {
-    let supporting: Vec<&Addon> = addons
-        .iter()
-        .filter(|a| a.manifest.supports_resource("stream", kind, item_id))
-        .collect();
-    let mut all: Vec<StreamSource> = std::thread::scope(|scope| {
-        let handles: Vec<_> = supporting
-            .iter()
-            .map(|addon| {
-                scope.spawn(move || {
-                    let url = with_addon_query(
-                        addon,
-                        format!(
-                            "{}/stream/{}/{}.json",
-                            addon.base.expose(),
-                            encode_segment(kind, false),
-                            encode_segment(item_id, true)
-                        ),
-                    );
-                    match get_json(&url, 8 * 1024 * 1024, &[]) {
-                        Ok(v) => parse_streams(&addon.manifest.name, &v),
-                        Err(_) => Vec::new(),
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
+    let mut all = Vec::new();
+    fetch_streams_streaming(addons, kind, item_id, |_diag, mut sources| {
+        all.append(&mut sources);
     });
-    all.sort_by(|a, b| b.score.cmp(&a.score));
+    let mut all = dedupe_streams(all);
+    sort_streams(&mut all);
     all
 }
 
@@ -2101,6 +2350,23 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].class, SourceClass::Debrid);
         assert!(parsed[0].score > parsed[1].score);
+    }
+
+    #[test]
+    fn stream_parse_details_and_dedupe() {
+        let v = serde_json::json!({"streams":[
+            {"name":"Comet ⚡","title":"2160p DV HDR Atmos HEVC 💾 18.5 GB 👤 42","url":"https://example.invalid/a","behaviorHints":{"filename":"Movie.2160p.mkv","videoSize":18500000000u64}},
+            {"name":"Dup","title":"1080p","url":"https://example.invalid/a"},
+            {"name":"CAM","title":"1080p HDCAM","url":"https://example.invalid/c"}
+        ]});
+        let parsed = parse_streams("Addon", &v);
+        assert_eq!(parsed[0].size_bytes, Some(18_500_000_000));
+        assert_eq!(parsed[0].seeders, Some(42));
+        assert_eq!(parsed[0].codec, "HEVC");
+        assert_eq!(parsed[0].audio, "Atmos");
+        let deduped = dedupe_streams(parsed);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped[0].score > deduped[1].score);
     }
 
     #[test]

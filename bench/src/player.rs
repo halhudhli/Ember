@@ -201,6 +201,8 @@ struct AppState {
     title_detail: Option<MetaDetail>,
     sources: Vec<StreamSource>,
     sources_for: String,
+    sources_generation: u64,
+    sources_diag: String,
     tmdb_id_cache: HashMap<String, (String, i64)>,
     last_scroll: Option<Instant>,
 }
@@ -247,6 +249,8 @@ impl Default for AppState {
             title_detail: None,
             sources: Vec::new(),
             sources_for: String::new(),
+            sources_generation: 0,
+            sources_diag: String::new(),
             tmdb_id_cache: HashMap::new(),
             last_scroll: None,
         }
@@ -776,6 +780,7 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     );
     ui.set_settings_cache_size(format!("{} • {} • أول بوستر {}ms", s.cache_label, images::stats_line(), FIRST_POSTER_MS.load(Ordering::SeqCst)).into());
     ui.set_settings_frame_stats(frame_stats_line().into());
+    ui.set_settings_sources_diag(s.sources_diag.clone().into());
     drop(s);
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ui.set_settings_version(
@@ -1696,53 +1701,158 @@ fn class_label(class: SourceClass) -> &'static str {
     }
 }
 
-/// Fetch streams for a movie/episode from all addons in parallel.
-/// P2P sources are excluded entirely while the toggle is off
-/// (default): tab hidden, engine inactive, never autoplayed.
-fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, item_id: String) {
-    std::thread::spawn(move || {
-        let addons = state.lock().unwrap().addons.clone();
-        let all = core::fetch_streams(&addons, &kind, &item_id);
-        let visible: Vec<StreamSource> = all
-            .into_iter()
-            .filter(|src| src.class != SourceClass::P2p && src.url.is_some())
-            .collect();
-        let debrid = visible.iter().filter(|x| x.class == SourceClass::Debrid).count();
-        let cloud = visible.iter().filter(|x| x.class == SourceClass::Cloud).count();
-        let items: Vec<SourceItem> = visible
+fn source_label(src: &StreamSource) -> String {
+    let mut parts: Vec<String> = vec![src.addon_name.clone()];
+    if !src.quality.is_empty() {
+        parts.push(src.quality.clone());
+    }
+    if !src.codec.is_empty() {
+        parts.push(src.codec.clone());
+    }
+    if !src.audio.is_empty() {
+        parts.push(src.audio.clone());
+    }
+    if let Some(bytes) = src.size_bytes {
+        if bytes >= 1_000_000_000 {
+            parts.push(format!("{:.1} GB", bytes as f64 / 1e9));
+        } else {
+            parts.push(format!("{} MB", bytes / 1_000_000));
+        }
+    }
+    if let Some(sd) = src.seeders {
+        parts.push(format!("👤 {sd}"));
+    }
+    parts.join(" • ")
+}
+
+fn publish_sources(ui: &PlayerWindow, state: &Shared, done: bool, pending: usize) {
+    let (items, debrid, cloud, diag) = {
+        let s = state.lock().unwrap();
+        let debrid = s.sources.iter().filter(|x| x.class == SourceClass::Debrid).count();
+        let cloud = s.sources.iter().filter(|x| x.class == SourceClass::Cloud).count();
+        let items: Vec<SourceItem> = s
+            .sources
             .iter()
             .enumerate()
             .map(|(i, src)| SourceItem {
                 id: i.to_string().into(),
-                label: format!(
-                    "{} • {}{}",
-                    src.addon_name,
-                    src.quality,
-                    if src.name.is_empty() { String::new() } else { format!(" • {}", src.name.lines().next().unwrap_or("")) }
+                label: source_label(src).into(),
+                detail: format!(
+                    "الدقة: {}\nالصورة: {}{}\nالصوت: {}\nالحجم: {}",
+                    if src.quality.is_empty() { "—" } else { &src.quality },
+                    if src.codec.is_empty() { "—" } else { &src.codec },
+                    if src.title.to_lowercase().contains("hdr") || src.title.to_lowercase().contains("dolby vision") {
+                        " HDR"
+                    } else {
+                        ""
+                    },
+                    if src.audio.is_empty() { "—" } else { &src.audio },
+                    src.size_bytes
+                        .map(|b| format!("{:.1} GB", b as f64 / 1e9))
+                        .unwrap_or_else(|| "—".into())
                 )
                 .into(),
-                detail: src.title.lines().take(2).collect::<Vec<_>>().join(" ").into(),
                 class_label: class_label(src.class).into(),
             })
             .collect();
-        {
-            let mut s = state.lock().unwrap();
-            s.sources = visible;
-            s.sources_for = item_id.clone();
-        }
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_title_sources(ModelRc::new(VecModel::from(items)));
-                ui.set_sources_state(if debrid + cloud > 0 {
-                    LoadState::Ready
-                } else {
-                    LoadState::Empty
-                });
-                ui.set_sources_note(
-                    format!("ديبرد {debrid} • سحابي {cloud}").into(),
+        (items, debrid, cloud, s.sources_diag.clone())
+    };
+    ui.set_title_sources(ModelRc::new(VecModel::from(items)));
+    if done {
+        ui.set_sources_state(if debrid + cloud > 0 {
+            LoadState::Ready
+        } else {
+            LoadState::Empty
+        });
+        ui.set_sources_note(format!("ديبرد {debrid} • سحابي {cloud}").into());
+    } else if debrid + cloud > 0 {
+        // Sources already visible while slower addons still answer.
+        ui.set_sources_state(LoadState::Ready);
+        ui.set_sources_note(
+            format!("ديبرد {debrid} • سحابي {cloud} • جارٍ انتظار {pending} إضافة…").into(),
+        );
+    }
+    let _ = diag;
+}
+
+/// Fetch streams mawj-style: all addons in parallel, each addon's
+/// sources appear the moment they land, P2P excluded while the
+/// toggle is off (default), stale fetches never overwrite newer.
+fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, item_id: String) {
+    let generation = {
+        let mut s = state.lock().unwrap();
+        s.sources_generation += 1;
+        s.sources.clear();
+        s.sources_for = item_id.clone();
+        s.sources_diag.clear();
+        s.sources_generation
+    };
+    std::thread::spawn(move || {
+        let addons = state.lock().unwrap().addons.clone();
+        let total = addons
+            .iter()
+            .filter(|a| a.manifest.supports_resource("stream", &kind, &item_id))
+            .count();
+        let mut arrived = 0usize;
+        let mut diag_lines: Vec<String> = Vec::new();
+        let started = Instant::now();
+        core::fetch_streams_streaming(&addons, &kind, &item_id, |diag, sources| {
+            arrived += 1;
+            diag_lines.push(match &diag.error {
+                Some(e) => format!("{}: {e} ({}ms)", diag.addon_name, diag.ms),
+                None => format!("{}: {} مصدر ({}ms)", diag.addon_name, diag.count, diag.ms),
+            });
+            let pending = total.saturating_sub(arrived);
+            let done = pending == 0;
+            {
+                let mut s = state.lock().unwrap();
+                if s.sources_generation != generation {
+                    return;
+                }
+                s.sources.extend(
+                    sources
+                        .into_iter()
+                        .filter(|src| src.class != SourceClass::P2p && src.url.is_some()),
+                );
+                let merged = core::dedupe_streams(std::mem::take(&mut s.sources));
+                let clean: Vec<StreamSource> = merged
+                    .iter()
+                    .filter(|src| !core::is_dirty_copy(&src.name, &src.title))
+                    .cloned()
+                    .collect();
+                s.sources = if clean.is_empty() { merged } else { clean };
+                core::sort_streams(&mut s.sources);
+                s.sources_diag = format!(
+                    "مصادر: {}ms إجمالي • {}",
+                    started.elapsed().as_millis(),
+                    diag_lines.join(" • ")
                 );
             }
+            let state2 = state.clone();
+            let weak2 = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if state2.lock().unwrap().sources_generation != generation {
+                    return;
+                }
+                if let Some(ui) = weak2.upgrade() {
+                    publish_sources(&ui, &state2, done, pending);
+                }
+            });
         });
+        if total == 0 {
+            let state2 = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if state2.lock().unwrap().sources_generation != generation {
+                    return;
+                }
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_sources_state(LoadState::Empty);
+                    ui.set_sources_note(
+                        "لا إضافة مصادر تدعم هذا العمل — تأكد من إضافاتك في Nuvio".into(),
+                    );
+                }
+            });
+        }
     });
 }
 
@@ -2122,6 +2232,7 @@ pub fn run_player() {
             // when new scroll samples arrived (exportable log).
             if ticks % 100 == 0 && ui.get_screen() == Screen::Settings {
                 ui.set_settings_frame_stats(frame_stats_line().into());
+    ui.set_settings_sources_diag(state.lock().unwrap().sources_diag.clone().into());
             }
             if ticks % 200 == 0 {
                 let (count, _, _) = frame_stats();
