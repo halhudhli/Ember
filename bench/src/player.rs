@@ -5706,23 +5706,29 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
         }
         let t0 = Instant::now();
         crate::perf::mark("live-fetch-start");
-        let result = crate::phase4::fetch_playlist(&config);
+        let result = crate::phase4::fetch_playlist_fast(&config);
         let ms = t0.elapsed().as_millis();
         crate::perf::mark(&format!("live-fetch-done {ms}ms"));
         let mut snapshot_to_save = None;
+        let mut guide_fetch = None;
         {
             let mut s = state.lock().unwrap();
             if s.live_generation != generation { return; }
             match result {
-                Ok((pl, guide)) => {
+                Ok(fetched) => {
+                    let pl = fetched.playlist;
+                    guide_fetch = fetched.guide;
                     let n = pl.channels.len();
                     s.live_note = format!("{} قناة • {} مجموعة • جُلبت في {}ms", n, pl.groups.len(), ms);
+                    if !fetched.warnings.is_empty() {
+                        s.live_note = format!("{} • {}", s.live_note, fetched.warnings.join(" • "));
+                    }
                     if s.live_playlist.as_ref().is_none_or(|cur| cur.id != pl.id) {
                         s.live_limit = LIVE_PAGE_SIZE;
                     }
                     snapshot_to_save = Some(build_live_snapshot(&pl));
                     s.live_playlist = Some(pl);
-                    s.live_guide = guide;
+                    s.live_guide.clear();
                     s.live_playlist_gen += 1;
                     s.live_snapshot_only = false;
                     s.live_state = if n == 0 { LoadState::Empty } else { LoadState::Ready };
@@ -5748,9 +5754,32 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
         if let Some(pl) = snapshot_to_save {
             save_live_snapshot(&pl);
         }
+        let weak2 = weak.clone();
+        let state2 = state.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak.upgrade() { publish_live(&ui, &state); }
+            if let Some(ui) = weak2.upgrade() { publish_live(&ui, &state2); }
         });
+        // EPG guide arrives behind the channel list; never gates it.
+        if let Some(guide_fetch) = guide_fetch {
+            let mut guide = guide_fetch.wait();
+            let installed = {
+                let mut s = state.lock().unwrap();
+                if s.live_generation == generation {
+                    if let Some(pl) = &s.live_playlist {
+                        crate::phase4::prune_guide_to_playlist(&mut guide, pl);
+                    }
+                    s.live_guide = guide;
+                    s.live_playlist_gen += 1;
+                    true
+                } else { false }
+            };
+            if installed {
+                crate::perf::mark("live-guide-shown");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() { publish_live(&ui, &state); }
+                });
+            }
+        }
     });
 }
 
