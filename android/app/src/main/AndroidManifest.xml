@@ -1,16 +1,49 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:name=".EmberApplication"
-        android:label="EMBER Bench"
+        android:label="EMBER"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.EmberBench"
-        android:allowBackup="false">
-        <!-- Bench runs in its own process: a native hang/crash there
-             must never ANR or kill the diagnostics (CrashActivity)
-             process, which has to survive to show the report.
-             Breadcrumb/crash files live in the shared filesDir. -->
+        android:allowBackup="false"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config">
+        <!-- Launcher: main process, no native load. Forwards to the
+             player, or to diagnostics when a crash report waits. -->
+        <activity
+            android:name=".LauncherActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Player shell in its own process: a native hang/crash
+             there must never kill diagnostics. Loader preloads the
+             cdylib on a background thread (Phase 0a lesson). -->
+        <activity
+            android:name=".PlayerLoaderActivity"
+            android:exported="false"
+            android:process=":player"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity
+            android:name=".PlayerGameActivity"
+            android:exported="false"
+            android:process=":player"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="ember_bench" />
+        </activity>
+        <!-- Phase 0a bench, kept inside the same APK, reachable from
+             Settings/diagnostics, in its own :bench process. -->
         <activity
             android:name=".BenchActivity"
             android:exported="false"
@@ -20,26 +53,19 @@
             android:name=".BenchGameActivity"
             android:exported="false"
             android:process=":bench"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale"
             android:windowSoftInputMode="adjustResize">
-            <!-- GameActivity loads this Rust cdylib and calls android_main.
-                 BenchActivity preloads it on a background thread first. -->
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="ember_bench" />
         </activity>
         <activity
             android:name=".CrashActivity"
-            android:exported="true"
-            android:theme="@android:style/Theme.Material.NoActionBar">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="app.ember.bench.fileprovider"
+            android:authorities="app.ember.player.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data
