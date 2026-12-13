@@ -1,6 +1,13 @@
 package app.ember.bench
 
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
+import android.util.Rational
 import android.graphics.PixelFormat
 import android.net.Uri
 import android.os.Bundle
@@ -108,12 +115,137 @@ open class BenchGameActivity : GameActivity() {
             parseHeaders(intent.getStringExtra("headers_json")),
             fallbacks,
             intent.getDoubleExtra("start_secs", 0.0),
+            intent.getStringExtra("identity_json") ?: "",
         )
+    }
+
+    // PiP remote actions (play/pause, ±10s) via broadcast.
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_TOGGLE -> PlayerController.togglePlay()
+                ACTION_PIP_BACK -> PlayerController.seekBy(-10.0)
+                ACTION_PIP_FORWARD -> PlayerController.seekBy(10.0)
+            }
+        }
+    }
+    private var pipReceiverRegistered = false
+
+    private fun pipParams(): PictureInPictureParams {
+        val (w, h) = PlayerController.videoAspect()
+        // Android requires aspect within [0.418, 2.39].
+        val ratio = (w.toFloat() / h.toFloat()).coerceIn(0.42f, 2.39f)
+        val aspect = Rational((ratio * 1000).toInt(), 1000)
+        fun action(actionName: String, title: String, iconRes: Int, code: Int): RemoteAction {
+            val pending = android.app.PendingIntent.getBroadcast(
+                this,
+                code,
+                Intent(actionName).setPackage(packageName),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
+            return RemoteAction(
+                Icon.createWithResource(this, iconRes),
+                title,
+                title,
+                pending,
+            )
+        }
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(aspect)
+            .setAutoEnterEnabled(useVideoSurface)
+            .setActions(
+                listOf(
+                    action(ACTION_PIP_BACK, "إرجاع 10 ثوانٍ", android.R.drawable.ic_media_rew, 1),
+                    action(
+                        ACTION_PIP_TOGGLE,
+                        if (PlayerController.isPlaying()) "إيقاف مؤقت" else "تشغيل",
+                        if (PlayerController.isPlaying()) {
+                            android.R.drawable.ic_media_pause
+                        } else {
+                            android.R.drawable.ic_media_play
+                        },
+                        2,
+                    ),
+                    action(ACTION_PIP_FORWARD, "تقديم 10 ثوانٍ", android.R.drawable.ic_media_ff, 3),
+                ),
+            )
+            .build()
+    }
+
+    fun enterPipMode() {
+        if (!useVideoSurface) return
+        try {
+            setPictureInPictureParams(pipParams())
+            enterPictureInPictureMode(pipParams())
+        } catch (e: Exception) {
+            Breadcrumbs.mark("pip-enter-failed ${e.javaClass.simpleName}")
+            Bridge.nativeStatus("صورة داخل صورة غير متاحة الآن")
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Auto-enter PiP when leaving during playback (params also
+        // carry setAutoEnterEnabled; this covers older paths).
+        if (useVideoSurface && PlayerController.isPlaying() &&
+            !isInPictureInPictureMode
+        ) {
+            enterPipMode()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        PlayerController.setPipMode(isInPictureInPictureMode)
+        if (isInPictureInPictureMode) {
+            try {
+                setPictureInPictureParams(pipParams())
+            } catch (_: Exception) {
+            }
+        }
     }
 
     override fun onStart() {
         Breadcrumbs.mark("bench-onstart")
         super.onStart()
+        if (useVideoSurface) {
+            PlayerController.resumeFromBackground()
+            if (!pipReceiverRegistered) {
+                registerReceiver(
+                    pipReceiver,
+                    IntentFilter().apply {
+                        addAction(ACTION_PIP_TOGGLE)
+                        addAction(ACTION_PIP_BACK)
+                        addAction(ACTION_PIP_FORWARD)
+                    },
+                    Context.RECEIVER_NOT_EXPORTED,
+                )
+                pipReceiverRegistered = true
+            }
+            try {
+                setPictureInPictureParams(pipParams())
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun onStop() {
+        // Pause on background except PiP (playback continues there,
+        // backed by the mediaPlayback foreground service).
+        if (useVideoSurface && !isInPictureInPictureMode) {
+            PlayerController.pauseForBackground()
+        }
+        super.onStop()
+    }
+
+    companion object {
+        private const val ACTION_PIP_TOGGLE = "app.ember.bench.action.PIP_TOGGLE"
+        private const val ACTION_PIP_BACK = "app.ember.bench.action.PIP_BACK"
+        private const val ACTION_PIP_FORWARD = "app.ember.bench.action.PIP_FORWARD"
     }
 
     override fun onResume() {
@@ -136,7 +268,14 @@ open class BenchGameActivity : GameActivity() {
 
     override fun onDestroy() {
         TextEntryOverlay.dismissSilently()
-        PlayerController.shutdown()
+        if (pipReceiverRegistered) {
+            try {
+                unregisterReceiver(pipReceiver)
+            } catch (_: Exception) {
+            }
+            pipReceiverRegistered = false
+        }
+        if (useVideoSurface) PlayerController.shutdown()
         Bridge.detach(this)
         super.onDestroy()
     }

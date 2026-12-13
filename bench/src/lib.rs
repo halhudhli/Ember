@@ -10,6 +10,8 @@ mod bridge;
 #[allow(dead_code)]
 mod core;
 #[allow(dead_code)]
+mod details;
+#[allow(dead_code)]
 mod images;
 #[allow(dead_code)]
 mod perf;
@@ -62,7 +64,76 @@ fn format_time(seconds: f64) -> String {
         return "00:00".into();
     }
     let total = seconds as u64;
-    format!("{:02}:{:02}", total / 60, total % 60)
+    if total >= 3600 {
+        format!("{}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60)
+    } else {
+        format!("{:02}:{:02}", total / 60, total % 60)
+    }
+}
+
+/// Track/chapter models from Kotlin JSON (mpv track-list /
+/// chapter-list subproperties). Rebuilt only when the JSON changes.
+fn refresh_track_models(ui: &MainWindow) {
+    use std::sync::Mutex as StdMutex;
+    static LAST_TRACKS: StdMutex<String> = StdMutex::new(String::new());
+    static LAST_CHAPTERS: StdMutex<String> = StdMutex::new(String::new());
+    let tracks_json = bridge::track_json();
+    if !tracks_json.is_empty() && *LAST_TRACKS.lock().unwrap() != tracks_json {
+        *LAST_TRACKS.lock().unwrap() = tracks_json.clone();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&tracks_json) {
+            if let Some(speed) = value.get("speed").and_then(|v| v.as_f64()) {
+                ui.set_speed_label(format!("{speed}×").into());
+            }
+            if let Some(label) = value.get("audio_label").and_then(|v| v.as_str()) {
+                if !label.is_empty() {
+                    ui.set_audio_label(format!("الصوت: {label}").into());
+                }
+            }
+            if let Some(label) = value.get("subtitle_label").and_then(|v| v.as_str()) {
+                if !label.is_empty() {
+                    ui.set_subtitle_label(format!("الترجمة: {label}").into());
+                }
+            }
+            let items: Vec<TrackItem> = value
+                .get("tracks")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .map(|track| TrackItem {
+                            id: track.get("id").and_then(|v| v.as_str()).unwrap_or("").into(),
+                            label: track.get("label").and_then(|v| v.as_str()).unwrap_or("").into(),
+                            detail: track.get("detail").and_then(|v| v.as_str()).unwrap_or("").into(),
+                            selected: track.get("selected").and_then(|v| v.as_bool()).unwrap_or(false),
+                            kind: track.get("kind").and_then(|v| v.as_str()).unwrap_or("").into(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ui.set_tracks(slint::ModelRc::new(slint::VecModel::from(items)));
+        }
+    }
+    let chapters_json = bridge::chapter_json();
+    if !chapters_json.is_empty() && *LAST_CHAPTERS.lock().unwrap() != chapters_json {
+        *LAST_CHAPTERS.lock().unwrap() = chapters_json.clone();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&chapters_json) {
+            let items: Vec<ChapterItem> = value
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .map(|chapter| ChapterItem {
+                            label: chapter.get("label").and_then(|v| v.as_str()).unwrap_or("").into(),
+                            title: chapter.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
+                            fraction: chapter
+                                .get("fraction")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0) as f32,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ui.set_chapters(slint::ModelRc::new(slint::VecModel::from(items)));
+        }
+    }
 }
 
 fn run_bench_ui() {
@@ -94,6 +165,41 @@ fn run_bench_ui() {
     ui.on_cycle_speed(bridge::cycle_speed);
     ui.on_cycle_audio(bridge::cycle_audio);
     ui.on_cycle_subtitle_track(bridge::cycle_subtitle_track);
+    ui.on_track_selected(|id| bridge::select_track(&id));
+    ui.on_speed_selected(|speed| bridge::set_speed(speed as f64));
+    ui.on_subtitle_offset(|delta| bridge::adjust_subtitle_offset(delta as f64));
+    ui.on_enter_pip(bridge::enter_pip);
+    ui.on_replay(bridge::replay);
+    ui.on_close_player(bridge::close_player);
+    {
+        // Seek preview bubble: timestamp + delta from current
+        // position (no thumbnails — frame copy is banned).
+        let weak = ui.as_weak();
+        ui.on_seek_preview_changed(move |fraction| {
+            let Some(ui) = weak.upgrade() else { return };
+            if fraction < 0.0 {
+                ui.set_seek_preview_label(slint::SharedString::default());
+                return;
+            }
+            let state = bridge::player_state();
+            if state.duration_s <= 0.0 {
+                ui.set_seek_preview_label(slint::SharedString::default());
+                return;
+            }
+            let target = fraction as f64 * state.duration_s;
+            let delta = target - state.position_s;
+            let sign = if delta >= 0.0 { "+" } else { "−" };
+            ui.set_seek_preview_label(
+                format!(
+                    "{}  ({}{})",
+                    format_time(target),
+                    sign,
+                    format_time(delta.abs())
+                )
+                .into(),
+            );
+        });
+    }
     ui.on_skip_intro(|| {
         if let Some((_, end)) = bridge::intro_segment() {
             let pos = bridge::player_state().position_s;
@@ -158,7 +264,15 @@ fn run_bench_ui() {
                 } else {
                     0.0
                 });
-                ui.set_subtitle_text(bridge::subtitle_at(state.position_s).into());
+                ui.set_subtitle_text(bridge::display_subtitle(state.position_s).into());
+                ui.set_stream_mode(bridge::stream_mode());
+                ui.set_pip_mode(bridge::pip_mode());
+                ui.set_finished(bridge::finished());
+                let offset = bridge::subtitle_offset();
+                ui.set_offset_label(
+                    format!("إزاحة {offset:+.1}ث").into(),
+                );
+                refresh_track_models(&ui);
                 ui.set_skip_intro_visible(
                     bridge::intro_segment()
                         .map(|(start, end)| {

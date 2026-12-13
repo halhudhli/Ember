@@ -20,9 +20,10 @@ use crate::core::{
     Session, TmdbKeyStatus,
 };
 use crate::images::{self, DecodedImage};
+use crate::details::{self, RatingSet, TmdbDetails, TmdbTitle};
 use crate::{
-    CatalogRow, EpisodeItem, LoadState, LoginMode, PlayerWindow, PosterItem, ProfileItem, SourceItem,
-    RowKind, Screen, SeasonGroup, TitleMeta, TmdbState,
+    CatalogRow, EpisodeItem, LinkItem, LoadState, LoginMode, PlayerWindow, PosterItem,
+    ProfileItem, SourceItem, RowKind, Screen, SeasonGroup, TileItem, TitleMeta, TmdbState,
 };
 
 const MAX_ROWS: usize = 32;
@@ -95,6 +96,25 @@ impl Title {
             progress_label: String::new(),
         }
     }
+    fn from_tmdb(t: &TmdbTitle, library_ids: &[String]) -> Self {
+        Title {
+            key: format!("{}/{}", t.kind, t.id),
+            kind: t.kind.clone(),
+            id: t.id.clone(),
+            name: t.name.clone(),
+            poster: t.poster.clone(),
+            background: t.background.clone(),
+            logo: None,
+            overview: t.overview.clone(),
+            year: t.year.clone(),
+            rating: t.rating,
+            genres: Vec::new(),
+            runtime: String::new(),
+            in_library: library_ids.iter().any(|id| id == &t.id),
+            progress: -1.0,
+            progress_label: String::new(),
+        }
+    }
     fn meta_line(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if !self.year.is_empty() {
@@ -125,6 +145,9 @@ impl Title {
             in_library: self.in_library,
             progress: self.progress,
             progress_label: self.progress_label.clone().into(),
+            ratings_line: SharedString::default(),
+            extra_line: SharedString::default(),
+            time_left_line: SharedString::default(),
         }
     }
     fn to_poster(&self, image: Option<&DecodedImage>, wide: bool) -> PosterItem {
@@ -158,6 +181,65 @@ struct Prefs {
     tmdb_status: String,
     #[serde(default)]
     reconnect_trial: bool,
+    #[serde(default)]
+    mdblist_status: String,
+    #[serde(default)]
+    omdb_status: String,
+}
+
+/// Per-title personal data, local only (files_dir JSON, atomic):
+/// notes, watched-elsewhere, my rating, local save. Never written
+/// to Nuvio (write-back stays locked) and never in the cache dir.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct LocalTitleData {
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    watched_elsewhere: bool,
+    #[serde(default)]
+    my_rating: i32,
+    #[serde(default)]
+    saved_local: bool,
+    #[serde(default)]
+    updated: i64,
+}
+
+/// Local playback progress written by the :bench player process
+/// (shared files_dir JSON); merged into continue/unfinished rows.
+/// No Nuvio write-back: this is the honest local continue path.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct LocalProgress {
+    #[serde(default)]
+    profile: u8,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    poster: Option<String>,
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    position_ms: i64,
+    #[serde(default)]
+    duration_ms: i64,
+    #[serde(default)]
+    updated: i64,
+    #[serde(default)]
+    finished: bool,
+    #[serde(default)]
+    episode_label: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct NavEntry {
+    screen: Screen,
+    /// Title key / "actor:9" / "company:7" for back restoration.
+    key: String,
 }
 
 struct AppState {
@@ -198,12 +280,47 @@ struct AppState {
     cache_label: String,
     tmdb_status: TmdbState,
     tmdb_masked: String,
+    mdblist_status: TmdbState,
+    mdblist_masked: String,
+    omdb_status: TmdbState,
+    omdb_masked: String,
     prefs: Prefs,
     sync_status: String,
     offline: bool,
-    screen_stack: Vec<Screen>,
+    screen_stack: Vec<NavEntry>,
     title_key: Option<String>,
     title_detail: Option<MetaDetail>,
+    /// Bumped on every open_title; every partial publish (meta,
+    /// details, ratings, seasons, images) checks it first.
+    title_generation: u64,
+    title_details: Option<TmdbDetails>,
+    title_ratings: RatingSet,
+    title_collection: Vec<Title>,
+    title_seasons_data: Vec<SeasonData>,
+    /// Title-page image memory (cast/company/media/provider/still),
+    /// separate from home posters, cleared on title/profile switch.
+    title_images: HashMap<String, DecodedImage>,
+    title_images_dirty: bool,
+    title_media: Vec<(String, String, String)>, // (full, caption, thumb)
+    title_local_map: HashMap<String, LocalTitleData>,
+    details_note: String,
+    season_ratings_spawned_gen: u64,
+    detail_generation: u64,
+    detail_key: String,
+    detail_title: String,
+    detail_subtitle: String,
+    detail_overview: String,
+    detail_image_url: Option<String>,
+    detail_link_url: String,
+    detail_items: Vec<Title>,
+    detail_state: LoadState,
+    viewer_items: Vec<(String, String)>,
+    viewer_index: usize,
+    watched: Vec<core::WatchedItem>,
+    local_progress: Vec<LocalProgress>,
+    extra_rows: Vec<(String, String, RowKind, Vec<Title>)>,
+    catalog_rows_cache: Vec<(String, String, Vec<Title>)>,
+    because_generation: u64,
     sources: Vec<StreamSource>,
     sources_for: String,
     sources_generation: u64,
@@ -249,12 +366,43 @@ impl Default for AppState {
             cache_label: "فارغة".into(),
             tmdb_status: TmdbState::None,
             tmdb_masked: String::new(),
+            mdblist_status: TmdbState::None,
+            mdblist_masked: String::new(),
+            omdb_status: TmdbState::None,
+            omdb_masked: String::new(),
             prefs: Prefs::default(),
             sync_status: "لم تتم المزامنة بعد".into(),
             offline: false,
-            screen_stack: vec![Screen::Login],
+            screen_stack: vec![NavEntry { screen: Screen::Login, key: String::new() }],
             title_key: None,
             title_detail: None,
+            title_generation: 0,
+            title_details: None,
+            title_ratings: RatingSet::default(),
+            title_collection: Vec::new(),
+            title_seasons_data: Vec::new(),
+            title_images: HashMap::new(),
+            title_images_dirty: false,
+            title_media: Vec::new(),
+            title_local_map: HashMap::new(),
+            details_note: String::new(),
+            season_ratings_spawned_gen: 0,
+            detail_generation: 0,
+            detail_key: String::new(),
+            detail_title: String::new(),
+            detail_subtitle: String::new(),
+            detail_overview: String::new(),
+            detail_image_url: None,
+            detail_link_url: String::new(),
+            detail_items: Vec::new(),
+            detail_state: LoadState::Loading,
+            viewer_items: Vec::new(),
+            viewer_index: 0,
+            watched: Vec::new(),
+            local_progress: Vec::new(),
+            extra_rows: Vec::new(),
+            catalog_rows_cache: Vec::new(),
+            because_generation: 0,
             sources: Vec::new(),
             sources_for: String::new(),
             sources_generation: 0,
@@ -344,6 +492,22 @@ fn clear_profile_state(s: &mut AppState) {
     s.focus_generation += 1;
     s.title_key = None;
     s.title_detail = None;
+    s.title_generation += 1;
+    s.title_details = None;
+    s.title_ratings = RatingSet::default();
+    s.title_collection.clear();
+    s.title_seasons_data.clear();
+    s.title_images.clear();
+    s.title_media.clear();
+    s.title_local_map.clear();
+    s.details_note.clear();
+    s.detail_generation += 1;
+    s.detail_items.clear();
+    s.viewer_items.clear();
+    s.watched.clear();
+    s.local_progress.clear();
+    s.extra_rows.clear();
+    s.catalog_rows_cache.clear();
     s.pin_profile = None;
     s.pin_digits.clear();
     s.pin_error_count = 0;
@@ -407,10 +571,20 @@ fn cache_size_label() -> String {
 }
 
 fn set_screen(ui: &PlayerWindow, state: &Shared, screen: Screen) {
+    set_screen_key(ui, state, screen, "");
+}
+
+/// Push a nav entry (title/actor/company/viewer carry their key so
+/// back restores the exact previous page, even title -> title).
+fn set_screen_key(ui: &PlayerWindow, state: &Shared, screen: Screen, key: &str) {
     {
         let mut s = state.lock().unwrap();
-        if s.screen_stack.last() != Some(&screen) {
-            s.screen_stack.push(screen);
+        let entry = NavEntry { screen, key: key.to_string() };
+        if s.screen_stack.last() != Some(&entry) {
+            s.screen_stack.push(entry);
+        }
+        if s.screen_stack.len() > 24 {
+            s.screen_stack.remove(0);
         }
     }
     ui.set_screen(screen);
@@ -874,6 +1048,10 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     ui.set_settings_sync_status(s.sync_status.clone().into());
     ui.set_tmdb_state(s.tmdb_status);
     ui.set_tmdb_masked(s.tmdb_masked.clone().into());
+    ui.set_mdblist_state(s.mdblist_status);
+    ui.set_mdblist_masked(s.mdblist_masked.clone().into());
+    ui.set_omdb_state(s.omdb_status);
+    ui.set_omdb_masked(s.omdb_masked.clone().into());
     ui.set_show_tmdb_prompt(
         s.tmdb_status == TmdbState::None && !s.prefs.tmdb_prompt_dismissed,
     );
@@ -1204,8 +1382,32 @@ fn save_manifest_cache(
     crate::store::save_json_atomic(&manifest_cache_path(profile_index), &cache);
 }
 
+fn local_title_path(profile_index: u8) -> Option<PathBuf> {
+    bridge::files_dir_path().map(|d| d.join(format!("title-local-{profile_index}.json")))
+}
+fn load_local_title_map(profile_index: u8) -> HashMap<String, LocalTitleData> {
+    local_title_path(profile_index)
+        .and_then(|path| crate::store::load_json(&path))
+        .unwrap_or_default()
+}
+fn save_local_title_map(profile_index: u8, map: &HashMap<String, LocalTitleData>) {
+    if let Some(path) = local_title_path(profile_index) {
+        crate::store::save_json_atomic(&path, map);
+    }
+}
+/// Local progress shared with the :bench player (files_dir, not
+/// cache): finished entries seed because-you-watched, unfinished
+/// ones join continue/unfinished. Filtered to this profile.
+fn load_local_progress(profile_index: u8) -> Vec<LocalProgress> {
+    let Some(dir) = bridge::files_dir_path() else { return Vec::new() };
+    let all: Vec<LocalProgress> =
+        crate::store::load_json(&dir.join("local-progress.json")).unwrap_or_default();
+    all.into_iter().filter(|r| r.profile == profile_index).collect()
+}
+
 fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>) {
     let mut s = state.lock().unwrap();
+    s.catalog_rows_cache = catalog_rows.clone();
     let library_ids: Vec<String> =
         s.library.iter().map(|i| i.content_id.clone()).collect();
     s.library_titles = s
@@ -1247,6 +1449,39 @@ fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>)
             continue_items.push(title);
         }
     }
+    // Local playback progress (this device, :bench player): joins
+    // continue watching when Nuvio has no newer record for it.
+    let local_progress = s.local_progress.clone();
+    for record in local_progress.iter().filter(|r| !r.finished && r.duration_ms > 0) {
+        let fraction = (record.position_ms as f32 / record.duration_ms as f32).clamp(0.0, 1.0);
+        if !(0.02..0.97).contains(&fraction) {
+            continue;
+        }
+        if continue_items.iter().any(|t| t.key == record.key) {
+            continue;
+        }
+        let mut title = s.titles.get(&record.key).cloned().unwrap_or_else(|| Title {
+            key: record.key.clone(),
+            kind: if record.kind.is_empty() { "movie".into() } else { record.kind.clone() },
+            id: record.id.clone(),
+            name: if record.name.is_empty() { "عمل قيد المشاهدة".into() } else { record.name.clone() },
+            poster: record.poster.clone(),
+            background: record.background.clone(),
+            in_library: library_ids.iter().any(|id| id == &record.id),
+            ..Default::default()
+        });
+        title.progress = fraction;
+        title.progress_label = if record.episode_label.is_empty() {
+            remaining_label(record.position_ms, record.duration_ms)
+        } else {
+            format!("{} • {}", record.episode_label, remaining_label(record.position_ms, record.duration_ms))
+        };
+        continue_items.push(title);
+    }
+    // Unfinished: older mid-progress titles beyond the recent
+    // continue-watching head — started, never finished, buried.
+    let unfinished_items: Vec<Title> = continue_items.iter().skip(12).cloned().collect();
+    let continue_items: Vec<Title> = continue_items.into_iter().take(24).collect();
     let mut rows: Vec<(String, String, RowKind, Vec<Title>)> = Vec::new();
     if !continue_items.is_empty() {
         rows.push((
@@ -1262,6 +1497,24 @@ fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>)
             "مكتبتي".into(),
             RowKind::Library,
             s.library_titles.clone(),
+        ));
+    }
+    // Phase 3 home rows (because-you-watched) + unfinished, inside
+    // the same MAX_ROWS budget as catalogs.
+    for extra in s.extra_rows.clone() {
+        if rows.len() >= MAX_ROWS {
+            break;
+        }
+        if !extra.3.is_empty() {
+            rows.push(extra);
+        }
+    }
+    if !unfinished_items.is_empty() && rows.len() < MAX_ROWS {
+        rows.push((
+            "unfinished".into(),
+            "بدأتها ولم تُكملها".into(),
+            RowKind::ContinueWatching,
+            unfinished_items,
         ));
     }
     for (id, label, items) in catalog_rows {
@@ -1391,18 +1644,24 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 }),
             );
             let session_bg = session.clone();
+            let weak_bg = weak.clone();
             std::thread::spawn(move || {
-                let watched = client_bg.pull_watched(&session_bg, idx).map(|w| w.len()).unwrap_or(0);
+                let watched_items = client_bg.pull_watched(&session_bg, idx).unwrap_or_default();
+                let watched = watched_items.len();
                 let prov = client_bg.pull_provider_presence(&session_bg, idx).unwrap_or_default();
                 if SYNC_GENERATION.load(Ordering::SeqCst) == generation {
-                    let mut s = state_bg.lock().unwrap();
-                    if !s.sync_status.is_empty() && !s.sync_status.contains("شوهد") {
-                        s.sync_status = format!(
-                            "{} • شوهد {watched} • مزودون متصلون: {}",
-                            s.sync_status,
-                            prov.len()
-                        );
+                    {
+                        let mut s = state_bg.lock().unwrap();
+                        s.watched = watched_items;
+                        if !s.sync_status.is_empty() && !s.sync_status.contains("شوهد") {
+                            s.sync_status = format!(
+                                "{} • شوهد {watched} • مزودون متصلون: {}",
+                                s.sync_status,
+                                prov.len()
+                            );
+                        }
                     }
+                    spawn_because_row(state_bg, weak_bg, generation);
                 }
             });
         }
@@ -1695,8 +1954,9 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
         save_home_snapshot(&state);
         bridge::stage("player-sync-done");
         let state2 = state.clone();
+        let weak2 = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak2.upgrade() {
                 refresh_home_models(&ui, &state2);
                 // Only navigate when still on the loading home; never
                 // yank the user out of Library/Settings/Title.
@@ -1716,6 +1976,128 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                         focus_title(&ui, &state2, &key);
                     }
                 }
+            }
+        });
+        spawn_poster_loading(state.clone(), generation);
+        spawn_because_row(state, weak, generation);
+    });
+}
+
+/// Because-you-watched row: seeds from watched history, then
+/// library/progress; TMDB recommendations per seed, disk-cached
+/// 24h, deduped against library/watched/progress. No TMDB key ->
+/// row simply absent (app fully works without it).
+fn spawn_because_row(state: Shared, weak: slint::Weak<PlayerWindow>, generation: u64) {
+    {
+        let mut s = state.lock().unwrap();
+        if s.because_generation == generation {
+            return;
+        }
+        s.because_generation = generation;
+    }
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let (profile_index, seeds, exclude_ids) = {
+            let s = state.lock().unwrap();
+            let Some(profile) = &s.profile else { return };
+            let mut seeds: Vec<(String, String, String)> = Vec::new(); // kind,id,name
+            let push_seed = |kind: &str, id: &str, name: &str, seeds: &mut Vec<(String, String, String)>| {
+                let kind = if kind == "series" || kind == "tv" { "series" } else { "movie" };
+                if !id.is_empty() && seeds.len() < 3
+                    && !seeds.iter().any(|(k, i, _)| k == kind && i == id) {
+                    seeds.push((kind.to_string(), id.to_string(), name.to_string()));
+                }
+            };
+            for w in s.watched.iter().take(12) {
+                push_seed(&w.content_type, &w.content_id, &w.title, &mut seeds);
+            }
+            for item in s.library.iter().take(6) {
+                push_seed(&item.content_type, &item.content_id, &item.name, &mut seeds);
+            }
+            for record in s.progress.iter().take(6) {
+                push_seed(&record.content_type, &record.content_id, "", &mut seeds);
+            }
+            for record in s.local_progress.iter().filter(|r| r.finished).take(6) {
+                push_seed(&record.kind, &record.id, &record.name, &mut seeds);
+            }
+            let mut exclude: HashSet<String> = HashSet::new();
+            for item in &s.library { exclude.insert(item.content_id.clone()); }
+            for w in &s.watched { exclude.insert(w.content_id.clone()); }
+            for record in &s.progress { exclude.insert(record.content_id.clone()); }
+            (profile.profile_index, seeds, exclude)
+        };
+        if seeds.is_empty() {
+            return;
+        }
+        let Some(tmdb_key) = bridge::secure_store_get("tmdb")
+            .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
+            .filter(|k| !k.is_empty())
+        else {
+            return;
+        };
+        // Disk cache (cache dir, TTL 24h): seed -> recommendations.
+        let cache_path = crate::store::sibling(
+            &artwork_dir(),
+            &format!("recommendations-{profile_index}.json"),
+        );
+        let mut cache: HashMap<String, (i64, Vec<TmdbTitle>)> =
+            crate::store::load_json(&cache_path).unwrap_or_default();
+        let mut merged: Vec<TmdbTitle> = Vec::new();
+        let mut id_cache = state.lock().unwrap().tmdb_id_cache.clone();
+        for (kind, id, _name) in &seeds {
+            let cache_key = format!("{kind}/{id}");
+            let fresh = cache.get(&cache_key)
+                .filter(|(saved_at, _)| core::now_unix() - saved_at < 24 * 3600)
+                .map(|(_, items)| items.clone());
+            let items = match fresh {
+                Some(items) => items,
+                None => match details::tmdb_recommendations(&tmdb_key, kind, id, &mut id_cache) {
+                    Ok(items) => {
+                        cache.insert(cache_key, (core::now_unix(), items.clone()));
+                        items
+                    }
+                    Err(_) => Vec::new(),
+                },
+            };
+            for item in items {
+                if exclude_ids.contains(&item.id)
+                    || merged.iter().any(|m: &TmdbTitle| m.kind == item.kind && m.id == item.id)
+                {
+                    continue;
+                }
+                merged.push(item);
+            }
+        }
+        crate::store::save_json_atomic(&cache_path, &cache);
+        state.lock().unwrap().tmdb_id_cache = id_cache;
+        if merged.is_empty() || SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        merged.truncate(24);
+        let library_ids: Vec<String> = state.lock().unwrap()
+            .library.iter().map(|i| i.content_id.clone()).collect();
+        let titles: Vec<Title> = merged.iter().map(|t| Title::from_tmdb(t, &library_ids)).collect();
+        let seed_name = seeds.iter().map(|(_, _, n)| n.clone()).find(|n| !n.is_empty());
+        let label = match seed_name {
+            Some(name) => format!("لأنك شاهدت «{name}»"),
+            None => "لأنك شاهدت أعمالًا مشابهة".to_string(),
+        };
+        {
+            let mut s = state.lock().unwrap();
+            if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            s.extra_rows.retain(|(id, _, _, _)| id != "because");
+            s.extra_rows.push(("because".into(), label, RowKind::Catalog, titles));
+        }
+        crate::perf::mark(&format!("because-row {}ms", started.elapsed().as_millis()));
+        let catalog = state.lock().unwrap().catalog_rows_cache.clone();
+        compose_rows(&state, catalog);
+        let state2 = state.clone();
+        let weak2 = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak2.upgrade() {
+                refresh_home_models(&ui, &state2);
             }
         });
         spawn_poster_loading(state, generation);
@@ -1865,6 +2247,11 @@ fn enter_profile(ui: &PlayerWindow, state: &Shared, profile: Profile) {
     let generation = SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     clear_content_ui(ui);
     // Instant home from persisted snapshot; sync refreshes streaming.
+    {
+        let mut s = state.lock().unwrap();
+        s.title_local_map = load_local_title_map(profile.profile_index);
+        s.local_progress = load_local_progress(profile.profile_index);
+    }
     let snapshot_loaded = load_home_snapshot(state, profile.profile_index);
     // Prefs save off the UI thread (Keystore JNI).
     {
@@ -2320,7 +2707,7 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
 /// Fallbacks (next ranked debrid/cloud sources) ride along so a
 /// dead link auto-switches at the same position.
 fn play_source(state: &Shared, source_id: Option<&str>) {
-    let (source, fallbacks, kind, item_id, title_name, resume_secs) = {
+    let (source, fallbacks, kind, item_id, title_name, resume_secs, identity_json) = {
         let s = state.lock().unwrap();
         let picked = match source_id {
             Some(id) => s
@@ -2352,8 +2739,9 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
             .as_ref()
             .and_then(|k| s.titles.get(k))
             .cloned();
-        // Resume from Nuvio progress (ms) when mid-title.
-        let resume_secs = s
+        // Resume from Nuvio progress (ms) when mid-title; local
+        // progress (this device) wins when it is further along.
+        let nuvio_resume = s
             .progress
             .iter()
             .find(|r| {
@@ -2365,6 +2753,43 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
             .filter(|(_, f)| *f > 0.02 && *f < 0.95)
             .map(|(pos, _)| pos)
             .unwrap_or(0.0);
+        let local_resume = s
+            .local_progress
+            .iter()
+            .filter(|r| !r.finished && r.duration_ms > 0)
+            .find(|r| {
+                Some(&r.key) == s.title_key.as_ref()
+                    || r.id == s.sources_for
+            })
+            .map(|r| r.position_ms as f64 / 1000.0)
+            .unwrap_or(0.0);
+        let resume_secs = nuvio_resume.max(local_resume);
+        // Playback identity for :bench (per-series memory + local
+        // progress + finished state). No URLs or secrets inside.
+        let (season, episode) = {
+            let parts: Vec<&str> = s.sources_for.split(':').collect();
+            if parts.len() == 3 {
+                (
+                    parts[1].parse::<i64>().unwrap_or(0),
+                    parts[2].parse::<i64>().unwrap_or(0),
+                )
+            } else {
+                (0, 0)
+            }
+        };
+        let identity_json = serde_json::json!({
+            "profile": s.profile.as_ref().map(|p| p.profile_index).unwrap_or(0),
+            "key": s.title_key.clone().unwrap_or_default(),
+            "kind": title.as_ref().map(|t| t.kind.clone()).unwrap_or_default(),
+            "id": title.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+            "episode_id": s.sources_for.clone(),
+            "season": season,
+            "episode": episode,
+            "name": title.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
+            "poster": title.as_ref().and_then(|t| t.poster.clone()).unwrap_or_default(),
+            "background": title.as_ref().and_then(|t| t.background.clone()).unwrap_or_default(),
+        })
+        .to_string();
         (
             picked,
             fallbacks,
@@ -2372,6 +2797,7 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
             s.sources_for.clone(),
             title.map(|t| t.name).unwrap_or_else(|| "EMBER".into()),
             resume_secs,
+            identity_json,
         )
     };
     let Some(source) = source else { return };
@@ -2408,6 +2834,7 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
         &headers_json,
         &fallbacks_json,
         resume_secs,
+        &identity_json,
     );
     // Parallel sidecar: Arabic-first subtitle, delivered to the
     // Slint overlay when ready; playback already running.
@@ -2437,17 +2864,588 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
     });
 }
 
+// ------------------------------------------------ Phase 3 title page
+// Preview renders instantly; meta (addon), TMDB details, ratings,
+// collection and season ratings stream in parallel, each publish
+// generation-checked so a stale title can never paint over a new
+// one. All section images go through poster_sched (6 threads) into
+// a separate title-image memory cleared on title/profile switch.
+
+fn secret_slot(slot: &str) -> Option<Secret> {
+    bridge::secure_store_get(slot)
+        .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
+        .filter(|k| !k.is_empty())
+}
+
+fn queue_title_images(state: &Shared, jobs: Vec<(String, u32, u32)>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let generation = state.lock().unwrap().title_generation;
+    for (index, (url, w, h)) in jobs.into_iter().enumerate() {
+        let state = state.clone();
+        let dedupe = format!("titleimg:{url}|{w}x{h}");
+        crate::poster_sched::submit(0, index, dedupe, move || {
+            if state.lock().unwrap().title_generation != generation {
+                return;
+            }
+            let dir = artwork_dir();
+            let Some(img) = images::load_artwork(&dir, &url, w, h) else {
+                return;
+            };
+            let mut s = state.lock().unwrap();
+            if s.title_generation != generation {
+                return;
+            }
+            if s.title_images.len() > 120 && !s.title_images.contains_key(&url) {
+                // Bounded memory: drop an arbitrary older entry.
+                if let Some(old) = s.title_images.keys().next().cloned() {
+                    s.title_images.remove(&old);
+                }
+            }
+            s.title_images.insert(url, img);
+            s.title_images_dirty = true;
+        });
+    }
+}
+
+fn tile_item(
+    id: String,
+    title: &str,
+    subtitle: &str,
+    url: Option<&String>,
+    wide: bool,
+    images_map: &HashMap<String, DecodedImage>,
+    jobs: &mut Vec<(String, u32, u32)>,
+) -> TileItem {
+    let image = url.and_then(|u| images_map.get(u));
+    if image.is_none() {
+        if let Some(u) = url {
+            jobs.push((u.clone(), if wide { 640 } else { 300 }, if wide { 360 } else { 300 }));
+        }
+    }
+    TileItem {
+        id: id.into(),
+        title: title.into(),
+        subtitle: subtitle.into(),
+        image: image.map(|i| i.to_slint()).unwrap_or_default(),
+        has_image: image.is_some(),
+        wide,
+    }
+}
+
+fn poster_row_items(
+    titles: &[Title],
+    s: &AppState,
+    jobs: &mut Vec<(String, u32, u32)>,
+) -> Vec<PosterItem> {
+    titles
+        .iter()
+        .map(|t| {
+            let image = t
+                .poster
+                .as_ref()
+                .and_then(|u| s.title_images.get(u))
+                .or_else(|| s.posters.get(&t.key));
+            if image.is_none() {
+                if let Some(u) = &t.poster {
+                    jobs.push((u.clone(), 280, 420));
+                }
+            }
+            t.to_poster(image, false)
+        })
+        .collect()
+}
+
+fn format_runtime(minutes: i64) -> String {
+    if minutes <= 0 {
+        return String::new();
+    }
+    let (h, m) = (minutes / 60, minutes % 60);
+    match (h, m) {
+        (0, m) => format!("{m} دقيقة"),
+        (h, 0) => format!("{h} ساعة"),
+        (h, m) => format!("{h} ساعة و{m} دقيقة"),
+    }
+}
+fn format_money(value: i64) -> String {
+    if value <= 0 {
+        return String::new();
+    }
+    if value >= 1_000_000 {
+        format!("{:.1} مليون دولار", value as f64 / 1_000_000.0)
+    } else {
+        format!("{value} دولار")
+    }
+}
+fn arabic_status(status: &str) -> String {
+    match status {
+        "Released" => "صدر".into(),
+        "Returning Series" => "مسلسل مستمر".into(),
+        "Ended" => "انتهى".into(),
+        "Canceled" => "أُلغي".into(),
+        "In Production" => "قيد الإنتاج".into(),
+        "Post Production" => "ما بعد الإنتاج".into(),
+        "Planned" => "مخطط له".into(),
+        "Rumored" => "غير مؤكد".into(),
+        "Pilot" => "حلقة تجريبية".into(),
+        other => other.to_string(),
+    }
+}
+fn offer_label(offer: &str) -> &'static str {
+    match offer {
+        "flatrate" => "اشتراك",
+        "free" => "مجاني",
+        "ads" => "مجاني بإعلانات",
+        "rent" => "إيجار",
+        "buy" => "شراء",
+        _ => "",
+    }
+}
+
+/// Rebuild every title-page model from current state. Called on
+/// each streamed arrival (meta/details/ratings/seasons/images);
+/// cheap enough at section scale and always generation-consistent
+/// because it reads the live state under one lock.
+fn publish_title_sections(ui: &PlayerWindow, state: &Shared) {
+    let mut jobs: Vec<(String, u32, u32)> = Vec::new();
+    let (
+        meta, cast, companies, media, providers, trailers, collection,
+        collection_title, similar, recommended, seasons, note, more_line,
+        local, library_label,
+    ) = {
+        let s = state.lock().unwrap();
+        let Some(title) = s
+            .title_key
+            .as_ref()
+            .and_then(|k| s.titles.get(k))
+            .cloned()
+        else {
+            return;
+        };
+        let details = s.title_details.clone();
+        let mut merged = title.clone();
+        if let Some(d) = &details {
+            if merged.overview.is_empty() && !d.overview.is_empty() {
+                merged.overview = d.overview.clone();
+            }
+            if !d.genres.is_empty() {
+                merged.genres = d.genres.clone();
+            }
+            if merged.year.is_empty() && !d.year.is_empty() {
+                merged.year = d.year.clone();
+            }
+            if d.runtime_min > 0 {
+                merged.runtime = format_runtime(d.runtime_min);
+            }
+            if merged.rating.is_none() && d.vote_average > 0.0 {
+                merged.rating = Some(d.vote_average);
+            }
+        }
+        // Logo: TMDB Arabic-first logo from details, else focus logo.
+        let logo_url = details
+            .as_ref()
+            .and_then(|d| d.logos.first().cloned())
+            .or_else(|| merged.logo.clone());
+        let logo_image = logo_url
+            .as_ref()
+            .and_then(|u| s.title_images.get(u).cloned())
+            .or_else(|| s.focused_logo.clone());
+        if logo_image.is_none() {
+            if let Some(u) = &logo_url {
+                jobs.push((u.clone(), 800, 267));
+            }
+        }
+        let mut meta = merged.to_meta(logo_image.as_ref());
+        if let Some(d) = &details {
+            if !d.original_title.is_empty() && d.original_title != merged.name {
+                meta.original_title = d.original_title.clone().into();
+            }
+            if !d.tagline.is_empty() {
+                meta.extra_line = d.tagline.clone().into();
+            }
+        }
+        // Ratings chips (missing sources absent, never zero).
+        let chips = s.title_ratings.chips();
+        if !chips.is_empty() {
+            meta.ratings_line = chips.join("  •  ").into();
+        }
+        // Cast line fallback (addon) when TMDB cast tiles absent.
+        if let Some(detail) = &s.title_detail {
+            let mut parts = Vec::new();
+            if !detail.director.is_empty() {
+                parts.push(format!("إخراج: {}", detail.director.join("، ")));
+            }
+            if details.as_ref().map(|d| d.cast.is_empty()).unwrap_or(true)
+                && !detail.cast.is_empty()
+            {
+                parts.push(detail.cast.iter().take(8).cloned().collect::<Vec<_>>().join("، "));
+            }
+            meta.cast_line = parts.join(" • ").into();
+        }
+        // Time left / next episode.
+        meta.time_left_line = if !merged.progress_label.is_empty() {
+            merged.progress_label.clone().into()
+        } else if let Some((date, season, episode)) =
+            details.as_ref().and_then(|d| d.next_air.clone())
+        {
+            format!("الحلقة القادمة: الموسم {season} الحلقة {episode} — {date}").into()
+        } else {
+            SharedString::default()
+        };
+        if let Some(d) = &details {
+            let mut extra: Vec<String> = Vec::new();
+            if !d.status.is_empty() {
+                extra.push(arabic_status(&d.status));
+            }
+            if d.number_of_seasons > 0 {
+                extra.push(format!(
+                    "{} موسم • {} حلقة",
+                    d.number_of_seasons, d.number_of_episodes
+                ));
+            }
+            if !d.languages.is_empty() {
+                extra.push(d.languages.join("، "));
+            }
+            if !extra.is_empty() {
+                let tagline = meta.extra_line.to_string();
+                meta.extra_line = if tagline.is_empty() {
+                    extra.join(" • ").into()
+                } else {
+                    format!("{tagline}\n{}", extra.join(" • ")).into()
+                };
+            }
+        }
+
+        let cast: Vec<TileItem> = details
+            .as_ref()
+            .map(|d| {
+                d.cast
+                    .iter()
+                    .map(|c| {
+                        tile_item(
+                            format!("actor:{}", c.id),
+                            &c.name,
+                            &c.character,
+                            c.profile.as_ref(),
+                            false,
+                            &s.title_images,
+                            &mut jobs,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let companies: Vec<TileItem> = details
+            .as_ref()
+            .map(|d| {
+                d.companies
+                    .iter()
+                    .map(|c| {
+                        tile_item(
+                            format!(
+                                "{}:{}",
+                                if c.is_network { "network" } else { "company" },
+                                c.id
+                            ),
+                            &c.name,
+                            if c.is_network { "شبكة" } else { "شركة إنتاج" },
+                            c.logo.as_ref(),
+                            false,
+                            &s.title_images,
+                            &mut jobs,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let media: Vec<TileItem> = s
+            .title_media
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, caption, thumb))| {
+                tile_item(
+                    format!("media:{idx}"),
+                    caption,
+                    "",
+                    Some(thumb),
+                    true,
+                    &s.title_images,
+                    &mut jobs,
+                )
+            })
+            .collect();
+        let providers: Vec<TileItem> = details
+            .as_ref()
+            .map(|d| {
+                d.providers
+                    .iter()
+                    .map(|p| {
+                        tile_item(
+                            format!("provider:{}", p.id),
+                            &p.name,
+                            offer_label(&p.offer),
+                            p.logo.as_ref(),
+                            false,
+                            &s.title_images,
+                            &mut jobs,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let trailers: Vec<LinkItem> = details
+            .as_ref()
+            .map(|d| {
+                d.trailers
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, t)| LinkItem {
+                        id: format!("trailer:{idx}").into(),
+                        label: t.name.clone().into(),
+                        detail: match t.kind.as_str() {
+                            "Trailer" => "إعلان رسمي".into(),
+                            "Teaser" => "تشويقة".into(),
+                            _ => "مقطع".into(),
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let library_ids: Vec<String> =
+            s.library.iter().map(|i| i.content_id.clone()).collect();
+        let similar_titles: Vec<Title> = details
+            .as_ref()
+            .map(|d| {
+                d.similar.iter().map(|t| Title::from_tmdb(t, &library_ids)).collect()
+            })
+            .unwrap_or_default();
+        let recommended_titles: Vec<Title> = details
+            .as_ref()
+            .map(|d| {
+                d.recommendations
+                    .iter()
+                    .map(|t| Title::from_tmdb(t, &library_ids))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let collection = poster_row_items(&s.title_collection, &s, &mut jobs);
+        let collection_title = details
+            .as_ref()
+            .and_then(|d| d.collection.as_ref().map(|(_, name)| name.clone()))
+            .unwrap_or_default();
+        let similar = poster_row_items(&similar_titles, &s, &mut jobs);
+        let recommended = poster_row_items(&recommended_titles, &s, &mut jobs);
+
+        let seasons: Vec<SeasonGroup> = s
+            .title_seasons_data
+            .iter()
+            .map(|g| SeasonGroup {
+                id: g.id.clone().into(),
+                title: g.title.clone().into(),
+                rating_label: g.rating_label.clone().into(),
+                episodes: ModelRc::new(VecModel::from(
+                    g.episodes
+                        .iter()
+                        .map(|ep| {
+                            let still = ep
+                                .still_url
+                                .as_ref()
+                                .and_then(|u| s.title_images.get(u));
+                            if still.is_none() {
+                                if let Some(u) = &ep.still_url {
+                                    jobs.push((u.clone(), 500, 281));
+                                }
+                            }
+                            EpisodeItem {
+                                id: ep.id.clone().into(),
+                                number_label: ep.number_label.clone().into(),
+                                title: ep.title.clone().into(),
+                                meta_line: ep.meta_line.clone().into(),
+                                overview: ep.overview.clone().into(),
+                                still: still.map(|i| i.to_slint()).unwrap_or_default(),
+                                has_still: still.is_some(),
+                                progress: ep.progress,
+                                rating_label: ep.rating_label.clone().into(),
+                                filler_label: ep.filler_label.clone().into(),
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+            })
+            .collect();
+
+        let more_line = details
+            .as_ref()
+            .map(|d| {
+                let mut lines: Vec<String> = Vec::new();
+                if !d.directors.is_empty() {
+                    lines.push(format!("إخراج: {}", d.directors.join("، ")));
+                }
+                if !d.keywords.is_empty() {
+                    lines.push(format!("كلمات مفتاحية: {}", d.keywords.join("، ")));
+                }
+                let budget = format_money(d.budget);
+                if !budget.is_empty() {
+                    lines.push(format!("الميزانية: {budget}"));
+                }
+                let revenue = format_money(d.revenue);
+                if !revenue.is_empty() {
+                    lines.push(format!("الإيرادات: {revenue}"));
+                }
+                if !d.first_air.is_empty() {
+                    lines.push(format!(
+                        "أول عرض: {}{}",
+                        d.first_air,
+                        if d.last_air.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" • آخر عرض: {}", d.last_air)
+                        }
+                    ));
+                }
+                if d.vote_count > 0 {
+                    lines.push(format!("أصوات TMDB: {}", d.vote_count));
+                }
+                if !d.homepage.is_empty() {
+                    lines.push("الموقع الرسمي متاح من زر الرابط في قسم المزيد".into());
+                }
+                lines.join("\n")
+            })
+            .unwrap_or_default();
+
+        let local = s
+            .title_local_map
+            .get(&title.key)
+            .cloned()
+            .unwrap_or_default();
+        let library_label = if title.in_library {
+            "في مكتبتك ✓".to_string()
+        } else if local.saved_local {
+            "محفوظ محليًا ✓".to_string()
+        } else {
+            "حفظ محليًا".to_string()
+        };
+        (
+            meta, cast, companies, media, providers, trailers, collection,
+            collection_title, similar, recommended, seasons,
+            s.details_note.clone(), more_line, local, library_label,
+        )
+    };
+    ui.set_title_meta(meta);
+    ui.set_title_cast(ModelRc::new(VecModel::from(cast)));
+    ui.set_title_companies(ModelRc::new(VecModel::from(companies)));
+    ui.set_title_media(ModelRc::new(VecModel::from(media)));
+    ui.set_title_providers(ModelRc::new(VecModel::from(providers)));
+    ui.set_title_trailers(ModelRc::new(VecModel::from(trailers)));
+    ui.set_title_collection(ModelRc::new(VecModel::from(collection)));
+    ui.set_title_collection_title(collection_title.into());
+    ui.set_title_similar(ModelRc::new(VecModel::from(similar)));
+    ui.set_title_recommended(ModelRc::new(VecModel::from(recommended)));
+    ui.set_title_seasons(ModelRc::new(VecModel::from(seasons)));
+    ui.set_title_details_note(note.into());
+    ui.set_title_more_line(more_line.into());
+    ui.set_title_note_text(local.note.into());
+    ui.set_title_watched_elsewhere(local.watched_elsewhere);
+    ui.set_title_my_rating(local.my_rating);
+    ui.set_title_library_label(library_label.into());
+    ui.set_title_state(LoadState::Ready);
+    queue_title_images(state, jobs);
+}
+
+fn publish_detail(ui: &PlayerWindow, state: &Shared) {
+    let mut jobs: Vec<(String, u32, u32)> = Vec::new();
+    let (title, subtitle, overview, image, items, detail_state, link_label) = {
+        let s = state.lock().unwrap();
+        let image = s
+            .detail_image_url
+            .as_ref()
+            .and_then(|u| s.title_images.get(u).cloned());
+        if image.is_none() {
+            if let Some(u) = &s.detail_image_url {
+                jobs.push((u.clone(), 400, 520));
+            }
+        }
+        let items = poster_row_items(&s.detail_items, &s, &mut jobs);
+        (
+            s.detail_title.clone(),
+            s.detail_subtitle.clone(),
+            s.detail_overview.clone(),
+            image,
+            items,
+            s.detail_state,
+            if s.detail_link_url.is_empty() {
+                String::new()
+            } else {
+                "الموقع الرسمي".to_string()
+            },
+        )
+    };
+    ui.set_detail_title(title.into());
+    ui.set_detail_subtitle(subtitle.into());
+    ui.set_detail_overview(overview.into());
+    ui.set_detail_has_image(image.is_some());
+    ui.set_detail_image(image.map(|i| i.to_slint()).unwrap_or_default());
+    ui.set_detail_items(ModelRc::new(VecModel::from(items)));
+    ui.set_detail_state(detail_state);
+    ui.set_detail_link_label(link_label.into());
+    queue_title_images(state, jobs);
+}
+
+fn publish_viewer(ui: &PlayerWindow, state: &Shared) {
+    let mut jobs: Vec<(String, u32, u32)> = Vec::new();
+    let (image, caption, index_label) = {
+        let s = state.lock().unwrap();
+        if s.viewer_items.is_empty() {
+            return;
+        }
+        let index = s.viewer_index.min(s.viewer_items.len() - 1);
+        let (url, caption) = &s.viewer_items[index];
+        let image = s.title_images.get(url).cloned();
+        if image.is_none() {
+            jobs.push((url.clone(), 1920, 1200));
+        }
+        (
+            image,
+            caption.clone(),
+            format!("{} / {}", index + 1, s.viewer_items.len()),
+        )
+    };
+    ui.set_viewer_has_image(image.is_some());
+    ui.set_viewer_image(image.map(|i| i.to_slint()).unwrap_or_default());
+    ui.set_viewer_caption(caption.into());
+    ui.set_viewer_index_label(index_label.into());
+    queue_title_images(state, jobs);
+}
+
 fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
+    open_title_inner(ui, state, key, true);
+}
+
+fn open_title_inner(ui: &PlayerWindow, state: &Shared, key: &str, push: bool) {
     let title = state.lock().unwrap().titles.get(key).cloned();
     let Some(title) = title else { return };
-    {
+    let started = Instant::now();
+    let generation = {
         let mut s = state.lock().unwrap();
         s.title_key = Some(key.to_string());
         s.title_detail = None;
-    }
-    ui.set_title_meta(title.to_meta(state.lock().unwrap().focused_logo.as_ref()));
-    ui.set_title_seasons(ModelRc::new(VecModel::from(Vec::<SeasonGroup>::new())));
-    ui.set_title_state(LoadState::Loading);
+        s.title_generation += 1;
+        s.title_details = None;
+        s.title_ratings = RatingSet::default();
+        s.title_collection.clear();
+        s.title_seasons_data.clear();
+        s.title_images.clear();
+        s.title_images_dirty = false;
+        s.title_media.clear();
+        s.details_note = "جارٍ جلب تفاصيل العمل…".into();
+        s.season_ratings_spawned_gen = 0;
+        s.title_generation
+    };
+    crate::perf::mark("title-preview");
+    // Preview instantly: no Loading screen blocking the page.
+    ui.set_title_state(LoadState::Ready);
     ui.set_title_sources(ModelRc::new(VecModel::from(Vec::<SourceItem>::new())));
     ui.set_sources_state(LoadState::Loading);
     ui.set_sources_note(if title.kind == "series" {
@@ -2455,144 +3453,503 @@ fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
     } else {
         "".into()
     });
-    set_screen(ui, state, Screen::Title);
+    if push {
+        set_screen_key(ui, state, Screen::Title, key);
+    } else {
+        ui.set_screen(Screen::Title);
+    }
+    publish_title_sections(ui, state);
     if title.kind != "series" {
         fetch_sources(state.clone(), ui.as_weak(), title.kind.clone(), title.id.clone());
     }
     focus_title(ui, state, key);
 
-    let state2 = state.clone();
-    let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let addons = state2.lock().unwrap().addons.clone();
-        match core::fetch_meta(&addons, &title.kind, &title.id) {
-            Ok(detail) => {
-                let mut merged = title.clone();
-                let p = &detail.preview;
-                if !p.name.is_empty() {
-                    merged.name = p.name.clone();
-                }
-                if p.background.is_some() {
-                    merged.background = p.background.clone();
-                }
-                if p.logo.is_some() {
-                    merged.logo = p.logo.clone();
-                }
-                if let Some(desc) = &p.description {
-                    merged.overview = desc.clone();
-                }
-                if !detail.cast.is_empty() || !detail.director.is_empty() {
-                    // cast line composed below from detail
-                }
-                let seasons = build_seasons(&detail, &state2);
-                {
-                    let mut s = state2.lock().unwrap();
-                    s.title_detail = Some(detail.clone());
-                    s.titles.insert(merged.key.clone(), merged.clone());
-                }
-                if merged.background.is_some()
-                    && merged.background != title.background
-                {
-                    if let Some(background) = &merged.background {
-                        load_backdrop(
-                            state2.clone(),
-                            weak.clone(),
-                            merged.key.clone(),
-                            background.clone(),
-                        );
-                    }
-                }
-                let cast_line = {
-                    let mut parts = Vec::new();
-                    if !detail.director.is_empty() {
-                        parts.push(format!("إخراج: {}", detail.director.join("، ")));
-                    }
-                    if !detail.cast.is_empty() {
-                        parts.push(detail.cast.iter().take(8).cloned().collect::<Vec<_>>().join("، "));
-                    }
-                    parts.join(" • ")
-                };
-                let state3 = state2.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        if state3.lock().unwrap().title_key.as_deref()
-                            != Some(merged.key.as_str())
-                        {
+    // Addon meta (seasons/cast line) in parallel with TMDB details.
+    {
+        let state2 = state.clone();
+        let weak = ui.as_weak();
+        let title2 = title.clone();
+        std::thread::spawn(move || {
+            let addons = state2.lock().unwrap().addons.clone();
+            match core::fetch_meta(&addons, &title2.kind, &title2.id) {
+                Ok(detail) => {
+                    let seasons = build_seasons(&detail, &state2);
+                    {
+                        let mut s = state2.lock().unwrap();
+                        if s.title_generation != generation {
                             return;
                         }
-                        let mut meta =
-                            merged.to_meta(state3.lock().unwrap().focused_logo.as_ref());
-                        meta.cast_line = cast_line.into();
-                        ui.set_title_meta(meta);
-                        let season_groups: Vec<SeasonGroup> = seasons
-                            .into_iter()
-                            .map(|g| SeasonGroup {
-                                id: g.id.into(),
-                                title: g.title.into(),
-                                episodes: ModelRc::new(VecModel::from(
-                                    g.episodes
-                                        .into_iter()
-                                        .map(|ep| EpisodeItem {
-                                            id: ep.id.into(),
-                                            number_label: ep.number_label.into(),
-                                            title: ep.title.into(),
-                                            meta_line: ep.meta_line.into(),
-                                            overview: ep.overview.into(),
-                                            still: ep
-                                                .still
-                                                .as_ref()
-                                                .map(|i| i.to_slint())
-                                                .unwrap_or_default(),
-                                            has_still: ep.still.is_some(),
-                                            progress: ep.progress,
-                                        })
-                                        .collect::<Vec<_>>(),
-                                )),
-                            })
-                            .collect();
-                        ui.set_title_seasons(ModelRc::new(VecModel::from(season_groups)));
-                        ui.set_title_state(LoadState::Ready);
+                        if let Some(existing) = s.titles.get_mut(&title2.key) {
+                            let p = &detail.preview;
+                            if !p.name.is_empty() {
+                                existing.name = p.name.clone();
+                            }
+                            if p.background.is_some() {
+                                existing.background = p.background.clone();
+                            }
+                            if p.logo.is_some() {
+                                existing.logo = p.logo.clone();
+                            }
+                            if existing.overview.is_empty() {
+                                if let Some(desc) = &p.description {
+                                    existing.overview = desc.clone();
+                                }
+                            }
+                        }
+                        s.title_detail = Some(detail);
+                        s.title_seasons_data = seasons;
                     }
-                });
+                    crate::perf::mark(&format!(
+                        "title-meta {}ms",
+                        started.elapsed().as_millis()
+                    ));
+                    let state3 = state2.clone();
+                    let weak2 = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if state3.lock().unwrap().title_generation != generation {
+                            return;
+                        }
+                        if let Some(ui) = weak2.upgrade() {
+                            publish_title_sections(&ui, &state3);
+                        }
+                    });
+                    maybe_spawn_season_ratings(state2, weak, generation, started);
+                }
+                Err(_) => {
+                    let state3 = state2.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let mut s = state3.lock().unwrap();
+                        if s.title_generation != generation {
+                            return;
+                        }
+                        if s.title_details.is_none() && title2.overview.is_empty() {
+                            s.details_note =
+                                "تعذّر جلب بيانات الإضافات لهذا العمل — جرّب الرجوع وإعادة الفتح".into();
+                        }
+                        drop(s);
+                        if let Some(ui) = weak.upgrade() {
+                            publish_title_sections(&ui, &state3);
+                        }
+                    });
+                }
             }
-            Err(_) => {
-                let has_preview = !title.overview.is_empty();
+        });
+    }
+    spawn_title_details(state.clone(), ui.as_weak(), title, generation, started);
+}
+
+fn spawn_title_details(
+    state: Shared,
+    weak: slint::Weak<PlayerWindow>,
+    title: Title,
+    generation: u64,
+    started: Instant,
+) {
+    std::thread::spawn(move || {
+        let Some(tmdb_key) = secret_slot("tmdb") else {
+            // No key: TMDB sections hide, addon cast line remains,
+            // ratings still try MDBList/OMDb with the imdb id.
+            {
+                let mut s = state.lock().unwrap();
+                if s.title_generation != generation {
+                    return;
+                }
+                s.details_note =
+                    "بدون مفتاح TMDB تُخفى أقسام الطاقم والوسائط والمشابهات — أضفه من الإعدادات (اختياري)".into();
+            }
+            let state2 = state.clone();
+            let weak2 = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if state2.lock().unwrap().title_generation != generation {
+                    return;
+                }
+                if let Some(ui) = weak2.upgrade() {
+                    publish_title_sections(&ui, &state2);
+                }
+            });
+            if title.id.starts_with("tt") {
+                let imdb = title.id.clone();
+                spawn_title_ratings(state, weak, title, generation, imdb, 0.0, started);
+            }
+            return;
+        };
+        let mut id_cache = state.lock().unwrap().tmdb_id_cache.clone();
+        let result = details::tmdb_details(&tmdb_key, &title.kind, &title.id, &mut id_cache);
+        state.lock().unwrap().tmdb_id_cache = id_cache;
+        match result {
+            Ok(details) => {
+                let imdb_id = if !details.imdb_id.is_empty() {
+                    details.imdb_id.clone()
+                } else if title.id.starts_with("tt") {
+                    title.id.clone()
+                } else {
+                    String::new()
+                };
+                let tmdb_vote = details.vote_average;
+                let collection_id = details.collection.as_ref().map(|(id, _)| *id);
+                {
+                    let mut s = state.lock().unwrap();
+                    if s.title_generation != generation {
+                        return;
+                    }
+                    // Similar/recommended/collection titles enter the
+                    // title map before any tap can happen.
+                    let library_ids: Vec<String> =
+                        s.library.iter().map(|i| i.content_id.clone()).collect();
+                    for t in details.similar.iter().chain(details.recommendations.iter()) {
+                        let converted = Title::from_tmdb(t, &library_ids);
+                        s.titles.entry(converted.key.clone()).or_insert(converted);
+                    }
+                    // Media centre: backdrops, posters, logos.
+                    let mut media: Vec<(String, String, String)> = Vec::new();
+                    for url in &details.backdrops {
+                        media.push((
+                            core::tmdb_resize(url, "w1280"),
+                            "خلفية".into(),
+                            url.clone(),
+                        ));
+                    }
+                    for url in &details.posters {
+                        media.push((
+                            core::tmdb_resize(url, "w780"),
+                            "ملصق".into(),
+                            url.clone(),
+                        ));
+                    }
+                    for url in &details.logos {
+                        media.push((url.clone(), "شعار".into(), url.clone()));
+                    }
+                    s.title_media = media;
+                    s.title_details = Some(details);
+                    s.details_note.clear();
+                }
+                crate::perf::mark(&format!(
+                    "title-details {}ms",
+                    started.elapsed().as_millis()
+                ));
+                let state2 = state.clone();
+                let weak2 = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        // Preview data renders; without it, surface a
-                        // real error state with retry.
-                        ui.set_title_state(if has_preview {
-                            LoadState::Ready
-                        } else {
-                            LoadState::Error
-                        });
+                    if state2.lock().unwrap().title_generation != generation {
+                        return;
+                    }
+                    if let Some(ui) = weak2.upgrade() {
+                        publish_title_sections(&ui, &state2);
                     }
                 });
+                if !imdb_id.is_empty() || tmdb_vote > 0.0 {
+                    spawn_title_ratings(
+                        state.clone(), weak.clone(), title.clone(), generation,
+                        imdb_id, tmdb_vote, started,
+                    );
+                }
+                if let Some(collection_id) = collection_id {
+                    spawn_collection(state.clone(), weak.clone(), generation, collection_id);
+                }
+                maybe_spawn_season_ratings(state, weak, generation, started);
+            }
+            Err(e) => {
+                {
+                    let mut s = state.lock().unwrap();
+                    if s.title_generation != generation {
+                        return;
+                    }
+                    s.details_note = match e {
+                        CoreError::RateLimited { .. } => {
+                            "TMDB يطلب التمهل الآن — تُخفى أقسامه مؤقتًا".into()
+                        }
+                        CoreError::SessionInvalid => {
+                            "مفتاح TMDB غير صالح — حدّثه من الإعدادات".into()
+                        }
+                        _ => "تعذّر جلب تفاصيل TMDB — تُعرض بيانات الإضافات".into(),
+                    };
+                }
+                let state2 = state.clone();
+                let weak2 = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if state2.lock().unwrap().title_generation != generation {
+                        return;
+                    }
+                    if let Some(ui) = weak2.upgrade() {
+                        publish_title_sections(&ui, &state2);
+                    }
+                });
+                if title.id.starts_with("tt") {
+                    spawn_title_ratings(state, weak, title.clone(), generation, title.id.clone(), 0.0, started);
+                }
             }
         }
     });
 }
 
+fn spawn_collection(state: Shared, weak: slint::Weak<PlayerWindow>, generation: u64, collection_id: i64) {
+    std::thread::spawn(move || {
+        let Some(tmdb_key) = secret_slot("tmdb") else { return };
+        let Ok(parts) = details::tmdb_collection(&tmdb_key, collection_id) else {
+            return;
+        };
+        {
+            let mut s = state.lock().unwrap();
+            if s.title_generation != generation {
+                return;
+            }
+            let library_ids: Vec<String> =
+                s.library.iter().map(|i| i.content_id.clone()).collect();
+            let titles: Vec<Title> =
+                parts.iter().map(|t| Title::from_tmdb(t, &library_ids)).collect();
+            for t in &titles {
+                s.titles.entry(t.key.clone()).or_insert_with(|| t.clone());
+            }
+            s.title_collection = titles;
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if state.lock().unwrap().title_generation != generation {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                publish_title_sections(&ui, &state);
+            }
+        });
+    });
+}
+
+fn spawn_title_ratings(
+    state: Shared,
+    weak: slint::Weak<PlayerWindow>,
+    title: Title,
+    generation: u64,
+    imdb_id: String,
+    tmdb_vote: f64,
+    started: Instant,
+) {
+    std::thread::spawn(move || {
+        // Disk cache TTL 7 days (cache dir; ratings are public data).
+        let cache_path = crate::store::sibling(&artwork_dir(), "ratings-cache.json");
+        let mut cache: HashMap<String, (i64, RatingSet)> =
+            crate::store::load_json(&cache_path).unwrap_or_default();
+        let cached = if imdb_id.is_empty() {
+            None
+        } else {
+            cache
+                .get(&imdb_id)
+                .filter(|(saved_at, _)| core::now_unix() - saved_at < 7 * 24 * 3600)
+                .map(|(_, r)| r.clone())
+        };
+        let (mut ratings, rate_limited) = match cached {
+            Some(ratings) => (ratings, false),
+            None => {
+                let mdblist_key = secret_slot("mdblist");
+                let omdb_key = secret_slot("omdb");
+                if mdblist_key.is_none() && omdb_key.is_none() && tmdb_vote <= 0.0 {
+                    return; // nothing configured: chips stay hidden
+                }
+                let (ratings, limited) = details::fetch_ratings(
+                    mdblist_key.as_ref(),
+                    omdb_key.as_ref(),
+                    &title.kind,
+                    &imdb_id,
+                    tmdb_vote,
+                );
+                if !imdb_id.is_empty() && !ratings.is_empty() && !limited {
+                    cache.insert(imdb_id.clone(), (core::now_unix(), ratings.clone()));
+                    crate::store::save_json_atomic(&cache_path, &cache);
+                }
+                (ratings, limited)
+            }
+        };
+        if ratings.tmdb.is_none() && tmdb_vote > 0.0 {
+            ratings.tmdb = Some(format!("{tmdb_vote:.1}"));
+        }
+        {
+            let mut s = state.lock().unwrap();
+            if s.title_generation != generation {
+                return;
+            }
+            if rate_limited {
+                // 429: hide the section, say so honestly, no retry loop.
+                s.details_note =
+                    "خدمة التقييمات تطلب التمهل الآن — تُخفى التقييمات مؤقتًا".into();
+            } else {
+                s.title_ratings = ratings;
+            }
+        }
+        crate::perf::mark(&format!(
+            "title-ratings {}ms",
+            started.elapsed().as_millis()
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            if state.lock().unwrap().title_generation != generation {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                publish_title_sections(&ui, &state);
+            }
+        });
+    });
+}
+
+/// Season/episode TMDB ratings: lazy parallel per season, disk
+/// cached 7 days, applied onto the addon episode list. Filler
+/// badges stay hidden: no reliable filler source is wired, and we
+/// never invent one.
+fn maybe_spawn_season_ratings(
+    state: Shared,
+    weak: slint::Weak<PlayerWindow>,
+    generation: u64,
+    started: Instant,
+) {
+    let (tv_id, season_numbers) = {
+        let mut s = state.lock().unwrap();
+        if s.title_generation != generation
+            || s.season_ratings_spawned_gen == generation
+        {
+            return;
+        }
+        let (tmdb_kind, tmdb_id) = match &s.title_details {
+            Some(d) => (d.tmdb_kind.clone(), d.tmdb_id),
+            None => return,
+        };
+        if tmdb_kind != "tv" || s.title_seasons_data.is_empty() {
+            return;
+        }
+        s.season_ratings_spawned_gen = generation;
+        let seasons: Vec<u32> = s
+            .title_seasons_data
+            .iter()
+            .filter_map(|g| g.season_number)
+            .take(16)
+            .collect();
+        (tmdb_id, seasons)
+    };
+    if season_numbers.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Some(tmdb_key) = secret_slot("tmdb") else { return };
+        let cache_path = crate::store::sibling(&artwork_dir(), "season-ratings.json");
+        let cache: std::sync::Arc<Mutex<HashMap<String, (i64, Vec<details::EpisodeRating>)>>> =
+            std::sync::Arc::new(Mutex::new(
+                crate::store::load_json(&cache_path).unwrap_or_default(),
+            ));
+        let mut handles = Vec::new();
+        for season in season_numbers {
+            let state = state.clone();
+            let weak = weak.clone();
+            let cache = cache.clone();
+            let key = Secret::new(tmdb_key.expose().to_string());
+            handles.push(std::thread::spawn(move || {
+                let cache_key = format!("{tv_id}:{season}");
+                let cached = cache
+                    .lock()
+                    .unwrap()
+                    .get(&cache_key)
+                    .filter(|(saved_at, _)| core::now_unix() - saved_at < 7 * 24 * 3600)
+                    .map(|(_, eps)| eps.clone());
+                let episodes = match cached {
+                    Some(eps) => eps,
+                    None => match details::tmdb_season(&key, tv_id, season) {
+                        Ok(eps) => {
+                            cache
+                                .lock()
+                                .unwrap()
+                                .insert(cache_key, (core::now_unix(), eps.clone()));
+                            eps
+                        }
+                        Err(_) => return,
+                    },
+                };
+                {
+                    let mut s = state.lock().unwrap();
+                    if s.title_generation != generation {
+                        return;
+                    }
+                    // Season rating from details seasons list.
+                    let season_vote = s
+                        .title_details
+                        .as_ref()
+                        .and_then(|d| {
+                            d.seasons
+                                .iter()
+                                .find(|(n, _, _, _)| *n == season)
+                                .map(|(_, _, vote, _)| *vote)
+                        })
+                        .unwrap_or(0.0);
+                    for group in s.title_seasons_data.iter_mut() {
+                        if group.season_number != Some(season) {
+                            continue;
+                        }
+                        if season_vote > 0.0 {
+                            group.rating_label = format!("TMDB {season_vote:.1}");
+                        }
+                        for ep in group.episodes.iter_mut() {
+                            if let Some(rated) = episodes
+                                .iter()
+                                .find(|e| Some(e.episode) == ep.episode_number)
+                            {
+                                if rated.vote > 0.0 {
+                                    ep.rating_label = format!("★ {:.1}", rated.vote);
+                                }
+                                if ep.still_url.is_none() {
+                                    ep.still_url = rated.still.clone();
+                                }
+                                if ep.overview.is_empty() && !rated.overview.is_empty() {
+                                    ep.overview = rated.overview.clone();
+                                }
+                                if ep.meta_line.is_empty() && rated.runtime_min > 0 {
+                                    ep.meta_line = format_runtime(rated.runtime_min);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if state.lock().unwrap().title_generation != generation {
+                        return;
+                    }
+                    if let Some(ui) = weak.upgrade() {
+                        publish_title_sections(&ui, &state);
+                    }
+                });
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        let cache = cache.lock().unwrap().clone();
+        crate::store::save_json_atomic(&cache_path, &cache);
+        crate::perf::mark(&format!(
+            "title-seasons {}ms",
+            started.elapsed().as_millis()
+        ));
+    });
+}
+
 struct EpisodeData {
     id: String,
+    episode_number: Option<u32>,
     number_label: String,
     title: String,
     meta_line: String,
     overview: String,
-    still: Option<DecodedImage>,
+    still_url: Option<String>,
     progress: f32,
+    rating_label: String,
+    filler_label: String,
 }
 struct SeasonData {
     id: String,
+    season_number: Option<u32>,
     title: String,
+    rating_label: String,
     episodes: Vec<EpisodeData>,
 }
 
+/// Build season groups from addon meta WITHOUT loading stills
+/// synchronously (the old 30-still sync load blocked the page):
+/// still URLs ride along and load via poster_sched at publish.
 fn build_seasons(detail: &MetaDetail, state: &Shared) -> Vec<SeasonData> {
     let progress = state.lock().unwrap().progress.clone();
-    let dir = artwork_dir();
     let mut groups = Vec::new();
-    let mut still_budget = 30usize;
     for (season, episodes) in core::group_episodes(&detail.videos) {
         let title = match season {
             Some(0) => "حلقات خاصة".to_string(),
@@ -2609,14 +3966,6 @@ fn build_seasons(detail: &MetaDetail, state: &Shared) -> Vec<SeasonData> {
                         && r.season == ep.season.map(|s| s as i64)
                         && r.episode == ep.episode.map(|e| e as i64))
             });
-            let still = if still_budget > 0 {
-                ep.thumbnail.as_deref().and_then(|u| {
-                    still_budget -= 1;
-                    images::load_artwork(&dir, &core::tmdb_resize(u, "w300"), 500, 281)
-                })
-            } else {
-                None
-            };
             let mut meta_parts: Vec<String> = Vec::new();
             if let Some(released) = &ep.released {
                 meta_parts.push(released.chars().take(10).collect());
@@ -2626,6 +3975,7 @@ fn build_seasons(detail: &MetaDetail, state: &Shared) -> Vec<SeasonData> {
             }
             items.push(EpisodeData {
                 id: ep.id.clone(),
+                episode_number: ep.episode,
                 number_label: ep
                     .episode
                     .map(|e| format!("الحلقة {e}"))
@@ -2633,17 +3983,183 @@ fn build_seasons(detail: &MetaDetail, state: &Shared) -> Vec<SeasonData> {
                 title: ep.title.clone(),
                 meta_line: meta_parts.join(" • "),
                 overview: ep.overview.clone().unwrap_or_default(),
-                still,
+                still_url: ep
+                    .thumbnail
+                    .as_ref()
+                    .map(|u| core::tmdb_resize(u, "w300")),
                 progress: record.map(|r| r.fraction()).unwrap_or(-1.0),
+                rating_label: String::new(),
+                filler_label: String::new(),
             });
         }
         groups.push(SeasonData {
             id: format!("season-{}", season.map(|s| s.to_string()).unwrap_or_else(|| "x".into())),
+            season_number: season,
             title,
+            rating_label: String::new(),
             episodes: items,
         });
     }
     groups
+}
+
+fn open_actor_company(ui: &PlayerWindow, state: &Shared, key: &str, push: bool) {
+    let Some((kind, id_text)) = key.split_once(':') else { return };
+    let Ok(id) = id_text.parse::<i64>() else { return };
+    let screen = if kind == "actor" { Screen::Actor } else { Screen::Company };
+    let generation = {
+        let mut s = state.lock().unwrap();
+        s.detail_generation += 1;
+        s.detail_key = key.to_string();
+        s.detail_title = "جارٍ التحميل…".into();
+        s.detail_subtitle.clear();
+        s.detail_overview.clear();
+        s.detail_image_url = None;
+        s.detail_link_url.clear();
+        s.detail_items.clear();
+        s.detail_state = LoadState::Loading;
+        s.detail_generation
+    };
+    if push {
+        set_screen_key(ui, state, screen, key);
+    } else {
+        ui.set_screen(screen);
+    }
+    publish_detail(ui, state);
+    let state = state.clone();
+    let weak = ui.as_weak();
+    let kind = kind.to_string();
+    std::thread::spawn(move || {
+        let Some(tmdb_key) = secret_slot("tmdb") else {
+            let mut s = state.lock().unwrap();
+            if s.detail_generation == generation {
+                s.detail_state = LoadState::Error;
+                s.detail_title = "يلزم مفتاح TMDB لهذه الصفحة".into();
+            }
+            drop(s);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    publish_detail(&ui, &state);
+                }
+            });
+            return;
+        };
+        let result: Result<
+            (String, String, String, Option<String>, String, Vec<TmdbTitle>),
+            CoreError,
+        > = if kind == "actor" {
+            details::tmdb_person(&tmdb_key, id).map(|p| {
+                let mut subtitle_parts = Vec::new();
+                if !p.department.is_empty() {
+                    subtitle_parts.push(match p.department.as_str() {
+                        "Acting" => "تمثيل".to_string(),
+                        "Directing" => "إخراج".to_string(),
+                        "Writing" => "كتابة".to_string(),
+                        other => other.to_string(),
+                    });
+                }
+                if !p.birthday.is_empty() {
+                    subtitle_parts.push(format!("وُلد: {}", p.birthday));
+                }
+                if !p.deathday.is_empty() {
+                    subtitle_parts.push(format!("توفي: {}", p.deathday));
+                }
+                if !p.place_of_birth.is_empty() {
+                    subtitle_parts.push(p.place_of_birth.clone());
+                }
+                (
+                    p.name,
+                    subtitle_parts.join(" • "),
+                    p.biography,
+                    p.profile,
+                    String::new(),
+                    p.known_for,
+                )
+            })
+        } else {
+            details::tmdb_company(&tmdb_key, id, kind == "network").map(|c| {
+                (
+                    c.name,
+                    c.origin,
+                    c.description,
+                    c.logo,
+                    c.homepage,
+                    c.titles,
+                )
+            })
+        };
+        {
+            let mut s = state.lock().unwrap();
+            if s.detail_generation != generation {
+                return;
+            }
+            match result {
+                Ok((name, subtitle, overview, image, link, titles)) => {
+                    let library_ids: Vec<String> =
+                        s.library.iter().map(|i| i.content_id.clone()).collect();
+                    let converted: Vec<Title> = titles
+                        .iter()
+                        .map(|t| Title::from_tmdb(t, &library_ids))
+                        .collect();
+                    for t in &converted {
+                        s.titles.entry(t.key.clone()).or_insert_with(|| t.clone());
+                    }
+                    s.detail_title = name;
+                    s.detail_subtitle = subtitle;
+                    s.detail_overview = overview;
+                    s.detail_image_url = image;
+                    s.detail_link_url = link;
+                    s.detail_items = converted;
+                    s.detail_state = LoadState::Ready;
+                }
+                Err(_) => {
+                    s.detail_state = LoadState::Error;
+                    s.detail_title = "تعذّر تحميل الصفحة".into();
+                }
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if state.lock().unwrap().detail_generation != generation {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                publish_detail(&ui, &state);
+            }
+        });
+    });
+}
+
+fn open_viewer(ui: &PlayerWindow, state: &Shared, index: usize) {
+    {
+        let mut s = state.lock().unwrap();
+        if s.title_media.is_empty() {
+            return;
+        }
+        s.viewer_items = s
+            .title_media
+            .iter()
+            .map(|(full, caption, _)| (full.clone(), caption.clone()))
+            .collect();
+        s.viewer_index = index.min(s.viewer_items.len() - 1);
+    }
+    set_screen_key(ui, state, Screen::Viewer, &index.to_string());
+    publish_viewer(ui, state);
+}
+
+/// Update this title's local data and persist (atomic, files_dir).
+fn update_title_local<F: FnOnce(&mut LocalTitleData)>(state: &Shared, update: F) {
+    let (profile_index, map) = {
+        let mut s = state.lock().unwrap();
+        let Some(key) = s.title_key.clone() else { return };
+        let entry = s.title_local_map.entry(key).or_default();
+        update(entry);
+        entry.updated = core::now_unix();
+        (
+            s.profile.as_ref().map(|p| p.profile_index).unwrap_or(0),
+            s.title_local_map.clone(),
+        )
+    };
+    std::thread::spawn(move || save_local_title_map(profile_index, &map));
 }
 
 fn tap_title(ui: &PlayerWindow, state: &Shared, key: &str) {
@@ -2765,6 +4281,26 @@ pub fn run_player() {
                 // Ordered arrivals applied immediately, even mid-fling.
                 apply_dirty_posters(&state, 128);
             }
+            // Title-page section images arrived via poster_sched.
+            if matches!(
+                ui.get_screen(),
+                Screen::Title | Screen::Actor | Screen::Company | Screen::Viewer
+            ) {
+                let dirty = {
+                    let mut s = state.lock().unwrap();
+                    let dirty = s.title_images_dirty;
+                    s.title_images_dirty = false;
+                    dirty
+                };
+                if dirty {
+                    match ui.get_screen() {
+                        Screen::Title => publish_title_sections(&ui, &state),
+                        Screen::Actor | Screen::Company => publish_detail(&ui, &state),
+                        Screen::Viewer => publish_viewer(&ui, &state),
+                        _ => {}
+                    }
+                }
+            }
             // Frame stats: live in Settings, breadcrumb every ~10s
             // when new scroll samples arrived (exportable log).
             if ticks % 100 == 0 && ui.get_screen() == Screen::Settings {
@@ -2832,7 +4368,8 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
             });
         }
         // Secure-store slots in parallel (Keystore JNI each).
-        let (config, session, prefs, tmdb_key) = std::thread::scope(|scope| {
+        let (config, session, prefs, tmdb_key, mdblist_key, omdb_key) =
+            std::thread::scope(|scope| {
             let c = scope.spawn(|| {
                 Some(load_slot_json("server").unwrap_or_else(ServerConfig::default_config))
             });
@@ -2843,11 +4380,23 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
                     .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
                     .filter(|k| !k.is_empty())
             });
+            let mk = scope.spawn(|| {
+                bridge::secure_store_get("mdblist")
+                    .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
+                    .filter(|k| !k.is_empty())
+            });
+            let ok = scope.spawn(|| {
+                bridge::secure_store_get("omdb")
+                    .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
+                    .filter(|k| !k.is_empty())
+            });
             (
                 c.join().unwrap_or_else(|_| Some(ServerConfig::default_config())),
                 se.join().unwrap_or(None),
                 pr.join().unwrap_or_default(),
                 tk.join().unwrap_or(None),
+                mk.join().unwrap_or(None),
+                ok.join().unwrap_or(None),
             )
         });
         {
@@ -2858,6 +4407,22 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
             if let Some(key) = &tmdb_key {
                 s.tmdb_masked = key.masked_hint();
                 s.tmdb_status = match prefs.tmdb_status.as_str() {
+                    "valid" => TmdbState::Valid,
+                    "invalid" => TmdbState::Invalid,
+                    _ => TmdbState::Unreachable,
+                };
+            }
+            if let Some(key) = &mdblist_key {
+                s.mdblist_masked = key.masked_hint();
+                s.mdblist_status = match prefs.mdblist_status.as_str() {
+                    "valid" => TmdbState::Valid,
+                    "invalid" => TmdbState::Invalid,
+                    _ => TmdbState::Unreachable,
+                };
+            }
+            if let Some(key) = &omdb_key {
+                s.omdb_masked = key.masked_hint();
+                s.omdb_status = match prefs.omdb_status.as_str() {
                     "valid" => TmdbState::Valid,
                     "invalid" => TmdbState::Invalid,
                     _ => TmdbState::Unreachable,
@@ -3129,6 +4694,38 @@ fn request_text_edit(ui: &PlayerWindow, field_id: &str) {
                 "حفظ والتحقق",
             );
         }
+        "mdblist-key" => {
+            bridge::set_secure_window(true);
+            bridge::show_text_entry(
+                "mdblist-key",
+                "مفتاح MDBList",
+                &ui.get_mdblist_input(),
+                "key",
+                "الصق المفتاح هنا",
+                "حفظ والتحقق",
+            );
+        }
+        "omdb-key" => {
+            bridge::set_secure_window(true);
+            bridge::show_text_entry(
+                "omdb-key",
+                "مفتاح OMDb",
+                &ui.get_omdb_input(),
+                "key",
+                "الصق المفتاح هنا",
+                "حفظ والتحقق",
+            );
+        }
+        "title-note" => {
+            bridge::show_text_entry(
+                "title-note",
+                "ملاحظتي عن العمل",
+                &ui.get_title_note_text(),
+                "text",
+                "اكتب ملاحظتك…",
+                "حفظ",
+            );
+        }
         _ => {}
     }
 }
@@ -3141,7 +4738,7 @@ fn apply_text_result(
     accepted: bool,
 ) {
     if !accepted {
-        if field_id == "tmdb-key" {
+        if matches!(field_id, "tmdb-key" | "mdblist-key" | "omdb-key") {
             bridge::set_secure_window(false);
         }
         return;
@@ -3171,8 +4768,120 @@ fn apply_text_result(
                 ui.invoke_tmdb_save(key);
             }
         }
+        "mdblist-key" => {
+            bridge::set_secure_window(false);
+            ui.set_mdblist_input(value.trim().into());
+            let key = ui.get_mdblist_input();
+            if !key.trim().is_empty() {
+                ui.invoke_mdblist_save(key);
+            }
+        }
+        "omdb-key" => {
+            bridge::set_secure_window(false);
+            ui.set_omdb_input(value.trim().into());
+            let key = ui.get_omdb_input();
+            if !key.trim().is_empty() {
+                ui.invoke_omdb_save(key);
+            }
+        }
+        "title-note" => {
+            let note = value.trim().to_string();
+            update_title_local(state, |local| local.note = note);
+            publish_title_sections(ui, state);
+        }
         _ => {}
     }
+}
+
+fn key_status_mut<'a>(s: &'a mut AppState, slot: &str) -> (&'a mut TmdbState, &'a mut String, &'a mut String) {
+    match slot {
+        "mdblist" => (&mut s.mdblist_status, &mut s.mdblist_masked, &mut s.prefs.mdblist_status),
+        "omdb" => (&mut s.omdb_status, &mut s.omdb_masked, &mut s.prefs.omdb_status),
+        _ => (&mut s.tmdb_status, &mut s.tmdb_masked, &mut s.prefs.tmdb_status),
+    }
+}
+
+fn handle_key_save(ui: &PlayerWindow, state: &Shared, slot: &'static str, key: String) {
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        let mut s = state.lock().unwrap();
+        key_status_mut(&mut s, slot).0.clone_from(&TmdbState::Invalid);
+        drop(s);
+        refresh_settings(ui, state);
+        return;
+    }
+    let generation = {
+        let mut s = state.lock().unwrap();
+        s.tmdb_generation += 1;
+        let (status, _, _) = key_status_mut(&mut s, slot);
+        *status = TmdbState::Checking;
+        s.tmdb_generation
+    };
+    match slot {
+        "mdblist" => ui.set_mdblist_input(SharedString::default()),
+        "omdb" => ui.set_omdb_input(SharedString::default()),
+        _ => ui.set_tmdb_input(SharedString::default()),
+    }
+    refresh_settings(ui, state);
+    let state = state.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let secret = Secret::new(key);
+        let status = match slot {
+            "mdblist" => details::mdblist_validate(&secret),
+            "omdb" => details::omdb_validate(&secret),
+            _ => core::tmdb_validate(&secret),
+        };
+        let (ui_state, stored) = match status {
+            TmdbKeyStatus::Valid => (TmdbState::Valid, true),
+            TmdbKeyStatus::Unreachable => (TmdbState::Unreachable, true),
+            TmdbKeyStatus::Invalid => (TmdbState::Invalid, false),
+        };
+        if state.lock().unwrap().tmdb_generation != generation {
+            return; // removed/replaced while checking
+        }
+        if stored {
+            bridge::secure_store_put(slot, secret.expose().as_bytes());
+        } else {
+            // Invalid key must not leave a previous key stored.
+            bridge::secure_store_delete(slot);
+        }
+        {
+            let mut s = state.lock().unwrap();
+            let (status, masked, pref) = key_status_mut(&mut s, slot);
+            *status = ui_state;
+            *masked = if stored { secret.masked_hint() } else { String::new() };
+            *pref = match ui_state {
+                TmdbState::Valid => "valid".into(),
+                TmdbState::Invalid => "invalid".into(),
+                _ => "unreachable".into(),
+            };
+        }
+        save_prefs(&state);
+        let state2 = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_settings(&ui, &state2);
+            }
+        });
+    });
+}
+
+fn handle_key_remove(ui: &PlayerWindow, state: &Shared, slot: &'static str) {
+    {
+        let mut s = state.lock().unwrap();
+        s.tmdb_generation += 1;
+        let (status, masked, pref) = key_status_mut(&mut s, slot);
+        *status = TmdbState::None;
+        masked.clear();
+        pref.clear();
+    }
+    refresh_settings(ui, state);
+    let state = state.clone();
+    std::thread::spawn(move || {
+        bridge::secure_store_delete(slot);
+        save_prefs(&state);
+    });
 }
 
 fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
@@ -3203,7 +4912,12 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         let state = state.clone();
         ui.on_nav_selected(move |screen| {
             if let Some(ui) = weak.upgrade() {
-                set_screen(&ui, &state, screen);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.screen_stack = vec![NavEntry { screen, key: String::new() }];
+                }
+                ui.set_screen(screen);
+                bridge::set_secure_window(false);
                 if screen == Screen::Settings {
                     refresh_settings(&ui, &state);
                 }
@@ -3227,29 +4941,50 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                 bridge::set_secure_window(true); // profiles screen
                 return;
             }
-            match ui.get_screen() {
-                Screen::Title => {
-                    let previous = {
-                        let mut s = state.lock().unwrap();
-                        s.screen_stack.pop();
-                        s.screen_stack
-                            .iter()
-                            .rev()
-                            .find(|sc| **sc != Screen::Title)
-                            .copied()
-                            .unwrap_or(Screen::Home)
-                    };
-                    ui.set_screen(previous);
-                    bridge::set_secure_window(matches!(
-                        previous,
-                        Screen::Login | Screen::Profiles
-                    ));
+            // Generalized back stack: pop current, restore previous
+            // entry exactly (title key / actor / company / viewer).
+            let previous = {
+                let mut s = state.lock().unwrap();
+                if s.screen_stack.len() > 1 {
+                    s.screen_stack.pop();
                 }
-                Screen::Library | Screen::Settings => {
-                    set_screen(&ui, &state, Screen::Home);
+                s.screen_stack.last().cloned()
+            };
+            let Some(previous) = previous else { return };
+            match previous.screen {
+                Screen::Title => {
+                    let current = state.lock().unwrap().title_key.clone();
+                    if current.as_deref() != Some(previous.key.as_str())
+                        && !previous.key.is_empty()
+                    {
+                        open_title_inner(&ui, &state, &previous.key, false);
+                    } else {
+                        ui.set_screen(Screen::Title);
+                        publish_title_sections(&ui, &state);
+                    }
+                }
+                Screen::Actor | Screen::Company => {
+                    let current = state.lock().unwrap().detail_key.clone();
+                    if current != previous.key && !previous.key.is_empty() {
+                        open_actor_company(&ui, &state, &previous.key, false);
+                    } else {
+                        ui.set_screen(previous.screen);
+                        publish_detail(&ui, &state);
+                    }
+                }
+                Screen::Viewer => {
+                    ui.set_screen(Screen::Viewer);
+                    publish_viewer(&ui, &state);
+                }
+                Screen::Library | Screen::Settings | Screen::Home => {
+                    ui.set_screen(previous.screen);
                 }
                 _ => {}
             }
+            bridge::set_secure_window(matches!(
+                ui.get_screen(),
+                Screen::Login | Screen::Profiles
+            ));
         });
     }
     {
@@ -3674,6 +5409,205 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         });
     }
 
+    // Phase 3 title sections: every tile/link has a destination.
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_title_tile_selected(move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id = id.to_string();
+            if id.starts_with("actor:") || id.starts_with("company:")
+                || id.starts_with("network:")
+            {
+                open_actor_company(&ui, &state, &id, true);
+            } else if let Some(index) = id.strip_prefix("media:") {
+                if let Ok(index) = index.parse::<usize>() {
+                    open_viewer(&ui, &state, index);
+                }
+            } else if id.starts_with("provider:") {
+                let link = state.lock().unwrap().title_details.as_ref()
+                    .map(|d| d.provider_link.clone()).unwrap_or_default();
+                if link.starts_with("https://") {
+                    bridge::open_url(&link);
+                } else {
+                    state.lock().unwrap().details_note =
+                        "لا رابط متاح لهذا المزود في السعودية".into();
+                    publish_title_sections(&ui, &state);
+                }
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_title_link_selected(move |id| {
+            let url = {
+                let s = state.lock().unwrap();
+                let Some(details) = &s.title_details else { return };
+                if let Some(index) = id.strip_prefix("trailer:") {
+                    index.parse::<usize>().ok()
+                        .and_then(|i| details.trailers.get(i))
+                        .map(|t| t.url.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(url) = url {
+                bridge::open_url(&url);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_title_poster_open(move |key| {
+            if let Some(ui) = weak.upgrade() {
+                open_title(&ui, &state, &key);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_detail_poster_open(move |key| {
+            if let Some(ui) = weak.upgrade() {
+                open_title(&ui, &state, &key);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_detail_retry(move || {
+            if let Some(ui) = weak.upgrade() {
+                let key = state.lock().unwrap().detail_key.clone();
+                if !key.is_empty() {
+                    open_actor_company(&ui, &state, &key, false);
+                }
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_detail_link_selected(move || {
+            let link = state.lock().unwrap().detail_link_url.clone();
+            if link.starts_with("https://") {
+                bridge::open_url(&link);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_viewer_prev(move || {
+            if let Some(ui) = weak.upgrade() {
+                {
+                    let mut s = state.lock().unwrap();
+                    if !s.viewer_items.is_empty() {
+                        s.viewer_index = if s.viewer_index == 0 {
+                            s.viewer_items.len() - 1
+                        } else {
+                            s.viewer_index - 1
+                        };
+                    }
+                }
+                publish_viewer(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_viewer_next(move || {
+            if let Some(ui) = weak.upgrade() {
+                {
+                    let mut s = state.lock().unwrap();
+                    if !s.viewer_items.is_empty() {
+                        s.viewer_index = (s.viewer_index + 1) % s.viewer_items.len();
+                    }
+                }
+                publish_viewer(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_title_share(move || {
+            let text = {
+                let s = state.lock().unwrap();
+                let Some(title) = s.title_key.as_ref()
+                    .and_then(|k| s.titles.get(k)) else { return };
+                let mut text = title.name.clone();
+                if !title.year.is_empty() {
+                    text.push_str(&format!(" ({})", title.year));
+                }
+                if !title.overview.is_empty() {
+                    text.push_str("\n");
+                    text.push_str(&title.overview);
+                }
+                text.push_str("\n— عبر EMBER");
+                text
+            };
+            bridge::share_text(&text);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_title_library_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let in_library = {
+                let s = state.lock().unwrap();
+                s.title_key.as_ref()
+                    .and_then(|k| s.titles.get(k))
+                    .map(|t| t.in_library)
+                    .unwrap_or(false)
+            };
+            if in_library {
+                // Nuvio library is read-only in this phase: say so
+                // instead of pretending to remove it.
+                state.lock().unwrap().details_note =
+                    "هذا العمل في مكتبة حسابك — المزامنة للقراءة فقط حاليًا، فلا يُحذف من هنا".into();
+            } else {
+                update_title_local(&state, |local| {
+                    local.saved_local = !local.saved_local;
+                });
+            }
+            publish_title_sections(&ui, &state);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_title_note_edit(move || {
+            if let Some(ui) = weak.upgrade() {
+                request_text_edit(&ui, "title-note");
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_title_watched_toggle(move || {
+            if let Some(ui) = weak.upgrade() {
+                update_title_local(&state, |local| {
+                    local.watched_elsewhere = !local.watched_elsewhere;
+                });
+                publish_title_sections(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_title_rating_selected(move |rating| {
+            if let Some(ui) = weak.upgrade() {
+                update_title_local(&state, |local| {
+                    local.my_rating = rating.clamp(0, 5);
+                });
+                publish_title_sections(&ui, &state);
+            }
+        });
+    }
+
     // Settings.
     {
         let weak = ui.as_weak();
@@ -3708,82 +5642,31 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             ui.set_login_error(SharedString::default());
         });
     }
-    {
+    // Optional API keys (TMDB / MDBList / OMDb): same encrypted
+    // slots, masked display, validate-then-store, invalid deletes.
+    for slot in ["tmdb", "mdblist", "omdb"] {
         let weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_tmdb_save(move |key| {
+        let state_save = state.clone();
+        let save = move |key: SharedString| {
             let Some(ui) = weak.upgrade() else { return };
-            let key = key.trim().to_string();
-            if key.is_empty() {
-                ui.set_tmdb_state(TmdbState::Invalid);
-                return;
-            }
-            let generation = {
-                let mut s = state.lock().unwrap();
-                s.tmdb_generation += 1;
-                s.tmdb_generation
-            };
-            ui.set_tmdb_state(TmdbState::Checking);
-            ui.set_tmdb_input(SharedString::default());
-            let state = state.clone();
-            let weak = ui.as_weak();
-            std::thread::spawn(move || {
-                let secret = Secret::new(key);
-                let status = core::tmdb_validate(&secret);
-                let (ui_state, stored) = match status {
-                    TmdbKeyStatus::Valid => (TmdbState::Valid, true),
-                    TmdbKeyStatus::Unreachable => (TmdbState::Unreachable, true),
-                    TmdbKeyStatus::Invalid => (TmdbState::Invalid, false),
-                };
-                if state.lock().unwrap().tmdb_generation != generation {
-                    return; // removed/replaced while checking
-                }
-                if stored {
-                    bridge::secure_store_put("tmdb", secret.expose().as_bytes());
-                } else {
-                    // Invalid key must not leave a previous key stored.
-                    bridge::secure_store_delete("tmdb");
-                }
-                {
-                    let mut s = state.lock().unwrap();
-                    s.tmdb_status = ui_state;
-                    s.tmdb_masked = if stored { secret.masked_hint() } else { String::new() };
-                    s.prefs.tmdb_status = match ui_state {
-                        TmdbState::Valid => "valid".into(),
-                        TmdbState::Invalid => "invalid".into(),
-                        _ => "unreachable".into(),
-                    };
-                }
-                save_prefs(&state);
-                let state2 = state.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        refresh_settings(&ui, &state2);
-                    }
-                });
-            });
-        });
-    }
-    {
+            handle_key_save(&ui, &state_save, slot, key.to_string());
+        };
+        match slot {
+            "tmdb" => ui.on_tmdb_save(save),
+            "mdblist" => ui.on_mdblist_save(save),
+            _ => ui.on_omdb_save(save),
+        }
         let weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_tmdb_remove(move || {
-            if let Some(ui) = weak.upgrade() {
-                {
-                    let mut s = state.lock().unwrap();
-                    s.tmdb_generation += 1;
-                    s.tmdb_status = TmdbState::None;
-                    s.tmdb_masked.clear();
-                    s.prefs.tmdb_status.clear();
-                }
-                refresh_settings(&ui, &state);
-                let state = state.clone();
-                std::thread::spawn(move || {
-                    bridge::secure_store_delete("tmdb");
-                    save_prefs(&state);
-                });
-            }
-        });
+        let state_remove = state.clone();
+        let remove = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            handle_key_remove(&ui, &state_remove, slot);
+        };
+        match slot {
+            "tmdb" => ui.on_tmdb_remove(remove),
+            "mdblist" => ui.on_mdblist_remove(remove),
+            _ => ui.on_omdb_remove(remove),
+        }
     }
     {
         let weak = ui.as_weak();

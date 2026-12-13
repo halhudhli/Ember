@@ -85,6 +85,7 @@ object Bridge {
         headersJson: String,
         fallbacksJson: String,
         startSecs: Double,
+        identityJson: String,
     ) {
         activity()?.runOnUiThread {
             activity()?.startActivity(
@@ -95,14 +96,47 @@ object Bridge {
                     putExtra("headers_json", headersJson)
                     putExtra("fallbacks_json", fallbacksJson)
                     putExtra("start_secs", startSecs)
+                    // Playback identity (profile/kind/id/episode):
+                    // per-series memory + local progress in :bench.
+                    putExtra("identity_json", identityJson)
                 },
             )
+        }
+    }
+
+    /** Open https link externally (trailer/provider/homepage).
+     *  Only https is honoured; anything else is dropped. */
+    @JvmStatic
+    fun openUrl(url: String) {
+        val uri = try { android.net.Uri.parse(url) } catch (_: Exception) { return }
+        if (uri.scheme != "https" || uri.host.isNullOrEmpty()) return
+        activity()?.runOnUiThread {
+            try {
+                activity()?.startActivity(
+                    Intent(Intent.ACTION_VIEW, uri)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (_: Exception) {
+                Bridge.nativeStatus("لا تطبيق متاح لفتح هذا الرابط")
+            }
         }
     }
 
     @JvmStatic fun cycleSpeed() { PlayerController.cycleSpeed() }
     @JvmStatic fun cycleAudio() { PlayerController.cycleAudio() }
     @JvmStatic fun cycleSubtitleTrack() { PlayerController.cycleSubtitleTrack() }
+    @JvmStatic fun selectTrack(id: String) { PlayerController.selectTrack(id) }
+    @JvmStatic fun setSpeed(speed: Double) { PlayerController.setSpeed(speed) }
+    @JvmStatic fun adjustSubtitleOffset(delta: Double) {
+        PlayerController.adjustSubtitleOffset(delta)
+    }
+    @JvmStatic fun enterPip() {
+        activity()?.runOnUiThread { activity()?.enterPipMode() }
+    }
+    @JvmStatic fun replay() { PlayerController.replay() }
+    @JvmStatic fun closePlayer() {
+        activity()?.runOnUiThread { activity()?.finish() }
+    }
 
     @JvmStatic
     fun openDiagnostics() {
@@ -156,9 +190,9 @@ object Bridge {
     fun versionName(): String = try {
         appContext?.packageManager
             ?.getPackageInfo(appContext!!.packageName, 0)?.versionName
-            ?: "0.3.0-phase2"
+            ?: "0.4.1-phase3"
     } catch (_: Exception) {
-        "0.3.0-phase2"
+        "0.4.1-phase3"
     }
 
     // SecureStore: called from Rust worker threads only.
@@ -223,4 +257,23 @@ object Bridge {
 
     @JvmStatic
     external fun nativeTextResult(fieldId: String, value: String, accepted: Boolean)
+
+    @JvmStatic
+    external fun nativeEmbeddedSubtitle(text: String)
+
+    @JvmStatic
+    external fun nativeSubtitleMode(mode: String, offset: Double)
+
+    @JvmStatic
+    external fun nativeTrackList(json: String)
+
+    @JvmStatic
+    external fun nativeChapterList(json: String)
+
+    @JvmStatic
+    external fun nativePlayerChrome(
+        streamMode: Boolean,
+        pipMode: Boolean,
+        finished: Boolean,
+    )
 }

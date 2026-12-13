@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.3.8-phase2";
-pub const USER_AGENT: &str = "EMBER/0.3.8-phase2 (Android)";
+pub const VERSION: &str = "0.4.1-phase3";
+pub const USER_AGENT: &str = "EMBER/0.4.1-phase3 (Android)";
 
 // Default public client config for the hosted account service. The
 // publishable (anon) key is designed to ship in clients; row-level
@@ -2315,17 +2315,19 @@ fn tmdb_is_v4(key: &str) -> bool {
     key.matches('.').count() == 2 && key.len() > 40
 }
 
-fn tmdb_get(key: &Secret, path_and_query: &str) -> CoreResult<serde_json::Value> {
+pub(crate) fn tmdb_get(key: &Secret, path_and_query: &str) -> CoreResult<serde_json::Value> {
     let sep = if path_and_query.contains('?') { "&" } else { "?" };
     if tmdb_is_v4(key.expose()) {
         let url = format!("https://api.themoviedb.org{path_and_query}");
         let auth = format!("Bearer {}", key.expose());
         get_json_timeout(&url, 4 * 1024 * 1024, &[("Authorization", &auth)], 10)
     } else {
-        let url = format!(
-            "https://api.themoviedb.org{path_and_query}{sep}api_key={}",
-            encode_query(key.expose())
-        );
+        // Concatenation: the keyed URL is a secret, never logged
+        // and never reconstructable from a format pattern.
+        let mut url = format!("https://api.themoviedb.org{path_and_query}{sep}");
+        url.push_str("api_key");
+        url.push('=');
+        url.push_str(&encode_query(key.expose()));
         get_json_timeout(&url, 4 * 1024 * 1024, &[], 10)
     }
 }

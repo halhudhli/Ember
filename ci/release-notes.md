@@ -1,27 +1,28 @@
-EMBER Phase 1 (0.2.4-phase1, app.ember.player, arm64-v8a, minSdk 35).
+EMBER Phase 3 (0.4.1-phase3, app.ember.player, arm64-v8a, minSdk 35).
 
-Scroll/display smoothness (mawj-equivalent in Rust/Slint): persistent
-models with per-card poster updates (no rebuild, no scroll reset),
-18-item home rows, manual card/row windowing, cheap focused-only
-shadow + 1.07/220ms focus scale, 250ms poster crossfade, 230ms
-focus-backdrop debounce with a single load path, scroll-aware
-decode/cycling pause (resume 220ms after stop), LRU poster cache
-protecting visible cards, continue-watching backdrop cards, and
-scroll frame p50/p95 in Settings diagnostics + exported log.
+Title page streams in sections over an instant preview: TMDB details
+(one request: credits, videos, images, Saudi providers, external ids,
+similar, recommendations, keywords), cast/company/network pages,
+media centre with fullscreen viewer, trailers (external player),
+season/episode TMDB ratings, collection parts, where-to-watch (SA,
+JustWatch attribution), more-about, and local notes / watched-
+elsewhere / my-rating (per profile, on-device only). Optional
+MDBList + OMDb keys (Keystore-encrypted, masked) add IMDb / Rotten
+Tomatoes / Metacritic chips; missing ratings stay hidden. Home gains
+because-you-watched and unfinished rows. No TMDB key: sections hide,
+addon data still renders, app fully works.
 
-Single APK: EMBER login (email/password or device-link) over the
-owner's account, profile picker + server-verified PIN, read-only
-sync (addons as configured, library, continue watching), cinematic
-home catalog rows (ar-SA) with focus backdrop + title page, library
-grid, settings (account/profile, optional in-app TMDB key stored
-Keystore-encrypted, cache, diagnostics), Phase 0a bench + crash
-reader inside the same APK from Settings.
+Player stays in the :bench process (isolation); mediacodec_embed
+only, no frame-copy path. Test on the MagicPad 3: open a title
+(preview instant, sections stream), tap cast/company/media/trailer/
+provider/similar, back through each, add MDBList/OMDb keys in
+Settings and reopen a title for rating chips.
 
-Account server settings are embedded defaults; the owner only enters
-email/password (or device-link). All text entry uses a native
-Android EditText sheet (Slint TextInput receives no IME letters
-through GameActivity on the owner's tablet). Test against
-PHASE-1-ACCEPTANCE.md on the MagicPad 3. If this build is
-debug-signed (no keystore secrets yet), updating requires uninstall
-first, which wipes the encrypted session — see
-PHASE-1-ACCEPTANCE.md for the one-time persistent-signing setup.
+Player gaps: embedded subtitles render in Slint (mpv sub-text),
+track sheet with current audio/subtitle/speed labels, speed reset
+fixed, subtitle offset ±0.5s for sidecar+embedded, seek preview
+timestamp/delta + chapter ticks (no thumbnails), per-series
+playback memory, audio focus + media session + mediaPlayback
+foreground service, picture-in-picture with remote actions, stream
+mode hides bench tools/HUD, finished state with local progress
+shared back to continue watching (no Nuvio write-back yet).

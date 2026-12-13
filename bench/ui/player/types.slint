@@ -2,7 +2,7 @@
 // Rust owns all data; Slint only renders. Ids are opaque strings chosen by
 // Rust (addon id + item id); Slint never parses them.
 
-export enum Screen { login, profiles, home, title, library, settings }
+export enum Screen { login, profiles, home, title, library, settings, actor, company, viewer }
 export enum LoadState { ready, loading, empty, error }
 export enum LoginMode { password, device-code }
 export enum RowKind { catalog, continue-watching, library }
@@ -55,6 +55,10 @@ export struct TitleMeta {
     in-library: bool,
     progress: float,         // -1 = not started
     progress-label: string,
+    // Phase 3: pre-joined by Rust, "" hides the line/chip row.
+    ratings-line: string,    // IMDb/RT/Metacritic/TMDB chips, joined
+    extra-line: string,      // status • languages • budget/revenue …
+    time-left-line: string,  // "تبقّى …" / episode countdown text
 }
 
 export struct EpisodeItem {
@@ -66,12 +70,35 @@ export struct EpisodeItem {
     still: image,
     has-still: bool,
     progress: float,         // -1 = unwatched
+    rating-label: string,    // TMDB episode rating, "" hides it
+    filler-label: string,    // only when a real filler source says so
 }
 
 export struct SeasonGroup {
     id: string,
     title: string,           // "الموسم الأول"
+    rating-label: string,    // season TMDB rating, "" hides it
     episodes: [EpisodeItem],
+}
+
+// Phase 3 generic tiles: cast, companies/networks, media thumbnails,
+// providers. `id` is opaque ("actor:9", "company:7", "media:3",
+// "provider:8"); Rust routes the tap. No dead tiles: every tile
+// Rust publishes has a working destination.
+export struct TileItem {
+    id: string,
+    title: string,
+    subtitle: string,
+    image: image,
+    has-image: bool,
+    wide: bool,
+}
+
+// Trailers / external links row.
+export struct LinkItem {
+    id: string,
+    label: string,
+    detail: string,
 }
 
 export struct SourceItem {

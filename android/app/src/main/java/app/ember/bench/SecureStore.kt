@@ -20,7 +20,7 @@ import javax.crypto.spec.GCMParameterSpec
  * :player process via Bridge; plaintext is wiped after use.
  *
  * Slots: "server" (Nuvio server config), "session" (tokens),
- * "tmdb" (owner-entered TMDB key), "prefs" (non-secret prefs kept
+ * "tmdb"/"mdblist"/"omdb" (owner-entered API keys), "prefs" (kept
  * here for one storage path). Passwords and PINs are never stored.
  *
  * Failure (missing key/file, bad tag, invalidated key) returns
@@ -37,7 +37,7 @@ object SecureStore {
     private fun dir(context: Context): File =
         File(context.noBackupFilesDir, "secrets").apply { mkdirs() }
 
-    private val allowedSlots = setOf("server", "session", "tmdb", "prefs")
+    private val allowedSlots = setOf("server", "session", "tmdb", "prefs", "mdblist", "omdb")
 
     private fun file(context: Context, slot: String): File {
         require(slot in allowedSlots) { "unknown slot" }

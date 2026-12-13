@@ -4,7 +4,7 @@ import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import {
     CatalogRow, PosterItem, TitleMeta, SeasonGroup, LoadState, TmdbState, SourceItem,
-    RowKind
+    RowKind, TileItem, LinkItem
 } from "types.slint";
 import {
     SmokePanel, EmberButton, EmberField, Icon, Chip, PosterCard,
@@ -242,6 +242,99 @@ export component HomeScreen inherits Rectangle {
     }
 }
 
+// Phase 3 functional sections. Every tile/row Rust publishes has a
+// working destination; empty sections simply do not render (no dead
+// buttons, no placeholder zeroes). Order: hero, actions, info,
+// sources, overview, companies, cast, media, trailers, seasons,
+// collection, similar, recommendations, providers, more-about,
+// personal notes/rating.
+component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: 26px;
+    font-weight: 700;
+    horizontal-alignment: right;
+}
+
+component TileRowSection inherits VerticalLayout {
+    in property <string> title;
+    in property <[TileItem]> items;
+    callback tile-selected(string);
+    spacing: 12px;
+    SectionTitle { text: root.title; }
+    Flickable {
+        height: 232px;
+        content-width: root.items.length * 176px + 16px;
+        HorizontalLayout {
+            spacing: 16px;
+            padding-left: 4px;
+            padding-right: 4px;
+            for item in root.items: VerticalLayout {
+                width: item.wide ? 252px : 160px;
+                spacing: 8px;
+                Rectangle {
+                    height: item.wide ? 142px : 160px;
+                    border-radius: 14px;
+                    background: Theme.smoke-strong;
+                    border-color: Theme.hairline;
+                    border-width: 1px;
+                    clip: true;
+                    if item.has-image: Image {
+                        width: parent.width; height: parent.height;
+                        source: item.image;
+                        image-fit: item.wide ? cover : contain;
+                    }
+                    if !item.has-image: Text {
+                        text: item.title;
+                        color: Theme.text-dim;
+                        font-size: 17px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    TouchArea { clicked => { root.tile-selected(item.id); } }
+                }
+                Text {
+                    text: item.title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+                if item.subtitle != "": Text {
+                    text: item.subtitle;
+                    color: Theme.text-faint;
+                    font-size: 14px;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+component PosterRowSection inherits VerticalLayout {
+    in property <string> title;
+    in property <[PosterItem]> items;
+    callback poster-open(string);
+    spacing: 12px;
+    SectionTitle { text: root.title; }
+    Flickable {
+        height: Theme.poster-h + 64px;
+        content-width: root.items.length * (Theme.poster-w + 16px) + 16px;
+        HorizontalLayout {
+            spacing: 16px;
+            padding-left: 4px;
+            padding-right: 4px;
+            for item in root.items: PosterCard {
+                item: item;
+                tapped => { root.poster-open(item.id); }
+            }
+        }
+    }
+}
+
 export component TitleScreen inherits Rectangle {
     in property <TitleMeta> meta;
     in property <[SeasonGroup]> seasons;
@@ -249,17 +342,35 @@ export component TitleScreen inherits Rectangle {
     in property <[SourceItem]> sources;
     in property <LoadState> sources-state: LoadState.loading;
     in property <string> sources-note;
+    in property <[TileItem]> cast;
+    in property <[TileItem]> companies;
+    in property <[TileItem]> media;
+    in property <[TileItem]> providers;
+    in property <[LinkItem]> trailers;
+    in property <[PosterItem]> collection;
+    in property <string> collection-title;
+    in property <[PosterItem]> similar;
+    in property <[PosterItem]> recommended;
+    in property <string> details-note;
+    in property <string> more-line;
+    in property <string> note-text;
+    in property <bool> watched-elsewhere: false;
+    in property <int> my-rating: 0;
+    in property <string> library-label;
     callback back();
     callback retry();
     callback play-best();
     callback source-selected(string);
     callback episode-selected(string);
+    callback tile-selected(string);
+    callback link-selected(string);
+    callback poster-open(string);
+    callback share-title();
+    callback library-toggle();
+    callback note-edit();
+    callback watched-toggle();
+    callback rating-selected(int);
 
-    if root.state == LoadState.loading: StateView {
-        width: parent.width; height: parent.height;
-        state: LoadState.loading;
-        title: Strings.state-loading;
-    }
     if root.state == LoadState.error: StateView {
         width: parent.width; height: parent.height;
         state: LoadState.error;
@@ -267,7 +378,6 @@ export component TitleScreen inherits Rectangle {
         body: Strings.state-error-body;
         retry => { root.retry(); }
     }
-
     if root.state == LoadState.empty: StateView {
         width: parent.width; height: parent.height;
         state: LoadState.empty;
@@ -276,14 +386,15 @@ export component TitleScreen inherits Rectangle {
         retry => { root.retry(); }
     }
 
-    if root.state == LoadState.ready: Flickable {
+    // Preview renders instantly (ready); sections stream in below.
+    if root.state == LoadState.ready || root.state == LoadState.loading: Flickable {
         width: parent.width; height: parent.height;
         content-height: page-layout.preferred-height;
         page-layout := VerticalLayout {
             padding: Theme.page-pad;
             spacing: 22px;
 
-            Rectangle { height: parent.width * 16%; } // artwork breathing room
+            Rectangle { height: parent.width * 16%; }
 
             if root.meta.has-logo: HorizontalLayout {
                 alignment: end;
@@ -316,22 +427,40 @@ export component TitleScreen inherits Rectangle {
                     tint: Theme.success;
                 }
                 if root.meta.genres-line != "": Chip { label: root.meta.genres-line; }
-                if root.meta.rating-line != "": Chip {
+                if root.meta.ratings-line != "": Chip {
+                    label: root.meta.ratings-line;
+                    tint: Theme.accent;
+                }
+                if root.meta.rating-line != "" && root.meta.ratings-line == "": Chip {
                     label: root.meta.rating-line;
                     tint: Theme.accent;
                 }
                 if root.meta.meta-line != "": Chip { label: root.meta.meta-line; }
             }
+            if root.meta.time-left-line != "": Text {
+                text: root.meta.time-left-line;
+                color: Theme.accent;
+                font-size: 16px;
+                horizontal-alignment: right;
+            }
+            if root.meta.extra-line != "": Text {
+                text: root.meta.extra-line;
+                color: Theme.text-dim;
+                font-size: 15.5px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+            }
+
             HorizontalLayout {
                 alignment: end;
                 spacing: 14px;
-                Text {
-                    text: root.sources-state == LoadState.loading
-                        ? "جارٍ جلب المصادر من إضافاتك…"
-                        : root.sources-note;
-                    color: Theme.text-faint;
-                    font-size: 15px;
-                    vertical-alignment: center;
+                EmberButton {
+                    label: "مشاركة";
+                    clicked => { root.share-title(); }
+                }
+                EmberButton {
+                    label: root.library-label;
+                    clicked => { root.library-toggle(); }
                 }
                 EmberButton {
                     label: "▶ تشغيل الأفضل";
@@ -339,6 +468,22 @@ export component TitleScreen inherits Rectangle {
                     enabled: root.sources-state == LoadState.ready;
                     clicked => { root.play-best(); }
                 }
+            }
+            Text {
+                text: root.sources-state == LoadState.loading
+                    ? "جارٍ جلب المصادر من إضافاتك…"
+                    : root.sources-note;
+                color: Theme.text-faint;
+                font-size: 15px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+            }
+            if root.details-note != "": Text {
+                text: root.details-note;
+                color: Theme.text-faint;
+                font-size: 14.5px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
             }
             if root.meta.progress >= 0: SmokePanel {
                 height: 64px;
@@ -366,13 +511,7 @@ export component TitleScreen inherits Rectangle {
                 }
             }
 
-            if root.sources.length > 0: Text {
-                text: "المصادر";
-                color: Theme.text;
-                font-size: 26px;
-                font-weight: 700;
-                horizontal-alignment: right;
-            }
+            if root.sources.length > 0: SectionTitle { text: "المصادر"; }
             for source in root.sources: SmokePanel {
                 height: 92px;
                 HorizontalLayout {
@@ -433,21 +572,58 @@ export component TitleScreen inherits Rectangle {
                 }
             }
 
-            if root.seasons.length > 0: Text {
-                text: Strings.title-episodes;
-                color: Theme.text;
-                font-size: 26px;
-                font-weight: 700;
-                horizontal-alignment: right;
+            if root.companies.length > 0: TileRowSection {
+                title: "شركات الإنتاج والشبكات";
+                items: root.companies;
+                tile-selected(id) => { root.tile-selected(id); }
             }
+            if root.cast.length > 0: TileRowSection {
+                title: "طاقم العمل";
+                items: root.cast;
+                tile-selected(id) => { root.tile-selected(id); }
+            }
+            if root.media.length > 0: TileRowSection {
+                title: "الوسائط — خلفيات وملصقات وشعارات";
+                items: root.media;
+                tile-selected(id) => { root.tile-selected(id); }
+            }
+            if root.trailers.length > 0: SectionTitle { text: "المقاطع الدعائية"; }
+            for trailer in root.trailers: SmokePanel {
+                height: 72px;
+                HorizontalLayout {
+                    padding: 16px;
+                    spacing: 14px;
+                    Chip { label: trailer.detail; tint: Theme.accent; }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: trailer.label;
+                        color: Theme.text;
+                        font-size: 17px;
+                        font-weight: 600;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                TouchArea { clicked => { root.link-selected(trailer.id); } }
+            }
+
+            if root.seasons.length > 0: SectionTitle { text: Strings.title-episodes; }
             for season in root.seasons: VerticalLayout {
                 spacing: 12px;
-                Text {
-                    text: season.title;
-                    color: Theme.accent;
-                    font-size: 20px;
-                    font-weight: 700;
-                    horizontal-alignment: right;
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: end;
+                    if season.rating-label != "": Chip {
+                        label: season.rating-label;
+                        tint: Theme.accent;
+                    }
+                    Text {
+                        text: season.title;
+                        color: Theme.accent;
+                        font-size: 20px;
+                        font-weight: 700;
+                    }
                 }
                 for episode in season.episodes: SmokePanel {
                     height: 118px;
@@ -467,11 +643,23 @@ export component TitleScreen inherits Rectangle {
                                 horizontal-alignment: right;
                                 overflow: elide;
                             }
-                            if episode.meta-line != "": Text {
-                                text: episode.meta-line;
-                                color: Theme.text-faint;
-                                font-size: 14px;
-                                horizontal-alignment: right;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+                                if episode.filler-label != "": Chip {
+                                    label: episode.filler-label;
+                                    tint: Theme.danger;
+                                }
+                                if episode.rating-label != "": Chip {
+                                    label: episode.rating-label;
+                                    tint: Theme.accent;
+                                }
+                                if episode.meta-line != "": Text {
+                                    text: episode.meta-line;
+                                    color: Theme.text-faint;
+                                    font-size: 14px;
+                                    vertical-alignment: center;
+                                }
                             }
                             if episode.overview != "": Rectangle {
                                 height: 44px;
@@ -512,6 +700,121 @@ export component TitleScreen inherits Rectangle {
                     }
                 }
             }
+
+            if root.collection.length > 0: PosterRowSection {
+                title: root.collection-title != ""
+                    ? root.collection-title : "أجزاء السلسلة";
+                items: root.collection;
+                poster-open(id) => { root.poster-open(id); }
+            }
+            if root.similar.length > 0: PosterRowSection {
+                title: "أعمال مشابهة";
+                items: root.similar;
+                poster-open(id) => { root.poster-open(id); }
+            }
+            if root.recommended.length > 0: PosterRowSection {
+                title: "قد يعجبك أيضًا";
+                items: root.recommended;
+                poster-open(id) => { root.poster-open(id); }
+            }
+
+            if root.providers.length > 0: TileRowSection {
+                title: "أين تشاهد في السعودية؟";
+                items: root.providers;
+                tile-selected(id) => { root.tile-selected(id); }
+            }
+            if root.providers.length > 0: Text {
+                text: "بيانات التوفر من JustWatch عبر TMDB — النقر يفتح صفحة العمل لدى المزود.";
+                color: Theme.text-faint;
+                font-size: 13.5px;
+                horizontal-alignment: right;
+            }
+
+            if root.more-line != "": SmokePanel {
+                height: more-layout.preferred-height;
+                more-layout := VerticalLayout {
+                    padding: 22px;
+                    spacing: 10px;
+                    Text {
+                        text: "المزيد عن العمل";
+                        color: Theme.text;
+                        font-size: 21px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: root.more-line;
+                        color: Theme.text-dim;
+                        font-size: 16px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            SmokePanel {
+                height: personal-layout.preferred-height;
+                personal-layout := VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+                    Text {
+                        text: "ملاحظاتي وتقييمي (محلي على هذا الجهاز)";
+                        color: Theme.text;
+                        font-size: 21px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                    if root.note-text != "": Text {
+                        text: root.note-text;
+                        color: Theme.text-dim;
+                        font-size: 16px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 14px;
+                        alignment: end;
+                        EmberButton {
+                            label: root.watched-elsewhere
+                                ? "شاهدته في مكان آخر ✓" : "شاهدته في مكان آخر";
+                            clicked => { root.watched-toggle(); }
+                        }
+                        EmberButton {
+                            label: root.note-text != "" ? "تعديل الملاحظة" : "إضافة ملاحظة";
+                            clicked => { root.note-edit(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        EmberButton {
+                            label: "مسح تقييمي";
+                            enabled: root.my-rating > 0;
+                            clicked => { root.rating-selected(0); }
+                        }
+                        for star in [5, 4, 3, 2, 1]: Rectangle {
+                            width: 52px; height: 52px;
+                            border-radius: 12px;
+                            background: star <= root.my-rating
+                                ? #f5a62333 : #ffffff14;
+                            Text {
+                                text: star <= root.my-rating ? "★" : "☆";
+                                color: Theme.accent;
+                                font-size: 28px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea { clicked => { root.rating-selected(star); } }
+                        }
+                        Text {
+                            text: "تقييمي:";
+                            color: Theme.text-dim;
+                            font-size: 16px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -528,6 +831,192 @@ export component TitleScreen inherits Rectangle {
             tint: Theme.text;
         }
         TouchArea { clicked => { root.back(); } }
+    }
+}
+
+// Actor / company page: header + known-for / catalogue poster grid.
+export component DetailScreen inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> overview;
+    in property <image> image;
+    in property <bool> has-image: false;
+    in property <[PosterItem]> items;
+    in property <LoadState> state: LoadState.loading;
+    in property <string> link-label;
+    callback back();
+    callback retry();
+    callback poster-open(string);
+    callback link-selected();
+
+    if root.state == LoadState.error: StateView {
+        width: parent.width; height: parent.height;
+        state: LoadState.error;
+        title: Strings.state-error-title;
+        body: Strings.state-error-body;
+        retry => { root.retry(); }
+    }
+    if root.state != LoadState.error: Flickable {
+        width: parent.width; height: parent.height;
+        content-height: page-layout.preferred-height;
+        page-layout := VerticalLayout {
+            padding: Theme.page-pad;
+            spacing: 20px;
+            Rectangle { height: 56px; }
+            HorizontalLayout {
+                spacing: 24px;
+                alignment: end;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+                    alignment: center;
+                    Text {
+                        text: root.title;
+                        color: Theme.text;
+                        font-size: 42px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                    if root.subtitle != "": Text {
+                        text: root.subtitle;
+                        color: Theme.accent;
+                        font-size: 17px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                    if root.link-label != "": HorizontalLayout {
+                        alignment: end;
+                        EmberButton {
+                            label: root.link-label;
+                            clicked => { root.link-selected(); }
+                        }
+                    }
+                }
+                Rectangle {
+                    width: 190px; height: 250px;
+                    border-radius: 16px;
+                    background: Theme.smoke-strong;
+                    clip: true;
+                    if root.has-image: Image {
+                        width: parent.width; height: parent.height;
+                        source: root.image;
+                        image-fit: contain;
+                    }
+                    if !root.has-image: Text {
+                        text: root.title;
+                        color: Theme.text-dim;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if root.state == LoadState.loading: Text {
+                text: "جارٍ التحميل…";
+                color: Theme.text-dim;
+                font-size: 17px;
+                horizontal-alignment: right;
+            }
+            if root.overview != "": SmokePanel {
+                height: bio-layout.preferred-height;
+                bio-layout := VerticalLayout {
+                    padding: 22px;
+                    spacing: 10px;
+                    Text {
+                        text: "نبذة";
+                        color: Theme.text;
+                        font-size: 21px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: root.overview;
+                        color: Theme.text-dim;
+                        font-size: 16.5px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if root.items.length > 0: SectionTitle { text: "الأعمال"; }
+            // Functional wrapping grid (fixed columns by width).
+            detail-flick := Rectangle {
+                property <int> cols: max(2, floor(
+                    (self.width + 16px) / (Theme.poster-w + 16px)));
+                property <int> rows-count: ceil(root.items.length / self.cols);
+                height: self.rows-count * (Theme.poster-h + 68px);
+                for item[idx] in root.items: Rectangle {
+                    x: parent.width - (mod(idx, parent.cols) + 1) * Theme.poster-w
+                        - mod(idx, parent.cols) * 16px;
+                    y: floor(idx / parent.cols) * (Theme.poster-h + 68px);
+                    width: Theme.poster-w;
+                    height: Theme.poster-h + 52px;
+                    PosterCard {
+                        item: item;
+                        tapped => { root.poster-open(item.id); }
+                    }
+                }
+            }
+        }
+    }
+    SmokePanel {
+        x: parent.width - 92px;
+        y: 40px;
+        width: 52px; height: 52px;
+        border-radius: 26px;
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            name: "back";
+            tint: Theme.text;
+        }
+        TouchArea { clicked => { root.back(); } }
+    }
+}
+
+// Fullscreen media viewer (backdrop/poster/logo thumbnails open here).
+export component ViewerScreen inherits Rectangle {
+    in property <image> image;
+    in property <bool> has-image: false;
+    in property <string> caption;
+    in property <string> index-label;
+    callback back();
+    callback prev();
+    callback next();
+
+    Rectangle {
+        width: parent.width; height: parent.height;
+        background: #050506;
+        if root.has-image: Image {
+            width: parent.width; height: parent.height;
+            source: root.image;
+            image-fit: contain;
+        }
+        if !root.has-image: Text {
+            text: "جارٍ تحميل الصورة…";
+            color: Theme.text-dim;
+            font-size: 20px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        HorizontalLayout {
+            y: parent.height - 96px;
+            x: Theme.page-pad;
+            width: parent.width - Theme.page-pad * 2;
+            spacing: 14px;
+            alignment: center;
+            EmberButton { label: "السابق"; clicked => { root.prev(); } }
+            EmberButton { label: "رجوع"; clicked => { root.back(); } }
+            EmberButton { label: "التالي"; primary: true; clicked => { root.next(); } }
+            Text {
+                text: root.caption + "  " + root.index-label;
+                color: Theme.text;
+                font-size: 16px;
+                vertical-alignment: center;
+            }
+        }
     }
 }
 
@@ -657,6 +1146,73 @@ component SettingsSection inherits SmokePanel {
     }
 }
 
+component ApiKeySection inherits SettingsSection {
+    in property <string> hint;
+    in property <string> field-id;
+    in property <TmdbState> key-state: TmdbState.none;
+    in property <string> masked;
+    in-out property <string> input;
+    callback save(string);
+    callback remove();
+    callback text-edit-requested(string);
+    Text {
+        text: root.hint;
+        color: Theme.text-dim;
+        font-size: 15.5px;
+        horizontal-alignment: right;
+        wrap: word-wrap;
+    }
+    if root.key-state == TmdbState.valid
+        || root.key-state == TmdbState.unreachable: HorizontalLayout {
+        spacing: 14px;
+        alignment: end;
+        EmberButton {
+            label: Strings.settings-tmdb-remove;
+            clicked => { root.remove(); }
+        }
+        Chip { label: root.masked; }
+    }
+    if root.key-state == TmdbState.none
+        || root.key-state == TmdbState.invalid
+        || root.key-state == TmdbState.checking: HorizontalLayout {
+        spacing: 14px;
+        EmberButton {
+            label: root.key-state == TmdbState.checking
+                ? Strings.settings-tmdb-checking
+                : Strings.settings-tmdb-save;
+            primary: true;
+            busy: root.key-state == TmdbState.checking;
+            y: 30px;
+            clicked => { root.save(root.input); }
+        }
+        EmberField {
+            field-id: root.field-id;
+            ltr: true;
+            enabled: root.key-state != TmdbState.checking;
+            edit-requested(id) => { root.text-edit-requested(id); }
+            horizontal-stretch: 1;
+            label: root.title;
+            placeholder: Strings.settings-tmdb-placeholder;
+            password: true;
+            invalid: root.key-state == TmdbState.invalid;
+            value <=> root.input;
+        }
+    }
+    Text {
+        text: root.key-state == TmdbState.valid ? Strings.settings-tmdb-valid
+            : root.key-state == TmdbState.invalid ? Strings.settings-tmdb-invalid
+            : root.key-state == TmdbState.unreachable ? Strings.settings-tmdb-unreachable
+            : root.key-state == TmdbState.checking ? Strings.settings-tmdb-checking
+            : "لا يوجد مفتاح — تُخفى تقييماته فقط، ويعمل التطبيق كاملًا";
+        color: root.key-state == TmdbState.valid ? Theme.success
+            : root.key-state == TmdbState.invalid ? Theme.danger
+            : Theme.text-faint;
+        font-size: 15px;
+        horizontal-alignment: right;
+        wrap: word-wrap;
+    }
+}
+
 export component SettingsScreen inherits Rectangle {
     in property <string> profile-name;
     in property <string> sync-status;       // "آخر مزامنة: قبل ٥ دقائق"
@@ -669,10 +1225,20 @@ export component SettingsScreen inherits Rectangle {
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;       // "••••a1b2" — full key never returns to UI
     in-out property <string> tmdb-input;
+    in property <TmdbState> mdblist-state: TmdbState.none;
+    in property <string> mdblist-masked;
+    in-out property <string> mdblist-input;
+    in property <TmdbState> omdb-state: TmdbState.none;
+    in property <string> omdb-masked;
+    in-out property <string> omdb-input;
     callback switch-profile();
     callback sign-out();
     callback tmdb-save(string);
     callback tmdb-remove();
+    callback mdblist-save(string);
+    callback mdblist-remove();
+    callback omdb-save(string);
+    callback omdb-remove();
     callback clear-cache();
     callback export-log();
     callback share-perf();
@@ -803,6 +1369,29 @@ export component SettingsScreen inherits Rectangle {
                     horizontal-alignment: right;
                     wrap: word-wrap;
                 }
+            }
+
+            ApiKeySection {
+                title: "مفتاح MDBList (اختياري)";
+                hint: "لتقييمات IMDb وRotten Tomatoes وMetacritic في صفحة العمل. يُحفظ مشفرًا على الجهاز ولا يُعرض كاملًا أبدًا";
+                field-id: "mdblist-key";
+                key-state: root.mdblist-state;
+                masked: root.mdblist-masked;
+                input <=> root.mdblist-input;
+                save(k) => { root.mdblist-save(k); }
+                remove => { root.mdblist-remove(); }
+                text-edit-requested(id) => { root.text-edit-requested(id); }
+            }
+            ApiKeySection {
+                title: "مفتاح OMDb (اختياري)";
+                hint: "مصدر احتياطي للتقييمات نفسها عند غياب MDBList أو نقص بياناته. يُحفظ مشفرًا على الجهاز";
+                field-id: "omdb-key";
+                key-state: root.omdb-state;
+                masked: root.omdb-masked;
+                input <=> root.omdb-input;
+                save(k) => { root.omdb-save(k); }
+                remove => { root.omdb-remove(); }
+                text-edit-requested(id) => { root.text-edit-requested(id); }
             }
 
             SettingsSection {

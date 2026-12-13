@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:name=".EmberApplication"
@@ -55,6 +58,8 @@
             android:name=".BenchGameActivity"
             android:exported="false"
             android:process=":bench"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale|locale|layoutDirection|keyboard|navigation|colorMode"
             android:launchMode="singleTop"
             android:enableOnBackInvokedCallback="false"
@@ -67,6 +72,13 @@
             android:name=".CrashActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar" />
+        <!-- Media playback foreground service (:bench, same process
+             as the player; isolation from the shell preserved). -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="false"
+            android:process=":bench"
+            android:foregroundServiceType="mediaPlayback" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="app.ember.player.fileprovider"

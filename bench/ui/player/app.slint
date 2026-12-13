@@ -6,16 +6,16 @@ import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import {
     Screen, LoadState, LoginMode, CatalogRow, PosterItem, ProfileItem,
-    TitleMeta, SeasonGroup, TmdbState, SourceItem
+    TitleMeta, SeasonGroup, TmdbState, SourceItem, TileItem, LinkItem
 } from "types.slint";
 import { SmokePanel, Icon, Chrome } from "components.slint";
 import { LoginScreen, ProfilesScreen, PinPad } from "screens-auth.slint";
 import {
-    HomeScreen, TitleScreen, LibraryScreen, SettingsScreen
+    HomeScreen, TitleScreen, LibraryScreen, SettingsScreen, DetailScreen, ViewerScreen
 } from "screens-main.slint";
 
 export { Screen, LoadState, LoginMode, RowKind, TmdbState } from "types.slint";
-export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem } from "types.slint";
+export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem, TileItem, LinkItem } from "types.slint";
 export { Theme } from "theme.slint";
 export { Strings } from "strings.slint";
 export { Chrome } from "components.slint";
@@ -143,10 +143,54 @@ export component PlayerWindow inherits Window {
     in property <[SourceItem]> title-sources;
     in property <LoadState> sources-state: LoadState.loading;
     in property <string> sources-note;
+    in property <[TileItem]> title-cast;
+    in property <[TileItem]> title-companies;
+    in property <[TileItem]> title-media;
+    in property <[TileItem]> title-providers;
+    in property <[LinkItem]> title-trailers;
+    in property <[PosterItem]> title-collection;
+    in property <string> title-collection-title;
+    in property <[PosterItem]> title-similar;
+    in property <[PosterItem]> title-recommended;
+    in property <string> title-details-note;
+    in property <string> title-more-line;
+    in property <string> title-note-text;
+    in property <bool> title-watched-elsewhere: false;
+    in property <int> title-my-rating: 0;
+    in property <string> title-library-label;
     callback title-retry();
     callback play-best();
     callback source-selected(string);
     callback episode-selected(string);
+    callback title-tile-selected(string);
+    callback title-link-selected(string);
+    callback title-poster-open(string);
+    callback title-share();
+    callback title-library-toggle();
+    callback title-note-edit();
+    callback title-watched-toggle();
+    callback title-rating-selected(int);
+
+    // --- actor / company ---
+    in property <string> detail-title;
+    in property <string> detail-subtitle;
+    in property <string> detail-overview;
+    in property <image> detail-image;
+    in property <bool> detail-has-image: false;
+    in property <[PosterItem]> detail-items;
+    in property <LoadState> detail-state: LoadState.loading;
+    in property <string> detail-link-label;
+    callback detail-retry();
+    callback detail-poster-open(string);
+    callback detail-link-selected();
+
+    // --- media viewer ---
+    in property <image> viewer-image;
+    in property <bool> viewer-has-image: false;
+    in property <string> viewer-caption;
+    in property <string> viewer-index-label;
+    callback viewer-prev();
+    callback viewer-next();
 
     // --- library ---
     in property <[PosterItem]> library-items;
@@ -166,10 +210,20 @@ export component PlayerWindow inherits Window {
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;
     in-out property <string> tmdb-input;
+    in property <TmdbState> mdblist-state: TmdbState.none;
+    in property <string> mdblist-masked;
+    in-out property <string> mdblist-input;
+    in property <TmdbState> omdb-state: TmdbState.none;
+    in property <string> omdb-masked;
+    in-out property <string> omdb-input;
     callback switch-profile();
     callback sign-out();
     callback tmdb-save(string);
     callback tmdb-remove();
+    callback mdblist-save(string);
+    callback mdblist-remove();
+    callback omdb-save(string);
+    callback omdb-remove();
     callback clear-cache();
     callback export-log();
     callback share-perf();
@@ -243,7 +297,9 @@ export component PlayerWindow inherits Window {
                 width: parent.width; height: parent.height;
                 background: Theme.bg-deep;
                 opacity: root.screen == Screen.settings
-                    || root.screen == Screen.library ? 0.45 : 0;
+                    || root.screen == Screen.library
+                    || root.screen == Screen.actor
+                    || root.screen == Screen.company ? 0.45 : 0;
                 animate opacity { duration: Theme.fade-med; }
             }
         }
@@ -309,11 +365,59 @@ export component PlayerWindow inherits Window {
                 sources: root.title-sources;
                 sources-state: root.sources-state;
                 sources-note: root.sources-note;
+                cast: root.title-cast;
+                companies: root.title-companies;
+                media: root.title-media;
+                providers: root.title-providers;
+                trailers: root.title-trailers;
+                collection: root.title-collection;
+                collection-title: root.title-collection-title;
+                similar: root.title-similar;
+                recommended: root.title-recommended;
+                details-note: root.title-details-note;
+                more-line: root.title-more-line;
+                note-text: root.title-note-text;
+                watched-elsewhere: root.title-watched-elsewhere;
+                my-rating: root.title-my-rating;
+                library-label: root.title-library-label;
                 back => { root.back-requested(); }
                 retry => { root.title-retry(); }
                 play-best => { root.play-best(); }
                 source-selected(id) => { root.source-selected(id); }
                 episode-selected(id) => { root.episode-selected(id); }
+                tile-selected(id) => { root.title-tile-selected(id); }
+                link-selected(id) => { root.title-link-selected(id); }
+                poster-open(id) => { root.title-poster-open(id); }
+                share-title => { root.title-share(); }
+                library-toggle => { root.title-library-toggle(); }
+                note-edit => { root.title-note-edit(); }
+                watched-toggle => { root.title-watched-toggle(); }
+                rating-selected(r) => { root.title-rating-selected(r); }
+            }
+            if root.screen == Screen.actor || root.screen == Screen.company: DetailScreen {
+                width: parent.width; height: parent.height;
+                title: root.detail-title;
+                subtitle: root.detail-subtitle;
+                overview: root.detail-overview;
+                image: root.detail-image;
+                has-image: root.detail-has-image;
+                items: root.detail-items;
+                state: root.detail-state;
+                link-label: root.detail-link-label;
+                back => { root.back-requested(); }
+                retry => { root.detail-retry(); }
+                poster-open(id) => { root.detail-poster-open(id); }
+                link-selected => { root.detail-link-selected(); }
+            }
+            if root.screen == Screen.viewer: ViewerScreen {
+                width: parent.width; height: parent.height;
+                image: root.viewer-image;
+                has-image: root.viewer-has-image;
+                caption: root.viewer-caption;
+                index-label: root.viewer-index-label;
+                back => { root.back-requested(); }
+                prev => { root.viewer-prev(); }
+                next => { root.viewer-next(); }
             }
             if root.screen == Screen.library: LibraryScreen {
                 width: parent.width; height: parent.height;
@@ -341,10 +445,20 @@ export component PlayerWindow inherits Window {
                 tmdb-state: root.tmdb-state;
                 tmdb-masked: root.tmdb-masked;
                 tmdb-input <=> root.tmdb-input;
+                mdblist-state: root.mdblist-state;
+                mdblist-masked: root.mdblist-masked;
+                mdblist-input <=> root.mdblist-input;
+                omdb-state: root.omdb-state;
+                omdb-masked: root.omdb-masked;
+                omdb-input <=> root.omdb-input;
                 switch-profile => { root.switch-profile(); }
                 sign-out => { root.sign-out(); }
                 tmdb-save(k) => { root.tmdb-save(k); }
                 tmdb-remove => { root.tmdb-remove(); }
+                mdblist-save(k) => { root.mdblist-save(k); }
+                mdblist-remove => { root.mdblist-remove(); }
+                omdb-save(k) => { root.omdb-save(k); }
+                omdb-remove => { root.omdb-remove(); }
                 clear-cache => { root.clear-cache(); }
                 export-log => { root.export-log(); }
                 share-perf => { root.share-perf(); }

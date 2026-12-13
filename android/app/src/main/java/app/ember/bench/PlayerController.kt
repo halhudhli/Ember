@@ -109,6 +109,10 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     private var fallbacks: List<Pair<String, Map<String, String>>> = emptyList()
     private var currentHeaders: Map<String, String> = emptyMap()
     private var streamTitle: String = "EMBER"
+    /** Playback identity JSON from :player (profile/kind/id/…).
+     *  Drives per-series memory + local progress; never logged. */
+    @Volatile var streamIdentityJson: String = ""
+        private set
     private var retriesLeft: Int = 0
     @Volatile private var loadStartedAtMs: Long = 0L
     private var lastPosition: Double = -1.0
@@ -168,6 +172,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         val pos = player.getPropertyDouble("time-pos") ?: 0.0
         val dur = player.getPropertyDouble("duration") ?: 0.0
         if (dur > 0 && pos > 0.5) resumePositionSeconds = pos
+        saveLocalProgress(finishedOverride = null)
         if (dur > 0) wantPlaying = player.getPropertyBoolean("pause") == false
         // Stop the VO before detaching so libmpv is done with the surface.
         player.setPropertyString("vo", "null")
@@ -273,6 +278,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     private fun startLoad(player: MPVLib) {
         val path = loadedPath ?: return
         applyHeaders(player, currentHeaders)
+        applyMemoryBeforeLoad(player)
         val start = if (resumePositionSeconds > 1.0) resumePositionSeconds else 0.0
         player.setPropertyDouble("start", start)
         Breadcrumbs.mark(
@@ -308,6 +314,10 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         loadedPath = path
         resumePositionSeconds = 0.0
         streamTitle = displayName
+        streamIdentityJson = ""
+        streamMode = false
+        finished = false
+        pushChrome()
         currentHeaders = emptyMap()
         fallbacks = emptyList()
         retriesLeft = 0
@@ -332,6 +342,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         headers: Map<String, String> = emptyMap(),
         fallbackList: List<Pair<String, Map<String, String>>> = emptyList(),
         startSecs: Double = 0.0,
+        identityJson: String = "",
     ) {
         Thread {
             val player = ensurePlayer(context) ?: return@Thread
@@ -339,6 +350,13 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             currentHeaders = headers
             fallbacks = fallbackList
             streamTitle = title
+            streamIdentityJson = identityJson
+            streamMode = true
+            finished = false
+            lastEmbeddedSub = "\u0000"
+            lastTrackJson = ""
+            lastChapterJson = ""
+            pushChrome()
             retriesLeft = 1
             resumePositionSeconds = startSecs
             wantPlaying = true
@@ -461,28 +479,41 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     }
 
     fun cycleSpeed() {
+        // Cycle from the *actual* mpv speed, not a stale index:
+        // memory-applied speeds used to reset to 1.25 on first tap.
         val speeds = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+        val current = mpv?.getPropertyDouble("speed") ?: speeds[speedIndex]
+        syncSpeedIndex(current)
         speedIndex = (speedIndex + 1) % speeds.size
-        val speed = speeds[speedIndex]
-        mpv?.setPropertyDouble("speed", speed)
-        Bridge.nativeStatus("السرعة ${speed}×")
+        setSpeed(speeds[speedIndex])
     }
 
     fun cycleAudio() {
         mpv?.command(arrayOf("cycle", "audio"))
+        handler.postDelayed({ mpv?.let { publishTracks(it) } }, 300)
         Bridge.nativeStatus("تبديل مسار الصوت")
     }
 
     fun cycleSubtitleTrack() {
+        subMode = "embedded"
         mpv?.command(arrayOf("cycle", "sub"))
+        saveMemory { it.put("subMode", subMode) }
+        Bridge.nativeSubtitleMode(subMode, subOffsetSeconds)
+        handler.postDelayed({ mpv?.let { publishTracks(it) } }, 300)
         Bridge.nativeStatus("تبديل مسار الترجمة المضمّنة")
     }
 
     fun togglePlay() {
         val player = mpv ?: return
+        if (finished) {
+            replay()
+            return
+        }
         val paused = player.getPropertyBoolean("pause") ?: true
         wantPlaying = paused
         player.setPropertyBoolean("pause", !paused)
+        if (!paused) saveLocalProgress(finishedOverride = null)
+        updateMediaSession(force = true)
     }
 
     fun seekBy(seconds: Double) {
@@ -501,7 +532,609 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         )
     }
 
+
+    // ---- Phase 3 player gaps -------------------------------------
+    // Embedded subtitles render in Slint from polled mpv sub-text
+    // (sub-visibility=no keeps video clean); track/chapter lists
+    // come from mpv subproperties; per-series memory and local
+    // progress live in filesDir JSON owned by this :bench process.
+    // Player stays in :bench for isolation from the shell.
+
+    @Volatile private var streamMode: Boolean = false
+    @Volatile private var pipMode: Boolean = false
+    @Volatile private var finished: Boolean = false
+    @Volatile private var subMode: String = "" // sidecar|embedded|off
+    @Volatile private var subOffsetSeconds: Double = 0.0
+    private var lastEmbeddedSub: String = "\u0000"
+    private var lastTrackJson: String = ""
+    private var lastChapterJson: String = ""
+    private var lastProgressSaveMs: Long = 0L
+    private var lastSessionUpdateMs: Long = 0L
+    private var wasPlayingBeforeBackground: Boolean = false
+    private var audioFocusRequest: android.media.AudioFocusRequest? = null
+    private var mediaSession: android.media.session.MediaSession? = null
+
+    fun currentTitle(): String = streamTitle
+    fun isPlaying(): Boolean =
+        mpv?.getPropertyBoolean("pause") == false && !finished
+    fun mediaSessionToken(): android.media.session.MediaSession.Token? =
+        mediaSession?.sessionToken
+    fun videoAspect(): Pair<Int, Int> {
+        val w = (mpv?.getPropertyLong("dwidth") ?: 16L).toInt().coerceAtLeast(1)
+        val h = (mpv?.getPropertyLong("dheight") ?: 9L).toInt().coerceAtLeast(1)
+        return w to h
+    }
+
+    private fun identity(): org.json.JSONObject =
+        try {
+            org.json.JSONObject(streamIdentityJson.ifEmpty { "{}" })
+        } catch (_: Exception) {
+            org.json.JSONObject()
+        }
+
+    private fun memoryKey(): String {
+        val id = identity()
+        val kind = id.optString("kind")
+        val itemId = id.optString("id")
+        return if (kind.isNotEmpty() && itemId.isNotEmpty()) {
+            "${id.optInt("profile", 0)}:$kind/$itemId"
+        } else {
+            "local:$streamTitle"
+        }
+    }
+
+    private fun memoryFile(): File? =
+        appContextRef?.let { File(it.filesDir, "playback-memory.json") }
+
+    private fun readMemory(): org.json.JSONObject {
+        val file = memoryFile() ?: return org.json.JSONObject()
+        return try {
+            if (file.exists()) org.json.JSONObject(file.readText())
+            else org.json.JSONObject()
+        } catch (_: Exception) {
+            org.json.JSONObject()
+        }
+    }
+
+    private fun currentMemory(): org.json.JSONObject =
+        readMemory().optJSONObject(memoryKey()) ?: org.json.JSONObject()
+
+    private fun saveMemory(update: (org.json.JSONObject) -> Unit) {
+        val file = memoryFile() ?: return
+        try {
+            val all = readMemory()
+            val entry = all.optJSONObject(memoryKey()) ?: org.json.JSONObject()
+            update(entry)
+            all.put(memoryKey(), entry)
+            val tmp = File(file.parentFile, "playback-memory.json.tmp")
+            tmp.writeText(all.toString())
+            if (!tmp.renameTo(file)) tmp.delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Apply per-series memory before loadfile: language prefs +
+     * speed + subtitle offset/mode (aid/sid corrected on loaded). */
+    private fun applyMemoryBeforeLoad(player: MPVLib) {
+        val memory = currentMemory()
+        val audioLang = memory.optString("audioLang")
+        if (audioLang.isNotEmpty()) {
+            player.setPropertyString("alang", "$audioLang,ara,ar,eng,en")
+        }
+        val subLang = memory.optString("subLang")
+        if (subLang.isNotEmpty()) {
+            player.setPropertyString("slang", "$subLang,ara,ar,eng,en")
+        }
+        val speed = memory.optDouble("speed", 0.0)
+        if (speed in 0.25..3.0) {
+            player.setPropertyDouble("speed", speed)
+            syncSpeedIndex(speed)
+        }
+        subOffsetSeconds = memory.optDouble("offset", 0.0).coerceIn(-30.0, 30.0)
+        player.setPropertyDouble("sub-delay", subOffsetSeconds)
+        subMode = memory.optString("subMode")
+        pushChrome()
+        Bridge.nativeSubtitleMode(subMode, subOffsetSeconds)
+    }
+
+    private data class TrackInfo(
+        val id: Long,
+        val type: String,
+        val lang: String,
+        val title: String,
+        val selected: Boolean,
+        val detail: String,
+    )
+
+    private fun readTracks(player: MPVLib): List<TrackInfo> {
+        val count = (player.getPropertyLong("track-list/count") ?: 0L).toInt()
+        val out = mutableListOf<TrackInfo>()
+        for (i in 0 until count.coerceAtMost(64)) {
+            val prefix = "track-list/$i"
+            val type = player.getPropertyString("$prefix/type") ?: continue
+            if (type != "audio" && type != "sub") continue
+            val codec = player.getPropertyString("$prefix/codec") ?: ""
+            val channels = player.getPropertyLong("$prefix/demux-channel-count") ?: 0L
+            val detail = listOf(
+                codec,
+                if (channels > 0) "${channels}ch" else "",
+                if (player.getPropertyBoolean("$prefix/default") == true) "افتراضي" else "",
+                if (player.getPropertyBoolean("$prefix/forced") == true) "قسري" else "",
+            ).filter { it.isNotEmpty() }.joinToString(" • ")
+            out.add(
+                TrackInfo(
+                    id = player.getPropertyLong("$prefix/id") ?: -1L,
+                    type = type,
+                    lang = player.getPropertyString("$prefix/lang") ?: "",
+                    title = player.getPropertyString("$prefix/title") ?: "",
+                    selected = player.getPropertyBoolean("$prefix/selected") == true,
+                    detail = detail,
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun trackLabel(track: TrackInfo): String {
+        val langName = when (track.lang.lowercase()) {
+            "ara", "ar" -> "العربية"
+            "eng", "en" -> "الإنجليزية"
+            "jpn", "ja" -> "اليابانية"
+            "kor", "ko" -> "الكورية"
+            "fra", "fr" -> "الفرنسية"
+            "spa", "es" -> "الإسبانية"
+            "deu", "ger", "de" -> "الألمانية"
+            "hin", "hi" -> "الهندية"
+            "tur", "tr" -> "التركية"
+            "" -> ""
+            else -> track.lang
+        }
+        return listOf(langName, track.title)
+            .filter { it.isNotEmpty() }
+            .joinToString(" — ")
+            .ifEmpty { "مسار ${track.id}" }
+    }
+
+    /** Publish track sheet data + current labels/speed to Rust. */
+    private fun publishTracks(player: MPVLib) {
+        val tracks = readTracks(player)
+        val speed = player.getPropertyDouble("speed") ?: 1.0
+        val audio = tracks.firstOrNull { it.type == "audio" && it.selected }
+        val sub = tracks.firstOrNull { it.type == "sub" && it.selected }
+        val arr = org.json.JSONArray()
+        for (track in tracks.filter { it.type == "audio" }) {
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", "audio:${track.id}")
+                    .put("kind", "audio")
+                    .put("label", trackLabel(track))
+                    .put("detail", track.detail)
+                    .put("selected", track.selected),
+            )
+        }
+        // Subtitle choices: sidecar (addon SRT), embedded tracks, off.
+        arr.put(
+            org.json.JSONObject()
+                .put("id", "sub:-2")
+                .put("kind", "sub")
+                .put("label", "ترجمة الإضافة (عربية)")
+                .put("detail", "ملف ترجمة خارجي عبر الإضافات")
+                .put("selected", subMode == "sidecar"),
+        )
+        for (track in tracks.filter { it.type == "sub" }) {
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", "sub:${track.id}")
+                    .put("kind", "sub")
+                    .put("label", trackLabel(track))
+                    .put("detail", track.detail)
+                    .put("selected", subMode == "embedded" && track.selected),
+            )
+        }
+        arr.put(
+            org.json.JSONObject()
+                .put("id", "sub:-1")
+                .put("kind", "sub")
+                .put("label", "بدون ترجمة")
+                .put("detail", "")
+                .put("selected", subMode == "off"),
+        )
+        val subtitleLabel = when (subMode) {
+            "off" -> "بدون"
+            "sidecar" -> "الإضافة"
+            "embedded" -> sub?.let { trackLabel(it) } ?: "مضمّنة"
+            else -> sub?.let { trackLabel(it) } ?: "تلقائي"
+        }
+        val json = org.json.JSONObject()
+            .put("speed", speed)
+            .put("audio_label", audio?.let { trackLabel(it) } ?: "")
+            .put("subtitle_label", subtitleLabel)
+            .put("tracks", arr)
+            .toString()
+        if (json != lastTrackJson) {
+            lastTrackJson = json
+            Bridge.nativeTrackList(json)
+        }
+    }
+
+    private fun publishChapters(player: MPVLib) {
+        val duration = player.getPropertyDouble("duration") ?: 0.0
+        val count = (player.getPropertyLong("chapter-list/count") ?: 0L).toInt()
+        val arr = org.json.JSONArray()
+        if (duration > 0) {
+            for (i in 0 until count.coerceAtMost(128)) {
+                val time = player.getPropertyDouble("chapter-list/$i/time") ?: continue
+                val title = player.getPropertyString("chapter-list/$i/title")
+                    ?: "فصل ${i + 1}"
+                arr.put(
+                    org.json.JSONObject()
+                        .put("label", fmtTime(time))
+                        .put("title", title)
+                        .put("fraction", (time / duration).coerceIn(0.0, 1.0)),
+                )
+            }
+        }
+        val json = arr.toString()
+        if (json != lastChapterJson) {
+            lastChapterJson = json
+            Bridge.nativeChapterList(json)
+        }
+    }
+
+    /** Correct aid/sid from memory once tracks are known. */
+    private fun applyMemoryAfterLoad(player: MPVLib) {
+        val memory = currentMemory()
+        val tracks = readTracks(player)
+        val audioLang = memory.optString("audioLang")
+        val audioTitle = memory.optString("audioTitle")
+        if (audioLang.isNotEmpty() || audioTitle.isNotEmpty()) {
+            val match = tracks.firstOrNull {
+                it.type == "audio" &&
+                    ((audioTitle.isNotEmpty() && it.title == audioTitle) ||
+                        (audioLang.isNotEmpty() && it.lang.equals(audioLang, true)))
+            }
+            if (match != null) player.setPropertyString("aid", match.id.toString())
+        }
+        when (subMode) {
+            "off" -> player.setPropertyString("sid", "no")
+            "embedded" -> {
+                val subLang = memory.optString("subLang")
+                val subTitle = memory.optString("subTitle")
+                val match = tracks.firstOrNull {
+                    it.type == "sub" &&
+                        ((subTitle.isNotEmpty() && it.title == subTitle) ||
+                            (subLang.isNotEmpty() && it.lang.equals(subLang, true)))
+                } ?: tracks.firstOrNull { it.type == "sub" }
+                if (match != null) player.setPropertyString("sid", match.id.toString())
+            }
+        }
+        player.setPropertyDouble("sub-delay", subOffsetSeconds)
+        publishTracks(player)
+        publishChapters(player)
+    }
+
+    fun selectTrack(id: String) {
+        val player = mpv ?: return
+        val parts = id.split(":", limit = 2)
+        if (parts.size != 2) return
+        val trackId = parts[1].toLongOrNull() ?: return
+        when (parts[0]) {
+            "audio" -> {
+                player.setPropertyString("aid", trackId.toString())
+                val track = readTracks(player)
+                    .firstOrNull { it.type == "audio" && it.id == trackId }
+                saveMemory {
+                    it.put("audioLang", track?.lang ?: "")
+                    it.put("audioTitle", track?.title ?: "")
+                }
+                Bridge.nativeStatus("الصوت: ${track?.let { t -> trackLabel(t) } ?: trackId}")
+            }
+            "sub" -> {
+                when (trackId) {
+                    -1L -> {
+                        subMode = "off"
+                        player.setPropertyString("sid", "no")
+                        Bridge.nativeStatus("الترجمة: بدون")
+                    }
+                    -2L -> {
+                        subMode = "sidecar"
+                        Bridge.nativeStatus("الترجمة: من الإضافة")
+                    }
+                    else -> {
+                        subMode = "embedded"
+                        player.setPropertyString("sid", trackId.toString())
+                        val track = readTracks(player)
+                            .firstOrNull { it.type == "sub" && it.id == trackId }
+                        saveMemory {
+                            it.put("subLang", track?.lang ?: "")
+                            it.put("subTitle", track?.title ?: "")
+                        }
+                        Bridge.nativeStatus(
+                            "الترجمة المضمّنة: ${track?.let { t -> trackLabel(t) } ?: trackId}",
+                        )
+                    }
+                }
+                saveMemory { it.put("subMode", subMode) }
+                Bridge.nativeSubtitleMode(subMode, subOffsetSeconds)
+            }
+        }
+        publishTracks(player)
+    }
+
+    private fun syncSpeedIndex(speed: Double) {
+        val speeds = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+        speedIndex = speeds.indices.minByOrNull {
+            kotlin.math.abs(speeds[it] - speed)
+        } ?: 2
+    }
+
+    fun setSpeed(speed: Double) {
+        val clamped = speed.coerceIn(0.25, 3.0)
+        mpv?.setPropertyDouble("speed", clamped)
+        syncSpeedIndex(clamped)
+        saveMemory { it.put("speed", clamped) }
+        Bridge.nativeStatus("السرعة ${clamped}×")
+        mpv?.let { publishTracks(it) }
+        updateMediaSession(force = true)
+    }
+
+    fun adjustSubtitleOffset(delta: Double) {
+        subOffsetSeconds = (subOffsetSeconds + delta).coerceIn(-30.0, 30.0)
+        mpv?.setPropertyDouble("sub-delay", subOffsetSeconds)
+        saveMemory { it.put("offset", subOffsetSeconds) }
+        Bridge.nativeSubtitleMode(subMode, subOffsetSeconds)
+        Bridge.nativeStatus(
+            "إزاحة الترجمة ${String.format(Locale.US, "%+.1f", subOffsetSeconds)}ث",
+        )
+    }
+
+    fun setPipMode(on: Boolean) {
+        pipMode = on
+        pushChrome()
+    }
+
+    private fun pushChrome() {
+        Bridge.nativePlayerChrome(streamMode, pipMode, finished)
+    }
+
+    fun replay() {
+        val player = mpv ?: return
+        finished = false
+        pushChrome()
+        player.command(arrayOf("seek", "0", "absolute+exact"))
+        player.setPropertyBoolean("pause", false)
+        wantPlaying = true
+        appContextRef?.let { PlaybackService.start(it, streamTitle) }
+    }
+
+    /** Background (not PiP): pause + persist; resume on return if
+     * it was playing. PiP keeps playing. */
+    fun pauseForBackground() {
+        val player = mpv ?: return
+        wasPlayingBeforeBackground = isPlaying()
+        if (wasPlayingBeforeBackground) {
+            player.setPropertyBoolean("pause", true)
+        }
+        saveLocalProgress(finishedOverride = null)
+        updateMediaSession(force = true)
+    }
+
+    fun resumeFromBackground() {
+        if (wasPlayingBeforeBackground && !finished) {
+            mpv?.setPropertyBoolean("pause", false)
+        }
+        wasPlayingBeforeBackground = false
+    }
+
+    /** Local progress shared-file back to :player (no Nuvio write). */
+    fun saveLocalProgress(finishedOverride: Boolean?) {
+        val context = appContextRef ?: return
+        val player = mpv ?: return
+        val position = player.getPropertyDouble("time-pos") ?: 0.0
+        val duration = player.getPropertyDouble("duration") ?: 0.0
+        if (duration <= 0 || position < 0) return
+        val id = identity()
+        val key = id.optString("key")
+        if (key.isEmpty()) return
+        val isFinished = finishedOverride
+            ?: (duration > 0 && position / duration >= 0.97)
+        try {
+            val file = File(context.filesDir, "local-progress.json")
+            val existing = try {
+                if (file.exists()) org.json.JSONArray(file.readText())
+                else org.json.JSONArray()
+            } catch (_: Exception) {
+                org.json.JSONArray()
+            }
+            val out = org.json.JSONArray()
+            for (i in 0 until existing.length()) {
+                val record = existing.optJSONObject(i) ?: continue
+                if (record.optString("key") != key ||
+                    record.optInt("profile", -1) != id.optInt("profile", 0)
+                ) {
+                    out.put(record)
+                }
+            }
+            val season = id.optInt("season", 0)
+            val episode = id.optInt("episode", 0)
+            out.put(
+                org.json.JSONObject()
+                    .put("profile", id.optInt("profile", 0))
+                    .put("key", key)
+                    .put("kind", id.optString("kind"))
+                    .put("id", id.optString("episode_id").ifEmpty { id.optString("id") })
+                    .put("name", id.optString("name").ifEmpty { streamTitle })
+                    .put("poster", id.optString("poster").ifEmpty { null })
+                    .put("background", id.optString("background").ifEmpty { null })
+                    .put("position_ms", (position * 1000).toLong())
+                    .put("duration_ms", (duration * 1000).toLong())
+                    .put("updated", System.currentTimeMillis() / 1000)
+                    .put("finished", isFinished)
+                    .put(
+                        "episode_label",
+                        if (season > 0 && episode > 0) {
+                            "الموسم $season الحلقة $episode"
+                        } else {
+                            ""
+                        },
+                    ),
+            )
+            val tmp = File(context.filesDir, "local-progress.json.tmp")
+            tmp.writeText(out.toString())
+            if (!tmp.renameTo(file)) tmp.delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    // ---- Audio focus + MediaSession (platform, minSdk 35) ----
+
+    private fun requestAudioFocus() {
+        val context = appContextRef ?: return
+        val manager = context.getSystemService(android.media.AudioManager::class.java)
+            ?: return
+        if (audioFocusRequest == null) {
+            val attributes = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
+            audioFocusRequest = android.media.AudioFocusRequest.Builder(
+                android.media.AudioManager.AUDIOFOCUS_GAIN,
+            )
+                .setAudioAttributes(attributes)
+                .setOnAudioFocusChangeListener({ change ->
+                    when (change) {
+                        android.media.AudioManager.AUDIOFOCUS_LOSS,
+                        android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        -> {
+                            wasPlayingBeforeBackground = isPlaying()
+                            mpv?.setPropertyBoolean("pause", true)
+                            updateMediaSession(force = true)
+                        }
+                        android.media.AudioManager.AUDIOFOCUS_GAIN -> {
+                            if (wasPlayingBeforeBackground && !finished) {
+                                mpv?.setPropertyBoolean("pause", false)
+                            }
+                            wasPlayingBeforeBackground = false
+                            updateMediaSession(force = true)
+                        }
+                    }
+                }, handler)
+                .build()
+        }
+        manager.requestAudioFocus(audioFocusRequest!!)
+    }
+
+    private fun abandonAudioFocus() {
+        val context = appContextRef ?: return
+        val manager = context.getSystemService(android.media.AudioManager::class.java)
+        audioFocusRequest?.let { manager?.abandonAudioFocusRequest(it) }
+    }
+
+    private fun ensureMediaSession() {
+        val context = appContextRef ?: return
+        if (mediaSession != null) return
+        mediaSession = android.media.session.MediaSession(context, "EMBER").apply {
+            setCallback(
+                object : android.media.session.MediaSession.Callback() {
+                    override fun onPlay() {
+                        finished = false
+                        pushChrome()
+                        mpv?.setPropertyBoolean("pause", false)
+                        wantPlaying = true
+                        updateMediaSession(force = true)
+                    }
+                    override fun onPause() {
+                        mpv?.setPropertyBoolean("pause", true)
+                        wantPlaying = false
+                        saveLocalProgress(finishedOverride = null)
+                        updateMediaSession(force = true)
+                    }
+                    override fun onSeekTo(pos: Long) {
+                        mpv?.command(
+                            arrayOf(
+                                "seek",
+                                String.format(Locale.US, "%.3f", pos / 1000.0),
+                                "absolute+exact",
+                            ),
+                        )
+                    }
+                    override fun onStop() {
+                        pauseForBackground()
+                    }
+                },
+                handler,
+            )
+            isActive = true
+        }
+    }
+
+    private fun updateMediaSession(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSessionUpdateMs < 1000) return
+        lastSessionUpdateMs = now
+        ensureMediaSession()
+        val session = mediaSession ?: return
+        val player = mpv ?: return
+        val positionMs = ((player.getPropertyDouble("time-pos") ?: 0.0) * 1000).toLong()
+        val durationMs = ((player.getPropertyDouble("duration") ?: 0.0) * 1000).toLong()
+        val speed = (player.getPropertyDouble("speed") ?: 1.0).toFloat()
+        session.setMetadata(
+            android.media.MediaMetadata.Builder()
+                .putString(android.media.MediaMetadata.METADATA_KEY_TITLE, streamTitle)
+                .putLong(android.media.MediaMetadata.METADATA_KEY_DURATION, durationMs)
+                .build(),
+        )
+        session.setPlaybackState(
+            android.media.session.PlaybackState.Builder()
+                .setState(
+                    if (isPlaying()) {
+                        android.media.session.PlaybackState.STATE_PLAYING
+                    } else {
+                        android.media.session.PlaybackState.STATE_PAUSED
+                    },
+                    positionMs,
+                    speed,
+                )
+                .setActions(
+                    android.media.session.PlaybackState.ACTION_PLAY or
+                        android.media.session.PlaybackState.ACTION_PAUSE or
+                        android.media.session.PlaybackState.ACTION_SEEK_TO or
+                        android.media.session.PlaybackState.ACTION_STOP,
+                )
+                .build(),
+        )
+    }
+
+    private fun onFileLoaded() {
+        finished = false
+        pushChrome()
+        val player = mpv ?: return
+        applyMemoryAfterLoad(player)
+        requestAudioFocus()
+        ensureMediaSession()
+        updateMediaSession(force = true)
+        if (streamMode) {
+            appContextRef?.let { PlaybackService.start(it, streamTitle) }
+        }
+    }
+
+    private fun onPlaybackFinished() {
+        finished = true
+        wantPlaying = false
+        pushChrome()
+        saveLocalProgress(finishedOverride = true)
+        updateMediaSession(force = true)
+        appContextRef?.let { PlaybackService.stop(it) }
+        Bridge.nativeStatus("انتهى التشغيل — حُفظ تقدمك محليًا")
+    }
+
     fun shutdown() {
+        saveLocalProgress(finishedOverride = null)
+        appContextRef?.let { PlaybackService.stop(it) }
+        abandonAudioFocus()
+        mediaSession?.isActive = false
+        mediaSession?.release()
+        mediaSession = null
         polling = false
         handler.removeCallbacksAndMessages(null)
         mpv?.removeObserver(this)
@@ -524,6 +1157,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         when (eventId) {
             MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                 Log.i(TAG, "file loaded")
+                handler.post { onFileLoaded() }
                 // Perf lab: loadfile -> file-loaded (first frame
                 // proxy), host only, for the Settings report.
                 val started = loadStartedAtMs
@@ -548,7 +1182,10 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     }
 
     override fun eventEndFile(reason: Int, error: Int) {
-        if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR) {
+        // mpv_end_file_reason: EOF=0, STOP=2, QUIT=3, ERROR=4.
+        if (reason == 0) {
+            handler.post { onPlaybackFinished() }
+        } else if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR) {
             Breadcrumbs.mark("mpv-end-file-error code=$error")
             handler.post { recover("خطأ شبكة/ملف $error") }
         }
@@ -598,6 +1235,19 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             stalledSinceMs = 0L
         }
         lastPosition = position
+        // Embedded subtitle text for Slint rendering.
+        val embedded = player.getPropertyString("sub-text") ?: ""
+        if (embedded != lastEmbeddedSub) {
+            lastEmbeddedSub = embedded
+            Bridge.nativeEmbeddedSubtitle(embedded)
+        }
+        publishTracks(player)
+        publishChapters(player)
+        updateMediaSession()
+        if (now - lastProgressSaveMs > 5000 && duration > 0 && position > 1) {
+            lastProgressSaveMs = now
+            saveLocalProgress(finishedOverride = null)
+        }
         val hud = buildString {
             append("current-vo: ").append(player.getPropertyString("current-vo") ?: "-")
             append("\nhwdec-current: ").append(player.getPropertyString("hwdec-current") ?: "-")

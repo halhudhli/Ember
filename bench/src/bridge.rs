@@ -29,6 +29,18 @@ static SUBTITLE_NAME: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static MODE: Mutex<String> = Mutex::new(String::new());
 static INTRO: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+// Phase 3 player gaps: embedded subtitle text (mpv sub-text polled
+// by Kotlin; sub-visibility=no so Slint renders it), subtitle mode
+// (sidecar|embedded|off) + offset shared by both paths, track and
+// chapter lists as JSON, stream/PiP/finished chrome state.
+static EMBEDDED_SUB: Mutex<String> = Mutex::new(String::new());
+static SUB_MODE: Mutex<String> = Mutex::new(String::new());
+static SUB_OFFSET: Mutex<f64> = Mutex::new(0.0);
+static TRACK_JSON: Mutex<String> = Mutex::new(String::new());
+static CHAPTER_JSON: Mutex<String> = Mutex::new(String::new());
+static STREAM_MODE: Mutex<bool> = Mutex::new(false);
+static PIP_MODE: Mutex<bool> = Mutex::new(false);
+static FINISHED: Mutex<bool> = Mutex::new(false);
 
 // ---- Cross-process sidecar store ----
 // UI runs in :player, playback UI in :bench: Rust statics do NOT
@@ -93,6 +105,9 @@ fn refresh_shared() {
 
 /// Clear sidecar state for a new title (both processes).
 pub fn clear_sidecar() {
+    *EMBEDDED_SUB.lock().unwrap() = String::new();
+    *SUB_MODE.lock().unwrap() = String::new();
+    *FINISHED.lock().unwrap() = false;
     *CUES.lock().unwrap() = Vec::new();
     *SUBTITLE_NAME.lock().unwrap() = String::new();
     *INTRO.lock().unwrap() = None;
@@ -166,10 +181,85 @@ pub fn set_status(text: String) {
 
 pub fn subtitle_at(position_s: f64) -> String {
     refresh_shared();
+    let offset = *SUB_OFFSET.lock().unwrap();
+    let shifted = (position_s - offset).max(0.0);
     let cues = CUES.lock().unwrap();
-    srt::cue_at(&cues, (position_s * 1000.0) as u64)
+    srt::cue_at(&cues, (shifted * 1000.0) as u64)
         .map(|c| c.text.clone())
         .unwrap_or_default()
+}
+
+/// What the player overlay shows: explicit mode wins; otherwise
+/// sidecar cues when present, else the embedded track's sub-text.
+/// One offset applies to both (Kotlin sets mpv sub-delay too).
+pub fn display_subtitle(position_s: f64) -> String {
+    let mode = SUB_MODE.lock().unwrap().clone();
+    match mode.as_str() {
+        "off" => String::new(),
+        "embedded" => EMBEDDED_SUB.lock().unwrap().clone(),
+        "sidecar" => subtitle_at(position_s),
+        _ => {
+            let sidecar = subtitle_at(position_s);
+            if !sidecar.is_empty() || cue_count() > 0 {
+                sidecar
+            } else {
+                EMBEDDED_SUB.lock().unwrap().clone()
+            }
+        }
+    }
+}
+pub fn set_embedded_subtitle(text: String) {
+    // Strip ASS override tags mpv may leave in sub-text.
+    let mut clean = String::new();
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '{' => in_tag = true,
+            '}' => in_tag = false,
+            _ if !in_tag => clean.push(ch),
+            _ => {}
+        }
+    }
+    *EMBEDDED_SUB.lock().unwrap() = clean.trim().to_string();
+}
+pub fn set_subtitle_mode(mode: String) {
+    *SUB_MODE.lock().unwrap() = mode;
+}
+pub fn set_subtitle_offset(offset: f64) {
+    *SUB_OFFSET.lock().unwrap() = offset;
+}
+pub fn subtitle_offset() -> f64 {
+    *SUB_OFFSET.lock().unwrap()
+}
+pub fn set_track_json(json: String) {
+    *TRACK_JSON.lock().unwrap() = json;
+}
+pub fn track_json() -> String {
+    TRACK_JSON.lock().unwrap().clone()
+}
+pub fn set_chapter_json(json: String) {
+    *CHAPTER_JSON.lock().unwrap() = json;
+}
+pub fn chapter_json() -> String {
+    CHAPTER_JSON.lock().unwrap().clone()
+}
+pub fn set_stream_mode(on: bool) {
+    *STREAM_MODE.lock().unwrap() = on;
+}
+pub fn stream_mode() -> bool {
+    *STREAM_MODE.lock().unwrap()
+}
+pub fn set_pip_mode(on: bool) {
+    *PIP_MODE.lock().unwrap() = on;
+}
+pub fn pip_mode() -> bool {
+    *PIP_MODE.lock().unwrap()
+}
+pub fn set_finished(on: bool) {
+    *FINISHED.lock().unwrap() = on;
+}
+pub fn finished() -> bool {
+    *FINISHED.lock().unwrap()
 }
 
 pub fn subtitle_name() -> String {
@@ -379,7 +469,7 @@ mod android {
         call_bridge_string("cacheDirPath").map(PathBuf::from)
     }
     pub fn version_name() -> String {
-        call_bridge_string("versionName").unwrap_or_else(|| "0.3.0-phase2".into())
+        call_bridge_string("versionName").unwrap_or_else(|| "0.4.1-phase3".into())
     }
     pub fn open_bench() {
         call_bridge("openBench", "()V", &[]);
@@ -396,11 +486,12 @@ mod android {
         headers_json: &str,
         fallbacks_json: &str,
         start_secs: f64,
+        identity_json: &str,
     ) {
         let Some(vm) = VM.get() else { return };
         let Ok(mut env) = vm.attach_current_thread() else { return };
         let Some(class) = bridge_class(&mut env) else { return };
-        let strs: Vec<_> = [url, title, subtitle_url, headers_json, fallbacks_json]
+        let strs: Vec<_> = [url, title, subtitle_url, headers_json, fallbacks_json, identity_json]
             .iter()
             .map(|s| env.new_string(s))
             .collect();
@@ -408,21 +499,38 @@ mod android {
             return;
         }
         let objs: Vec<_> = strs.into_iter().map(|s| s.unwrap()).collect();
-        let args: Vec<JValue> = objs
+        // (url,title,subtitle,headers,fallbacks,start,identity)
+        let args: Vec<JValue> = objs[..5]
             .iter()
             .map(|o| JValue::Object(o))
             .chain([JValue::Double(start_secs)])
+            .chain([JValue::Object(&objs[5])])
             .collect();
         if env.call_static_method(
             &class, "playStream",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;D)V",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;DLjava/lang/String;)V",
             &args,
         ).is_err() {
             let _ = env.exception_clear();
             stage("play-stream-failed");
         }
     }
+    /// Open an https URL in the system browser/app (trailers,
+    /// provider pages, homepages). Kotlin validates the scheme.
+    pub fn open_url(url: &str) {
+        call_bridge_string_arg("openUrl", url);
+    }
     pub fn cycle_speed() { call_bridge("cycleSpeed", "()V", &[]); }
+    pub fn select_track(id: &str) { call_bridge_string_arg("selectTrack", id); }
+    pub fn set_speed(speed: f64) {
+        call_bridge("setSpeed", "(D)V", &[JValue::Double(speed)]);
+    }
+    pub fn adjust_subtitle_offset(delta: f64) {
+        call_bridge("adjustSubtitleOffset", "(D)V", &[JValue::Double(delta)]);
+    }
+    pub fn enter_pip() { call_bridge("enterPip", "()V", &[]); }
+    pub fn replay() { call_bridge("replay", "()V", &[]); }
+    pub fn close_player() { call_bridge("closePlayer", "()V", &[]); }
     pub fn cycle_audio() { call_bridge("cycleAudio", "()V", &[]); }
     pub fn cycle_subtitle_track() { call_bridge("cycleSubtitleTrack", "()V", &[]); }
     /// Open the native EditText entry sheet for one field.
@@ -657,6 +765,61 @@ mod android {
         super::dispatch_text_result(field_id, value, accepted != 0);
     }
 
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeEmbeddedSubtitle(
+        mut env: JNIEnv,
+        _class: JClass,
+        text: JString,
+    ) {
+        let text: String = env.get_string(&text).map(Into::into).unwrap_or_default();
+        super::set_embedded_subtitle(text);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeSubtitleMode(
+        mut env: JNIEnv,
+        _class: JClass,
+        mode: JString,
+        offset: jdouble,
+    ) {
+        let mode: String = env.get_string(&mode).map(Into::into).unwrap_or_default();
+        super::set_subtitle_mode(mode);
+        super::set_subtitle_offset(offset);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeTrackList(
+        mut env: JNIEnv,
+        _class: JClass,
+        json: JString,
+    ) {
+        let json: String = env.get_string(&json).map(Into::into).unwrap_or_default();
+        super::set_track_json(json);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeChapterList(
+        mut env: JNIEnv,
+        _class: JClass,
+        json: JString,
+    ) {
+        let json: String = env.get_string(&json).map(Into::into).unwrap_or_default();
+        super::set_chapter_json(json);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativePlayerChrome(
+        _env: JNIEnv,
+        _class: JClass,
+        stream_mode: jboolean,
+        pip_mode: jboolean,
+        finished: jboolean,
+    ) {
+        super::set_stream_mode(stream_mode != 0);
+        super::set_pip_mode(pip_mode != 0);
+        super::set_finished(finished != 0);
+    }
+
     // Keep jobject import used across jni versions.
     #[allow(dead_code)]
     fn _unused(_: jobject) {}
@@ -667,7 +830,8 @@ pub use android::{
     cache_dir_path, cycle_audio, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
     init, open_bench, open_diagnostics, play_stream, pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
-    copy_text, set_reconnect_trial, share_text,
+    adjust_subtitle_offset, close_player, copy_text, enter_pip, open_url,
+    replay, select_track, set_reconnect_trial, set_speed, share_text,
     set_files_dir, set_secure_window, show_text_entry, stage, toggle_play, version_name,
 };
 
@@ -695,14 +859,16 @@ pub fn cache_dir_path() -> Option<std::path::PathBuf> {
 }
 #[cfg(not(target_os = "android"))]
 pub fn version_name() -> String {
-    "0.3.0-phase2".into()
+    "0.4.1-phase3".into()
 }
 #[cfg(not(target_os = "android"))]
 pub fn open_bench() {}
 #[cfg(not(target_os = "android"))]
 pub fn open_diagnostics() {}
 #[cfg(not(target_os = "android"))]
-pub fn play_stream(_u: &str, _t: &str, _s: &str, _h: &str, _f: &str, _start: f64) {}
+pub fn play_stream(_u: &str, _t: &str, _s: &str, _h: &str, _f: &str, _start: f64, _id: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn open_url(_url: &str) {}
 #[cfg(not(target_os = "android"))]
 pub fn cycle_speed() {}
 #[cfg(not(target_os = "android"))]
@@ -737,3 +903,15 @@ pub fn share_text(_text: &str) {}
 pub fn copy_text(_text: &str) {}
 #[cfg(not(target_os = "android"))]
 pub fn set_reconnect_trial(_on: bool) {}
+#[cfg(not(target_os = "android"))]
+pub fn select_track(_id: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn set_speed(_speed: f64) {}
+#[cfg(not(target_os = "android"))]
+pub fn adjust_subtitle_offset(_delta: f64) {}
+#[cfg(not(target_os = "android"))]
+pub fn enter_pip() {}
+#[cfg(not(target_os = "android"))]
+pub fn replay() {}
+#[cfg(not(target_os = "android"))]
+pub fn close_player() {}
