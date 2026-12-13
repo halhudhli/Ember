@@ -71,7 +71,7 @@ export component PlayerWindow inherits Window {
     // --- navigation / global state (Rust-owned) ---
     in-out property <Screen> screen: Screen.login;
     in property <bool> offline: false;
-    in property <bool> splash-visible: true;
+    in-out property <bool> splash-visible: true;
     in property <image> splash-icon;
     callback nav-selected(Screen);
     callback back-requested();
@@ -93,11 +93,13 @@ export component PlayerWindow inherits Window {
     in property <bool> login-busy: false;
     in property <string> login-error;
     in property <string> device-code;
+    in property <string> device-url;
     in property <image> device-qr;
     in property <bool> has-device-qr: false;
     in property <bool> device-expired: false;
     callback login-submit(string, string);
     callback login-mode-changed(LoginMode);
+    callback text-edit-requested(string);
     callback refresh-device-code();
 
     // --- profiles / PIN ---
@@ -110,6 +112,8 @@ export component PlayerWindow inherits Window {
     in property <bool> pin-busy: false;
     in property <string> pin-error-text;
     callback profile-selected(string);
+    callback profiles-retry();
+    callback profiles-sign-out();
     callback pin-digit(string);
     callback pin-backspace();
     callback pin-cancelled();
@@ -174,7 +178,8 @@ export component PlayerWindow inherits Window {
         if (root.bg-fade >= 0.999) { root.fade-armed = true; }
     }
     Timer {
-        interval: 60ms;
+        // Wait out the full crossfade before promoting/freeing.
+        interval: Theme.bg-crossfade + 60ms;
         running: root.fade-armed;
         triggered => {
             root.fade-armed = false;
@@ -184,6 +189,7 @@ export component PlayerWindow inherits Window {
 
     FocusScope {
         width: parent.width; height: parent.height;
+        init => { self.focus(); }
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.back-requested();
@@ -247,17 +253,21 @@ export component PlayerWindow inherits Window {
                 busy: root.login-busy;
                 error-text: root.login-error;
                 device-code: root.device-code;
+                device-url: root.device-url;
                 device-qr: root.device-qr;
                 has-device-qr: root.has-device-qr;
                 device-expired: root.device-expired;
                 submit(e, p) => { root.login-submit(e, p); }
                 mode-changed(m) => { root.login-mode-changed(m); }
                 refresh-device-code => { root.refresh-device-code(); }
+                text-edit-requested(id) => { root.text-edit-requested(id); }
             }
             if root.screen == Screen.profiles: ProfilesScreen {
                 width: parent.width; height: parent.height;
                 profiles: root.profiles;
                 profile-selected(id) => { root.profile-selected(id); }
+                profiles-retry => { root.profiles-retry(); }
+                profiles-sign-out => { root.profiles-sign-out(); }
             }
             if root.screen == Screen.home: HomeScreen {
                 width: parent.width; height: parent.height;
@@ -317,6 +327,7 @@ export component PlayerWindow inherits Window {
                 open-diagnostics => { root.open-diagnostics(); }
                 play-local => { root.play-local(); }
                 account: root.settings-account;
+                text-edit-requested(id) => { root.text-edit-requested(id); }
             }
         }
 
@@ -390,8 +401,7 @@ export component PlayerWindow inherits Window {
 
         // Offline pill (top-start = top-right in RTL, clear of the rail)
         if root.offline && root.show-nav: SmokePanel {
-            x: parent.width - self.width
-                - (root.portrait ? 16px : Theme.nav-rail-width + 16px);
+            x: 16px;
             y: 16px;
             width: offline-label.preferred-width + 32px;
             height: 40px;
@@ -425,6 +435,12 @@ export component PlayerWindow inherits Window {
             opacity: root.splash-visible ? 1 : 0;
             animate opacity { duration: 700ms; easing: ease-in-out; }
             visible: self.opacity > 0.01;
+            TouchArea { } // swallow taps while splash is up
+            Timer {
+                interval: 2500ms;
+                running: root.splash-visible;
+                triggered => { root.splash-visible = false; }
+            }
             VerticalLayout {
                 alignment: center;
                 spacing: 18px;
