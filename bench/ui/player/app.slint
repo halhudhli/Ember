@@ -152,6 +152,7 @@ export component PlayerWindow inherits Window {
     in property <string> settings-profile-name;
     in property <string> settings-sync-status;
     in property <string> settings-cache-size;
+    in property <string> settings-frame-stats;
     in property <string> settings-version;
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;
@@ -306,6 +307,7 @@ export component PlayerWindow inherits Window {
                 cycle-front-a: root.cycle-front-a;
                 cycling: root.cycling;
                 poster-tapped(id) => { root.library-poster-tapped(id); }
+                scrolled => { root.row-scrolled("library"); }
                 retry => { root.library-retry(); }
             }
             if root.screen == Screen.settings: SettingsScreen {
@@ -313,6 +315,7 @@ export component PlayerWindow inherits Window {
                 profile-name: root.settings-profile-name;
                 sync-status: root.settings-sync-status;
                 cache-size: root.settings-cache-size;
+                frame-stats: root.settings-frame-stats;
                 version: root.settings-version;
                 tmdb-state: root.tmdb-state;
                 tmdb-masked: root.tmdb-masked;
