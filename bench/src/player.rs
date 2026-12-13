@@ -170,7 +170,16 @@ struct AppState {
     pin_profile: Option<Profile>,
     pin_digits: String,
     pin_error_count: i32,
+    pin_busy: bool,
     device_generation: u64,
+    /// Bumped on sign-out / switch / login-mode change / PIN cancel:
+    /// stale workers must never resurrect a previous session/profile.
+    auth_generation: u64,
+    tmdb_generation: u64,
+    restoring: bool,
+    login_in_flight: bool,
+    poster_order: std::collections::VecDeque<String>,
+    cache_label: String,
     tmdb_status: TmdbState,
     tmdb_masked: String,
     prefs: Prefs,
@@ -206,7 +215,14 @@ impl Default for AppState {
             pin_profile: None,
             pin_digits: String::new(),
             pin_error_count: 0,
+            pin_busy: false,
             device_generation: 0,
+            auth_generation: 0,
+            tmdb_generation: 0,
+            restoring: true,
+            login_in_flight: false,
+            poster_order: std::collections::VecDeque::new(),
+            cache_label: "فارغة".into(),
             tmdb_status: TmdbState::None,
             tmdb_masked: String::new(),
             prefs: Prefs::default(),
@@ -234,13 +250,59 @@ fn artwork_dir() -> PathBuf {
     std::env::temp_dir().join("ember-artwork")
 }
 
-fn save_slot_json<T: serde::Serialize>(slot: &str, value: &T) {
+fn save_slot_json<T: serde::Serialize>(slot: &str, value: &T) -> bool {
     if let Ok(mut bytes) = serde_json::to_vec(value) {
-        bridge::secure_store_put(slot, &bytes);
+        let ok = bridge::secure_store_put(slot, &bytes);
         for b in &mut bytes {
             *b = 0;
         }
+        if !ok {
+            bridge::stage("secure-store-put-failed");
+        }
+        ok
+    } else {
+        false
     }
+}
+
+/// Clear every per-profile/per-account field. Called on profile enter,
+/// switch, sign-out and forced login so one profile's library,
+/// progress, posters and backdrop can never leak into another's home.
+fn clear_profile_state(s: &mut AppState) {
+    s.addons.clear();
+    s.library.clear();
+    s.progress.clear();
+    s.rows.clear();
+    s.library_titles.clear();
+    s.titles.clear();
+    s.focused_key = None;
+    s.focused_logo = None;
+    s.cycle_posters.clear();
+    s.cycle_index = 0;
+    s.posters.clear();
+    s.poster_order.clear();
+    s.posters_dirty = false;
+    s.title_key = None;
+    s.title_detail = None;
+    s.pin_profile = None;
+    s.pin_digits.clear();
+    s.pin_error_count = 0;
+    s.pin_busy = false;
+    s.offline = false;
+    s.sync_status = "لم تتم المزامنة بعد".into();
+}
+
+fn clear_content_ui(ui: &PlayerWindow) {
+    ui.set_home_rows(ModelRc::new(VecModel::from(Vec::<CatalogRow>::new())));
+    ui.set_library_items(ModelRc::new(VecModel::from(Vec::<PosterItem>::new())));
+    ui.set_focused_id(SharedString::default());
+    ui.set_has_focus(false);
+    ui.set_cycling(false);
+    ui.set_bg_current(slint::Image::default());
+    ui.set_bg_next(slint::Image::default());
+    ui.set_has_bg_current(false);
+    ui.set_bg_fade(0.0);
+    ui.set_offline(false);
 }
 
 fn load_slot_json<T: serde::de::DeserializeOwned>(slot: &str) -> Option<T> {
@@ -418,9 +480,12 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     ui.set_show_tmdb_prompt(
         s.tmdb_status == TmdbState::None && !s.prefs.tmdb_prompt_dismissed,
     );
+    ui.set_settings_cache_size(s.cache_label.clone().into());
     drop(s);
-    ui.set_settings_cache_size(cache_size_label().into());
-    ui.set_settings_version(bridge::version_name().into());
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ui.set_settings_version(
+        VERSION.get_or_init(bridge::version_name).clone().into(),
+    );
 }
 
 // ------------------------------------------------------------ sync flow
@@ -439,6 +504,10 @@ fn client_and_session(state: &Shared) -> Option<(NuvioClient, Session)> {
 /// construction: sync is generation-guarded). Returns false when the
 /// session is definitively invalid and the user must log in again.
 fn ensure_fresh_session(state: &Shared) -> bool {
+    // Single-flight: two workers refreshing with the same rotating
+    // refresh token would invalidate each other.
+    static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((client, session)) = client_and_session(state) else {
         return false;
     };
@@ -457,8 +526,10 @@ fn ensure_fresh_session(state: &Shared) -> bool {
             state.lock().unwrap().session = Some(fresh);
             true
         }
-        Err(CoreError::Network) => true, // keep session, retry later
-        Err(_) => false,
+        Err(CoreError::SessionInvalid) => false,
+        // Network / 429 / 5xx / contract: keep the stored session and
+        // retry later; only a definitive 401 forces re-login.
+        Err(_) => true,
     }
 }
 
@@ -497,6 +568,20 @@ fn spawn_poster_loading(state: Shared, generation: u64) {
             }
             if let Some(img) = images::load_artwork(&dir, &url, 342, 513) {
                 let mut s = state.lock().unwrap();
+                // Hard cap on decoded posters (~0.67 MiB each): LRU
+                // eviction keeps memory bounded on huge libraries.
+                const MAX_POSTERS: usize = 128;
+                if !s.posters.contains_key(&key) {
+                    while s.posters.len() >= MAX_POSTERS {
+                        match s.poster_order.pop_front() {
+                            Some(old) => {
+                                s.posters.remove(&old);
+                            }
+                            None => break,
+                        }
+                    }
+                    s.poster_order.push_back(key.clone());
+                }
                 s.posters.insert(key, img);
                 s.posters_dirty = true;
             }
@@ -516,7 +601,10 @@ fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>)
         .collect();
     // Continue watching: progress joined with library metadata.
     let mut continue_items: Vec<Title> = Vec::new();
-    for record in s.progress.iter().take(MAX_ROW_ITEMS) {
+    for record in s.progress.iter() {
+        if continue_items.len() >= MAX_ROW_ITEMS {
+            break;
+        }
         if record.duration > 0 && record.fraction() >= 0.97 {
             continue;
         }
@@ -601,9 +689,21 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             return;
         }
         let Some((client, session)) = client_and_session(&state) else {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_home_state(LoadState::Error);
+                    ui.set_library_state(LoadState::Error);
+                }
+            });
             return;
         };
         let Some(profile) = state.lock().unwrap().profile.clone() else {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_home_state(LoadState::Error);
+                    ui.set_library_state(LoadState::Error);
+                }
+            });
             return;
         };
         let idx = profile.profile_index;
@@ -611,28 +711,66 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
 
         let mut failures: Vec<&'static str> = Vec::new();
         let mut network_failed = false;
+        let mut session_invalid = false;
+        let stale = |generation: u64| {
+            SYNC_GENERATION.load(Ordering::SeqCst) != generation
+        };
 
         let addon_rows = match client.pull_addons(&session, effective) {
             Ok(rows) => rows,
             Err(e) => {
                 network_failed |= e == CoreError::Network;
+                session_invalid |= e == CoreError::SessionInvalid;
                 failures.push("الإضافات");
                 Vec::new()
             }
         };
+        if stale(generation) {
+            return;
+        }
         match client.pull_library(&session, idx) {
             Ok(library) => state.lock().unwrap().library = library,
             Err(e) => {
                 network_failed |= e == CoreError::Network;
+                session_invalid |= e == CoreError::SessionInvalid;
                 failures.push("المكتبة");
+                // Never retain another profile's library on failure.
+                state.lock().unwrap().library.clear();
             }
+        }
+        if stale(generation) {
+            return;
         }
         match client.pull_progress(&session, idx) {
             Ok(progress) => state.lock().unwrap().progress = progress,
             Err(e) => {
                 network_failed |= e == CoreError::Network;
+                session_invalid |= e == CoreError::SessionInvalid;
                 failures.push("تقدم المشاهدة");
+                state.lock().unwrap().progress.clear();
             }
+        }
+        if session_invalid {
+            // One refresh-and-retry, else back to login (no retry loop
+            // against a dead session showing Empty forever).
+            if ensure_fresh_session(&state) && !stale(generation) {
+                // Session was refreshed or kept; if it is still the
+                // same token, treat as expired.
+                let same = client_and_session(&state)
+                    .map(|(_, s2)| s2.access_token.expose() == session.access_token.expose())
+                    .unwrap_or(true);
+                if !same {
+                    spawn_sync(state, weak);
+                    return;
+                }
+            }
+            let state2 = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    force_login(&ui, &state2, "انتهت الجلسة. سجّل الدخول مجددًا");
+                }
+            });
+            return;
         }
         // Watched + provider presence: read for status, values of
         // credentials are never retained (presence names only).
@@ -643,14 +781,21 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
 
         // Manifests for enabled addons (configured URLs stay secret).
         let mut addons: Vec<Addon> = Vec::new();
-        for row in addon_rows.iter().filter(|r| r.enabled) {
+        let mut manifest_failed = false;
+        for row in addon_rows.iter().filter(|r| r.enabled).take(24) {
+            if stale(generation) {
+                return;
+            }
             match core::fetch_addon(row) {
                 Ok(addon) => addons.push(addon),
                 Err(e) => {
                     network_failed |= e == CoreError::Network;
-                    failures.push("بيان إضافة");
+                    manifest_failed = true;
                 }
             }
+        }
+        if manifest_failed {
+            failures.push("بيانات بعض الإضافات");
         }
         state.lock().unwrap().addons = addons.clone();
 
@@ -670,7 +815,12 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 }
             }
         }
+        // Only MAX_ROWS rows are kept; cap fetched catalogs so sync
+        // stays bounded with many addons.
+        jobs.truncate(24);
         let job_count = jobs.len();
+        let catalog_failures = Arc::new(AtomicU64::new(0));
+        let catalog_network = Arc::new(AtomicU64::new(0));
         let next = Arc::new(AtomicU64::new(0));
         let results: Arc<Mutex<Vec<(usize, String, String, Vec<Title>)>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -684,6 +834,8 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             let jobs = jobs.clone();
             let addons = addons.clone();
             let library_ids = library_ids.clone();
+            let catalog_failures = catalog_failures.clone();
+            let catalog_network = catalog_network.clone();
             handles.push(std::thread::spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst) as usize;
                 if i >= jobs.len() {
@@ -692,7 +844,8 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 let (ai, ci) = jobs[i];
                 let addon = &addons[ai];
                 let decl = &addon.manifest.catalogs[ci];
-                if let Ok(items) = core::fetch_catalog(addon, decl, 0, None) {
+                match core::fetch_catalog(addon, decl, 0, None) {
+                    Ok(items) => {
                     let titles: Vec<Title> = items
                         .iter()
                         .take(MAX_ROW_ITEMS)
@@ -704,6 +857,13 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                         decl.arabic_label(),
                         titles,
                     ));
+                    }
+                    Err(e) => {
+                        catalog_failures.fetch_add(1, Ordering::SeqCst);
+                        if e == CoreError::Network {
+                            catalog_network.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
                 }
             }));
         }
@@ -712,6 +872,12 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
         }
         if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
             return;
+        }
+        if catalog_failures.load(Ordering::SeqCst) > 0 {
+            failures.push("بعض الكتالوجات");
+            if catalog_network.load(Ordering::SeqCst) > 0 {
+                network_failed = true;
+            }
         }
         let mut catalog_rows = results.lock().unwrap().clone();
         catalog_rows.sort_by_key(|(i, _, _, _)| *i);
@@ -744,16 +910,23 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 refresh_home_models(&ui, &state2);
-                set_screen(&ui, &state2, Screen::Home);
-                // Auto-focus first item so backdrop/info are never empty.
-                let first = {
-                    let s = state2.lock().unwrap();
-                    s.rows
-                        .iter()
-                        .find_map(|(_, _, _, items)| items.first().map(|t| t.key.clone()))
-                };
-                if let Some(key) = first {
-                    focus_title(&ui, &state2, &key);
+                // Only navigate when still on the loading home; never
+                // yank the user out of Library/Settings/Title.
+                if ui.get_screen() == Screen::Home {
+                    set_screen(&ui, &state2, Screen::Home);
+                    let first = {
+                        let s = state2.lock().unwrap();
+                        if s.focused_key.is_some() {
+                            None
+                        } else {
+                            s.rows.iter().find_map(|(_, _, _, items)| {
+                                items.first().map(|t| t.key.clone())
+                            })
+                        }
+                    };
+                    if let Some(key) = first {
+                        focus_title(&ui, &state2, &key);
+                    }
                 }
             }
         });
@@ -765,26 +938,46 @@ fn force_login(ui: &PlayerWindow, state: &Shared, message: &str) {
     bridge::secure_store_delete("session");
     {
         let mut s = state.lock().unwrap();
+        s.auth_generation += 1;
+        s.device_generation += 1;
         s.session = None;
         s.profile = None;
         s.profiles.clear();
-        s.rows.clear();
-        s.library_titles.clear();
-        s.focused_key = None;
+        s.login_in_flight = false;
+        s.restoring = false;
+        clear_profile_state(&mut s);
     }
+    SYNC_GENERATION.fetch_add(1, Ordering::SeqCst);
+    clear_content_ui(ui);
     ui.set_login_busy(false);
+    ui.set_login_password(SharedString::default());
     ui.set_login_error(message.into());
     ui.set_pin_visible(false);
     set_screen(ui, state, Screen::Login);
 }
 
 fn after_login(state: Shared, weak: slint::Weak<PlayerWindow>) {
+    let generation = {
+        let mut s = state.lock().unwrap();
+        s.restoring = false;
+        s.login_in_flight = false;
+        s.auth_generation
+    };
     std::thread::spawn(move || {
         let Some((client, session)) = client_and_session(&state) else {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_login_busy(false);
+                    ui.set_login_error("تعذّر بدء الجلسة. حاول مجددًا".into());
+                }
+            });
             return;
         };
         match client.pull_profiles(&session) {
             Ok(profiles) => {
+                if state.lock().unwrap().auth_generation != generation {
+                    return;
+                }
                 state.lock().unwrap().profiles = profiles;
                 let state2 = state.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -796,6 +989,9 @@ fn after_login(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 });
             }
             Err(e) => {
+                if state.lock().unwrap().auth_generation != generation {
+                    return;
+                }
                 let message = e.arabic();
                 let state2 = state.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -816,13 +1012,19 @@ fn after_login(state: Shared, weak: slint::Weak<PlayerWindow>) {
 fn enter_profile(ui: &PlayerWindow, state: &Shared, profile: Profile) {
     {
         let mut s = state.lock().unwrap();
+        clear_profile_state(&mut s);
         s.profile = Some(profile.clone());
         s.prefs.profile_index = Some(profile.profile_index);
-        s.pin_profile = None;
-        s.pin_digits.clear();
     }
-    save_prefs(state);
+    SYNC_GENERATION.fetch_add(1, Ordering::SeqCst);
+    clear_content_ui(ui);
+    // Prefs save off the UI thread (Keystore JNI).
+    {
+        let state = state.clone();
+        std::thread::spawn(move || save_prefs(&state));
+    }
     ui.set_pin_visible(false);
+    ui.set_pin_busy(false);
     ui.set_home_state(LoadState::Loading);
     ui.set_library_state(LoadState::Loading);
     set_screen(ui, state, Screen::Home);
@@ -849,7 +1051,15 @@ fn load_backdrop(state: Shared, weak: slint::Weak<PlayerWindow>, key: String, ur
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 // Two-background protocol: next + fade; promotion in
-                // on_bg_fade_finished frees the old decode.
+                // on_bg_fade_finished frees the old decode. If a fade
+                // already completed (fade==1, no `changed` would fire
+                // again), promote the pending next first.
+                if ui.get_bg_fade() >= 0.999 {
+                    let pending = ui.get_bg_next();
+                    ui.set_bg_current(pending);
+                    ui.set_has_bg_current(true);
+                    ui.set_bg_fade(0.0);
+                }
                 ui.set_bg_next(img.to_slint());
                 ui.set_bg_fade(1.0);
             }
@@ -948,11 +1158,19 @@ fn enrich_artwork(state: Shared, weak: slint::Weak<PlayerWindow>, title: Title) 
             }
             Err(CoreError::SessionInvalid) => {
                 // Mark key invalid in Settings, fall back silently.
-                let mut s = state.lock().unwrap();
-                s.tmdb_status = TmdbState::Invalid;
-                s.prefs.tmdb_status = "invalid".into();
-                drop(s);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.tmdb_status = TmdbState::Invalid;
+                    s.tmdb_masked.clear();
+                    s.prefs.tmdb_status = "invalid".into();
+                }
                 save_prefs(&state);
+                let state2 = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        refresh_settings(&ui, &state2);
+                    }
+                });
             }
             Err(_) => {}
         }
@@ -978,6 +1196,13 @@ fn focus_title(ui: &PlayerWindow, state: &Shared, key: &str) {
         .or_else(|| title.poster.clone().map(|p| core::tmdb_resize(&p, "w1280")))
     {
         load_backdrop(state.clone(), ui.as_weak(), key.to_string(), background);
+    } else {
+        // No artwork: never keep the previous title's backdrop.
+        images::next_generation();
+        ui.set_bg_current(slint::Image::default());
+        ui.set_bg_next(slint::Image::default());
+        ui.set_has_bg_current(false);
+        ui.set_bg_fade(0.0);
     }
     enrich_artwork(state.clone(), ui.as_weak(), title);
 }
@@ -1087,11 +1312,16 @@ fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
                 });
             }
             Err(_) => {
+                let has_preview = !title.overview.is_empty();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() {
-                        // Preview data already renders; meta failure is
-                        // not a blank page.
-                        ui.set_title_state(LoadState::Ready);
+                        // Preview data renders; without it, surface a
+                        // real error state with retry.
+                        ui.set_title_state(if has_preview {
+                            LoadState::Ready
+                        } else {
+                            LoadState::Error
+                        });
                     }
                 });
             }
@@ -1195,6 +1425,8 @@ pub fn run_player() {
     );
     ui.set_splash_icon(slint::Image::from_rgba8(icon));
     ui.set_screen(Screen::Login);
+    ui.set_login_busy(true); // restoring stored session
+    bridge::set_secure_window(true);
     ui.set_home_state(LoadState::Loading);
     ui.set_library_state(LoadState::Loading);
     refresh_settings(&ui, &state);
@@ -1275,6 +1507,7 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         images::evict_to_budget(&artwork_dir());
+        state.lock().unwrap().cache_label = cache_size_label();
         let config: Option<ServerConfig> = Some(load_slot_json("server").unwrap_or_else(ServerConfig::default_config));
         let session: Option<Session> = load_slot_json("session");
         let prefs: Prefs = load_slot_json("prefs").unwrap_or_default();
@@ -1302,7 +1535,14 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak2.upgrade() {
                 ui.set_server_configured(configured);
-                ui.set_server_url(core::DEFAULT_SERVER_URL.into());
+                let stored_url = state2
+                    .lock()
+                    .unwrap()
+                    .config
+                    .as_ref()
+                    .map(|c| c.base_url.clone())
+                    .unwrap_or_else(|| core::DEFAULT_SERVER_URL.to_string());
+                ui.set_server_url(stored_url.into());
                 if let Some(email) = &session_email {
                     ui.set_login_email(email.clone().into());
                 }
@@ -1310,6 +1550,12 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
             }
         });
         if config.is_none() || session.is_none() {
+            state.lock().unwrap().restoring = false;
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_login_busy(false);
+                }
+            });
             return;
         }
         if !ensure_fresh_session(&state) {
@@ -1345,13 +1591,41 @@ fn ensure_config_from_ui(
     ui: &PlayerWindow,
     state: &Shared,
 ) -> Option<ServerConfig> {
-    if let Some(config) = state.lock().unwrap().config.clone() {
-        if config.is_configured() {
-            return Some(config);
-        }
-    }
     let url = ui.get_server_url().to_string();
     let key = ui.get_server_key().to_string();
+    if let Some(config) = state.lock().unwrap().config.clone() {
+        if config.is_configured() {
+            let url_edited = !url.trim().is_empty()
+                && url.trim().trim_end_matches('/') != config.base_url;
+            let key_edited = !key.trim().is_empty()
+                && key.trim() != config.publishable_key.expose();
+            if !url_edited && !key_edited {
+                return Some(config);
+            }
+            // Edited advanced fields: validate + save the new server.
+            let new_url = if url_edited { url.as_str() } else { &config.base_url };
+            let new_key = if key_edited {
+                key.as_str()
+            } else {
+                config.publishable_key.expose()
+            };
+            return match ServerConfig::new(new_url, new_key) {
+                Ok(new_config) => {
+                    save_slot_json("server", &new_config);
+                    state.lock().unwrap().config = Some(new_config.clone());
+                    ui.set_server_key(SharedString::default());
+                    ui.set_server_configured(true);
+                    Some(new_config)
+                }
+                Err(_) => {
+                    ui.set_login_error(
+                        "إعداد الخادم غير مكتمل. تحقق من الإعدادات المتقدمة".into(),
+                    );
+                    None
+                }
+            };
+        }
+    }
     if key.trim().is_empty()
         && (url.trim().is_empty() || url.trim().trim_end_matches('/') == core::DEFAULT_SERVER_URL)
     {
@@ -1413,16 +1687,21 @@ fn start_device_link(state: Shared, weak: slint::Weak<PlayerWindow>) {
             }
         };
         let code = start.user_code.clone();
+        let verification_uri = start.verification_uri.clone();
         let weak2 = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak2.upgrade() {
                 ui.set_device_code(code.into());
+                ui.set_device_url(verification_uri.into());
                 ui.set_device_expired(false);
                 ui.set_login_error(SharedString::default());
             }
         });
         let mut failures = 0;
-        for _ in 0..120 {
+        let mut network_gave_up = false;
+        // Bound polling to ~10 minutes regardless of interval.
+        let max_polls = (600 / start.poll_interval_secs.max(1)).min(200);
+        for _ in 0..max_polls {
             std::thread::sleep(Duration::from_secs(start.poll_interval_secs));
             if state.lock().unwrap().device_generation != generation {
                 return;
@@ -1432,6 +1711,11 @@ fn start_device_link(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 Ok(DeviceLinkStatus::Approved) => {
                     match client.device_link_exchange(&start) {
                         Ok(session) => {
+                            // Mode may have changed during exchange:
+                            // never overwrite a password session.
+                            if state.lock().unwrap().device_generation != generation {
+                                return;
+                            }
                             save_slot_json("session", &session);
                             state.lock().unwrap().session = Some(session);
                             after_login(state, weak);
@@ -1449,9 +1733,10 @@ fn start_device_link(state: Shared, weak: slint::Weak<PlayerWindow>) {
                     return;
                 }
                 Ok(DeviceLinkStatus::Expired) => break,
-                Err(_) => {
+                Err(e) => {
                     failures += 1;
                     if failures >= 3 {
+                        network_gave_up = e == CoreError::Network;
                         break;
                     }
                 }
@@ -1459,13 +1744,137 @@ fn start_device_link(state: Shared, weak: slint::Weak<PlayerWindow>) {
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
+                if network_gave_up {
+                    ui.set_login_error(
+                        "تعذّر الاتصال بالخادم. تحقق من الاتصال ثم اطلب رمزًا جديدًا"
+                            .into(),
+                    );
+                }
                 ui.set_device_expired(true);
             }
         });
     });
 }
 
+
+// ------------------------------------------------- native text entry
+// Slint TextInput never receives IME letters through GameActivity on
+// the owner's tablet, so every field opens the native Android
+// EditText sheet (TextEntryOverlay.kt) and the result lands here.
+
+fn request_text_edit(ui: &PlayerWindow, field_id: &str) {
+    match field_id {
+        "email" => bridge::show_text_entry(
+            "email",
+            "البريد الإلكتروني",
+            &ui.get_login_email(),
+            "email",
+            "name@example.com",
+            "التالي",
+        ),
+        "password" => bridge::show_text_entry(
+            "password",
+            "كلمة المرور",
+            &ui.get_login_password(),
+            "password",
+            "أدخل كلمة المرور",
+            "دخول",
+        ),
+        "server-url" => bridge::show_text_entry(
+            "server-url",
+            "رابط الخادم",
+            &ui.get_server_url(),
+            "url",
+            "https://…",
+            "تم",
+        ),
+        "server-key" => bridge::show_text_entry(
+            "server-key",
+            "المفتاح العام للخادم",
+            &ui.get_server_key(),
+            "key",
+            "اتركه فارغًا للافتراضي",
+            "تم",
+        ),
+        "tmdb-key" => {
+            bridge::set_secure_window(true);
+            bridge::show_text_entry(
+                "tmdb-key",
+                "مفتاح TMDB",
+                &ui.get_tmdb_input(),
+                "key",
+                "الصق المفتاح هنا",
+                "حفظ والتحقق",
+            );
+        }
+        _ => {}
+    }
+}
+
+fn apply_text_result(
+    ui: &PlayerWindow,
+    state: &Shared,
+    field_id: &str,
+    value: String,
+    accepted: bool,
+) {
+    if !accepted {
+        if field_id == "tmdb-key" {
+            bridge::set_secure_window(false);
+        }
+        return;
+    }
+    match field_id {
+        "email" => {
+            ui.set_login_email(value.trim().into());
+            // Chain straight into the password sheet.
+            request_text_edit(ui, "password");
+        }
+        "password" => {
+            ui.set_login_password(value.into());
+            let email = ui.get_login_email();
+            let password = ui.get_login_password();
+            ui.invoke_login_submit(email, password);
+        }
+        "server-url" => ui.set_server_url(value.trim().into()),
+        "server-key" => ui.set_server_key(value.trim().into()),
+        "tmdb-key" => {
+            bridge::set_secure_window(false);
+            ui.set_tmdb_input(value.trim().into());
+            let key = ui.get_tmdb_input();
+            if key.trim().is_empty() {
+                ui.set_tmdb_state(TmdbState::None);
+                refresh_settings(ui, state);
+            } else {
+                ui.invoke_tmdb_save(key);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
+
+    // Native text entry: Slint tap -> Kotlin EditText sheet -> result.
+    {
+        let weak = ui.as_weak();
+        ui.on_text_edit_requested(move |field_id| {
+            if let Some(ui) = weak.upgrade() {
+                request_text_edit(&ui, &field_id);
+            }
+        });
+        let weak = ui.as_weak();
+        let state = state.clone();
+        bridge::set_text_result_handler(Box::new(move |field_id, value, accepted| {
+            let weak = weak.clone();
+            let state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    apply_text_result(&ui, &state, &field_id, value, accepted);
+                }
+            });
+        }));
+    }
     // Navigation / back.
     {
         let weak = ui.as_weak();
@@ -1486,7 +1895,14 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_pin_visible() {
                 ui.set_pin_visible(false);
-                state.lock().unwrap().pin_digits.clear();
+                {
+                    let mut s = state.lock().unwrap();
+                    s.pin_digits.clear();
+                    s.pin_error_count = 0;
+                    s.auth_generation += 1;
+                }
+                ui.set_pin_error_count(0);
+                bridge::set_secure_window(true); // profiles screen
                 return;
             }
             match ui.get_screen() {
@@ -1502,7 +1918,10 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                             .unwrap_or(Screen::Home)
                     };
                     ui.set_screen(previous);
-                    bridge::set_secure_window(false);
+                    bridge::set_secure_window(matches!(
+                        previous,
+                        Screen::Login | Screen::Profiles
+                    ));
                 }
                 Screen::Library | Screen::Settings => {
                     set_screen(&ui, &state, Screen::Home);
@@ -1530,11 +1949,21 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         let state = state.clone();
         ui.on_login_submit(move |email, password| {
             let Some(ui) = weak.upgrade() else { return };
+            {
+                let mut s = state.lock().unwrap();
+                if s.restoring || s.login_in_flight {
+                    return;
+                }
+                s.login_in_flight = true;
+                s.device_generation += 1;
+            }
             if email.trim().is_empty() || password.is_empty() {
+                state.lock().unwrap().login_in_flight = false;
                 ui.set_login_error("أدخل البريد الإلكتروني وكلمة المرور".into());
                 return;
             }
             let Some(config) = ensure_config_from_ui(&ui, &state) else {
+                state.lock().unwrap().login_in_flight = false;
                 return;
             };
             ui.set_login_busy(true);
@@ -1552,8 +1981,11 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                 }
                 match result {
                     Ok(session) => {
-                        save_slot_json("session", &session);
+                        let saved = save_slot_json("session", &session);
                         state.lock().unwrap().session = Some(session);
+                        if !saved {
+                            bridge::stage("session-save-failed");
+                        }
                         let weak2 = weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak2.upgrade() {
@@ -1563,6 +1995,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                         after_login(state, weak);
                     }
                     Err(e) => {
+                        state.lock().unwrap().login_in_flight = false;
                         let message = e.arabic();
                         bridge::stage("player-auth-login-failed");
                         let _ = slint::invoke_from_event_loop(move || {
@@ -1581,6 +2014,9 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         let state = state.clone();
         ui.on_login_mode_changed(move |mode| {
             let Some(ui) = weak.upgrade() else { return };
+            if state.lock().unwrap().restoring {
+                return;
+            }
             match mode {
                 LoginMode::DeviceCode => {
                     if ensure_config_from_ui(&ui, &state).is_some() {
@@ -1629,10 +2065,14 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     let mut s = state.lock().unwrap();
                     s.pin_profile = Some(profile.clone());
                     s.pin_digits.clear();
+                    s.pin_error_count = 0;
+                    s.pin_busy = false;
                 }
                 ui.set_pin_profile_name(profile.name.clone().into());
                 ui.set_pin_length(4);
                 ui.set_pin_entered(0);
+                ui.set_pin_error_count(0);
+                ui.set_pin_busy(false);
                 ui.set_pin_error_text(SharedString::default());
                 ui.set_pin_visible(true);
                 bridge::set_secure_window(true);
@@ -1644,10 +2084,40 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
     {
         let weak = ui.as_weak();
         let state = state.clone();
+        ui.on_profiles_retry(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_login_busy(true);
+                after_login(state.clone(), ui.as_weak());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_profiles_sign_out(move || {
+            if let Some(ui) = weak.upgrade() {
+                let session = state.lock().unwrap().session.clone();
+                let config = state.lock().unwrap().config.clone();
+                std::thread::spawn(move || {
+                    if let (Some(config), Some(session)) = (config, session) {
+                        NuvioClient::new(config).sign_out(&session);
+                    }
+                });
+                force_login(&ui, &state, "");
+                ui.set_login_error(SharedString::default());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
         ui.on_pin_digit(move |digit| {
             let Some(ui) = weak.upgrade() else { return };
             let (digits, profile) = {
                 let mut s = state.lock().unwrap();
+                if s.pin_busy {
+                    return;
+                }
                 if s.pin_digits.len() < 4 {
                     s.pin_digits.push_str(&digit);
                 }
@@ -1657,7 +2127,17 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             if digits.len() < 4 {
                 return;
             }
-            let Some(profile) = profile else { return };
+            let Some(profile) = profile else {
+                state.lock().unwrap().pin_digits.clear();
+                ui.set_pin_entered(0);
+                ui.set_pin_error_text("اختر الملف الشخصي مجددًا".into());
+                return;
+            };
+            let generation = {
+                let mut s = state.lock().unwrap();
+                s.pin_busy = true;
+                s.auth_generation
+            };
             ui.set_pin_busy(true);
             let state = state.clone();
             let weak = ui.as_weak();
@@ -1669,9 +2149,23 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak.upgrade() else { return };
                     ui.set_pin_busy(false);
+                    {
+                        let mut s = state2.lock().unwrap();
+                        s.pin_busy = false;
+                        if s.auth_generation != generation {
+                            return; // cancelled/switched meanwhile
+                        }
+                    }
                     match result {
                         Some(Ok(verify)) if verify.unlocked => {
                             enter_profile(&ui, &state2, profile);
+                        }
+                        Some(Err(CoreError::SessionInvalid)) => {
+                            force_login(
+                                &ui,
+                                &state2,
+                                "انتهت الجلسة. سجّل الدخول مجددًا",
+                            );
                         }
                         Some(Err(e)) => {
                             let mut s = state2.lock().unwrap();
@@ -1683,7 +2177,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                             ui.set_pin_error_count(count);
                             ui.set_pin_error_text(e.arabic().into());
                         }
-                        _ => {
+                        Some(Ok(_)) => {
                             let mut s = state2.lock().unwrap();
                             s.pin_digits.clear();
                             s.pin_error_count += 1;
@@ -1693,6 +2187,13 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                             ui.set_pin_error_count(count);
                             ui.set_pin_error_text(
                                 "رمز PIN غير صحيح، حاول مجددًا".into(),
+                            );
+                        }
+                        None => {
+                            state2.lock().unwrap().pin_digits.clear();
+                            ui.set_pin_entered(0);
+                            ui.set_pin_error_text(
+                                "انتهت الجلسة. سجّل الدخول مجددًا".into(),
                             );
                         }
                     }
@@ -1707,6 +2208,9 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             if let Some(ui) = weak.upgrade() {
                 let len = {
                     let mut s = state.lock().unwrap();
+                    if s.pin_busy {
+                        return;
+                    }
                     s.pin_digits.pop();
                     s.pin_digits.len()
                 };
@@ -1720,7 +2224,16 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         ui.on_pin_cancelled(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_pin_visible(false);
-                state.lock().unwrap().pin_digits.clear();
+                ui.set_pin_busy(false);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.pin_digits.clear();
+                    s.pin_error_count = 0;
+                    s.pin_busy = false;
+                    s.auth_generation += 1;
+                }
+                ui.set_pin_error_count(0);
+                ui.set_pin_entered(0);
             }
         });
     }
@@ -1759,20 +2272,36 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             state.lock().unwrap().last_scroll = Some(Instant::now());
         });
     }
-    for retry in 0..3 {
+    {
         let weak = ui.as_weak();
         let state = state.clone();
-        let handler = move || {
+        ui.on_home_retry(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_home_state(LoadState::Loading);
                 spawn_sync(state.clone(), ui.as_weak());
             }
-        };
-        match retry {
-            0 => ui.on_home_retry(handler),
-            1 => ui.on_library_retry(handler),
-            _ => ui.on_title_retry(handler),
-        }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_library_retry(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_library_state(LoadState::Loading);
+                spawn_sync(state.clone(), ui.as_weak());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_title_retry(move || {
+            if let Some(ui) = weak.upgrade() {
+                if let Some(key) = state.lock().unwrap().title_key.clone() {
+                    open_title(&ui, &state, &key);
+                }
+            }
+        });
     }
 
     // Settings.
@@ -1781,6 +2310,14 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         let state = state.clone();
         ui.on_switch_profile(move || {
             if let Some(ui) = weak.upgrade() {
+                {
+                    let mut s = state.lock().unwrap();
+                    s.auth_generation += 1;
+                    s.profile = None;
+                    clear_profile_state(&mut s);
+                }
+                SYNC_GENERATION.fetch_add(1, Ordering::SeqCst);
+                clear_content_ui(&ui);
                 show_profiles(&ui, &state);
             }
         });
@@ -1808,8 +2345,14 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             let Some(ui) = weak.upgrade() else { return };
             let key = key.trim().to_string();
             if key.is_empty() {
+                ui.set_tmdb_state(TmdbState::Invalid);
                 return;
             }
+            let generation = {
+                let mut s = state.lock().unwrap();
+                s.tmdb_generation += 1;
+                s.tmdb_generation
+            };
             ui.set_tmdb_state(TmdbState::Checking);
             ui.set_tmdb_input(SharedString::default());
             let state = state.clone();
@@ -1822,8 +2365,14 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     TmdbKeyStatus::Unreachable => (TmdbState::Unreachable, true),
                     TmdbKeyStatus::Invalid => (TmdbState::Invalid, false),
                 };
+                if state.lock().unwrap().tmdb_generation != generation {
+                    return; // removed/replaced while checking
+                }
                 if stored {
                     bridge::secure_store_put("tmdb", secret.expose().as_bytes());
+                } else {
+                    // Invalid key must not leave a previous key stored.
+                    bridge::secure_store_delete("tmdb");
                 }
                 {
                     let mut s = state.lock().unwrap();
@@ -1850,15 +2399,19 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         let state = state.clone();
         ui.on_tmdb_remove(move || {
             if let Some(ui) = weak.upgrade() {
-                bridge::secure_store_delete("tmdb");
                 {
                     let mut s = state.lock().unwrap();
+                    s.tmdb_generation += 1;
                     s.tmdb_status = TmdbState::None;
                     s.tmdb_masked.clear();
                     s.prefs.tmdb_status.clear();
                 }
-                save_prefs(&state);
                 refresh_settings(&ui, &state);
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    bridge::secure_store_delete("tmdb");
+                    save_prefs(&state);
+                });
             }
         });
     }
@@ -1891,7 +2444,12 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             let state = state.clone();
             std::thread::spawn(move || {
                 images::clear_cache(&artwork_dir());
-                state.lock().unwrap().posters.clear();
+                {
+                    let mut s = state.lock().unwrap();
+                    s.posters.clear();
+                    s.poster_order.clear();
+                    s.cache_label = cache_size_label();
+                }
                 let state2 = state.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() {
