@@ -50,6 +50,11 @@ impl Secret {
         self.0.trim().is_empty()
     }
     pub fn masked_hint(&self) -> String {
+        // Short secrets are masked entirely: showing the last 4 of a
+        // 4-char typo would reveal the whole value.
+        if self.0.chars().count() < 9 {
+            return "\u{2022}\u{2022}\u{2022}\u{2022}".to_string();
+        }
         let tail: String = self.0.chars().rev().take(4).collect::<String>()
             .chars().rev().collect();
         format!("\u{2022}\u{2022}\u{2022}\u{2022}{tail}")
@@ -159,7 +164,7 @@ fn map_status(resp: &HttpResponse) -> CoreResult<()> {
         429 => Err(CoreError::RateLimited {
             retry_after_secs: resp.retry_after_secs.unwrap_or(30).min(300),
         }),
-        401 | 403 => Err(CoreError::SessionInvalid),
+        401 => Err(CoreError::SessionInvalid),
         s => Err(CoreError::Server { status: s }),
     }
 }
@@ -269,7 +274,7 @@ impl fmt::Debug for Session {
 
 impl Session {
     pub fn needs_refresh(&self) -> bool {
-        self.expires_at_unix > 0 && now_unix() + 60 >= self.expires_at_unix
+        self.expires_at_unix <= 0 || now_unix() + 60 >= self.expires_at_unix
     }
 }
 
@@ -574,7 +579,7 @@ impl NuvioClient {
             .get("expires_at")
             .and_then(|x| x.as_i64())
             .filter(|x| *x > 0)
-            .unwrap_or_else(|| now_unix() + expires_in.max(60));
+            .unwrap_or_else(|| now_unix().saturating_add(expires_in.clamp(60, 30 * 24 * 3600)));
         let user = v.get("user");
         Ok(Session {
             access_token: Secret::new(access),
@@ -659,7 +664,8 @@ impl NuvioClient {
         let user_code_raw = row
             .get("user_code")
             .and_then(|x| x.as_str())
-            .unwrap_or_default();
+            .filter(|c| !c.trim().is_empty())
+            .ok_or(CoreError::Contract("user_code"))?;
         Ok(DeviceLinkStart {
             device_code: Secret::new(
                 row.get("device_code")
@@ -690,7 +696,7 @@ impl NuvioClient {
         let status = first_row(&v)
             .and_then(|r| r.get("status"))
             .and_then(|x| x.as_str())
-            .unwrap_or("expired");
+            .ok_or(CoreError::Contract("device_poll"))?;
         Ok(match status {
             "pending" => DeviceLinkStatus::Pending,
             "approved" => DeviceLinkStatus::Approved,
@@ -755,12 +761,13 @@ impl NuvioClient {
             serde_json::json!({"p_profile_id": profile_index, "p_pin": pin}),
             session,
         )?;
-        let row = first_row(&v).cloned().unwrap_or(v);
+        let row = first_row(&v).cloned().ok_or(CoreError::Contract("pin"))?;
         let unlocked = row.get("unlocked").and_then(|x| x.as_bool()).unwrap_or(false);
         let retry = row
             .get("retry_after_seconds")
             .and_then(|x| x.as_u64())
-            .unwrap_or(0) as u32;
+            .unwrap_or(0)
+            .min(3600) as u32;
         if !unlocked && retry > 0 {
             return Err(CoreError::PinLocked { retry_after_secs: retry });
         }
@@ -946,7 +953,9 @@ impl NuvioClient {
         T: for<'de> Deserialize<'de>,
     {
         let mut all = Vec::new();
-        loop {
+        // Hard bound: a misbehaving server must not loop forever or
+        // accumulate unbounded events in memory.
+        for _page in 0..60 {
             let v = self.rpc(
                 name,
                 serde_json::json!({
@@ -974,7 +983,7 @@ impl NuvioClient {
                     advanced = true;
                 }
             }
-            if n < limit as usize || !advanced {
+            if n < limit as usize || !advanced || all.len() >= 20_000 {
                 break;
             }
         }
@@ -999,14 +1008,17 @@ pub enum DeviceLinkStatus {
 }
 
 fn first_row(v: &serde_json::Value) -> Option<&serde_json::Value> {
-    v.as_array().and_then(|a| a.first()).or(Some(v))
+    match v.as_array() {
+        Some(a) => a.first(),
+        None => Some(v),
+    }
 }
 
 pub fn format_user_code(raw: &str) -> String {
     let clean: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .take(6)
+        .take(12)
         .collect::<String>()
         .to_uppercase();
     if clean.len() == 6 {
@@ -1195,6 +1207,9 @@ impl Manifest {
 #[derive(Clone)]
 pub struct Addon {
     pub base: Secret,
+    /// Config query from the manifest URL (secret), appended to
+    /// catalog/meta requests; dropping it breaks query-config addons.
+    pub query: Option<Secret>,
     pub display_name: String,
     pub manifest: Manifest,
 }
@@ -1311,14 +1326,31 @@ fn str_vec(v: Option<&serde_json::Value>) -> Vec<String> {
 
 pub fn fetch_addon(row: &AddonRow) -> CoreResult<Addon> {
     let base = addon_base(row.manifest_url.expose())?;
-    let url = format!("{base}/manifest.json");
+    let query = row
+        .manifest_url
+        .expose()
+        .split_once('?')
+        .map(|(_, q)| q.trim().to_string())
+        .filter(|q| !q.is_empty());
+    let url = match &query {
+        Some(q) => format!("{base}/manifest.json?{q}"),
+        None => format!("{base}/manifest.json"),
+    };
     let v = get_json(&url, 256 * 1024, &[])?;
     let manifest = parse_manifest(&v)?;
     Ok(Addon {
         display_name: row.name.clone().unwrap_or_else(|| manifest.name.clone()),
         base: Secret::new(base),
+        query: query.map(Secret::new),
         manifest,
     })
+}
+
+fn with_addon_query(addon: &Addon, url: String) -> String {
+    match &addon.query {
+        Some(q) => format!("{url}?{}", q.expose()),
+        None => url,
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1399,7 +1431,7 @@ pub fn catalog_url(base: &str, kind: &str, catalog_id: &str, extras: &[(String, 
     let pairs: Vec<String> = extras
         .iter()
         .filter(|(_, v)| !v.trim().is_empty())
-        .map(|(k, v)| format!("{k}={}", encode_query(v)))
+        .map(|(k, v)| format!("{}={}", encode_query(k), encode_query(v)))
         .collect();
     if !pairs.is_empty() {
         url = format!(
@@ -1433,7 +1465,10 @@ pub fn fetch_catalog(
     if skip > 0 && decl.has_extra("skip") {
         extras.push(("skip".into(), skip.to_string()));
     }
-    let url = catalog_url(addon.base.expose(), &decl.kind, &decl.id, &extras);
+    let url = with_addon_query(
+        addon,
+        catalog_url(addon.base.expose(), &decl.kind, &decl.id, &extras),
+    );
     let v = get_json(&url, 4 * 1024 * 1024, &[])?;
     Ok(parse_catalog_response(&v))
 }
@@ -1501,7 +1536,7 @@ pub fn fetch_meta(addons: &[Addon], kind: &str, item_id: &str) -> CoreResult<Met
         if !addon.manifest.supports_meta(kind, item_id) {
             continue;
         }
-        let url = meta_url(addon.base.expose(), kind, item_id);
+        let url = with_addon_query(addon, meta_url(addon.base.expose(), kind, item_id));
         match get_json(&url, 8 * 1024 * 1024, &[]) {
             Ok(v) => {
                 if let Some(meta) = v.get("meta") {
