@@ -38,6 +38,10 @@ open class BenchGameActivity : GameActivity() {
     /** Bench pins the screen on; the player shell does not. */
     protected open val keepScreenOn: Boolean = true
 
+    /** Player shell has no playback in Phase 1: skip video surface +
+     * libmpv init/polling entirely (bench keeps the proven path). */
+    protected open val useVideoSurface: Boolean = true
+
     private lateinit var videoSurface: SurfaceView
 
     private val pickVideoLauncher =
@@ -67,7 +71,7 @@ open class BenchGameActivity : GameActivity() {
         Breadcrumbs.mark("gameactivity-oncreate-done")
         Bridge.attach(this)
         Breadcrumbs.mark("bridge-attached")
-        installVideoSurfaceBelowSlint()
+        if (useVideoSurface) installVideoSurfaceBelowSlint()
         Breadcrumbs.mark("video-surface-installed")
         Breadcrumbs.mark("bench-oncreate-done")
     }
@@ -87,7 +91,16 @@ open class BenchGameActivity : GameActivity() {
         super.onWindowFocusChanged(hasFocus)
     }
 
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        // Native text-entry sheet open: back cancels entry instead of
+        // leaving the screen / closing the app.
+        if (TextEntryOverlay.dismissAsCancel()) return
+        super.onBackPressed()
+    }
+
     override fun onDestroy() {
+        TextEntryOverlay.dismissSilently()
         PlayerController.shutdown()
         Bridge.detach(this)
         super.onDestroy()
@@ -168,13 +181,21 @@ open class BenchGameActivity : GameActivity() {
     }
 
     private fun openVideo(uri: Uri) {
-        val name = displayName(uri)
-        val pfd = contentResolver.openFileDescriptor(uri, "r")
-        if (pfd == null) {
-            Bridge.nativeStatus("تعذر فتح الملف: $name")
-            return
-        }
-        PlayerController.loadVideo(this, pfd, name)
+        // Provider IO off the main thread; failures surface as status,
+        // never as an uncaught crash in the native process.
+        Thread {
+            try {
+                val name = displayName(uri)
+                val pfd = contentResolver.openFileDescriptor(uri, "r")
+                if (pfd == null) {
+                    Bridge.nativeStatus("تعذر فتح الملف: $name")
+                    return@Thread
+                }
+                PlayerController.loadVideo(this, pfd, name)
+            } catch (e: Exception) {
+                Bridge.nativeStatus("تعذر فتح الملف: ${e.message}")
+            }
+        }.start()
     }
 
     private fun openSubtitle(uri: Uri) {
@@ -216,7 +237,11 @@ open class BenchGameActivity : GameActivity() {
     // ---- Watchdog log export via share sheet ----
 
     fun shareWatchdogLog() {
-        val files = listOf("watchdog.csv", "watchdog.json")
+        // Diagnostics bundle: crash + panic + breadcrumbs + watchdog.
+        val files = listOf(
+            "crash.txt", "last-panic.txt", "stage.txt",
+            "watchdog.csv", "watchdog.json",
+        )
             .map { File(filesDir, it) }
             .filter { it.exists() && it.length() > 0 }
         if (files.isEmpty()) {
@@ -231,7 +256,12 @@ open class BenchGameActivity : GameActivity() {
         val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/plain"
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            putExtra(Intent.EXTRA_SUBJECT, "EMBER watchdog log")
+            clipData = android.content.ClipData.newUri(
+                contentResolver, "EMBER diagnostics", uris.first(),
+            ).apply {
+                uris.drop(1).forEach { addItem(android.content.ClipData.Item(it)) }
+            }
+            putExtra(Intent.EXTRA_SUBJECT, "EMBER diagnostics")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(intent, "تصدير سجل المراقب"))
