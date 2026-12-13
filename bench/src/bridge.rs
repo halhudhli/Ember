@@ -853,7 +853,7 @@ pub use android::{
     init, open_bench, open_diagnostics, play_stream, pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
     adjust_subtitle_offset, close_player, copy_text, enter_pip, open_url,
-    replay, select_track, set_reconnect_trial, set_speed, share_text,
+    replay, select_track, set_reconnect_trial, set_speed, share_text, notify_release, add_calendar_event,
     set_files_dir, set_secure_window, show_text_entry, stage, toggle_play, version_name,
 };
 
