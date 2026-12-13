@@ -14,8 +14,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.2.0-phase1";
-pub const USER_AGENT: &str = "EMBER/0.2.0-phase1 (Android)";
+pub const VERSION: &str = "0.2.1-phase1";
+pub const USER_AGENT: &str = "EMBER/0.2.1-phase1 (Android)";
+
+// Default public client config for the hosted account service. The
+// publishable (anon) key is designed to ship in clients; row-level
+// security is the boundary. It is NOT a service-role/secret key.
+// Self-hosted users can override both values in login advanced settings.
+pub const DEFAULT_SERVER_URL: &str = "https://api.nuvio.tv";
+pub const DEFAULT_PUBLISHABLE_KEY: &str = "sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN";
+pub const DEFAULT_FALLBACK_URL: &str = "https://api-two.nuvioapp.space";
+
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -98,7 +107,7 @@ impl CoreError {
             CoreError::Server { status } => format!("خطأ من الخادم ({status}). حاول مجددًا"),
             CoreError::Contract(_) => "رد غير متوقع من الخادم. حاول مجددًا".into(),
             CoreError::NotConfigured => {
-                "أدخل رابط الخادم ومفتاحه العام أولًا (إعداد مرة واحدة)".into()
+                "إعداد الخادم غير مكتمل. تحقق من الإعدادات المتقدمة".into()
             }
             CoreError::HttpOnlyAddon => "إضافة غير آمنة (http) لا تُستخدم".into(),
         }
@@ -229,6 +238,13 @@ impl ServerConfig {
             publishable_key: Secret::new(key.trim()),
             fallback_url: None,
         })
+    }
+    pub fn default_config() -> Self {
+        ServerConfig {
+            base_url: DEFAULT_SERVER_URL.to_string(),
+            publishable_key: Secret::new(DEFAULT_PUBLISHABLE_KEY),
+            fallback_url: Some(DEFAULT_FALLBACK_URL.to_string()),
+        }
     }
     pub fn is_configured(&self) -> bool {
         self.base_url.starts_with("https://") && !self.publishable_key.is_empty()
