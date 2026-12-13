@@ -1,5 +1,9 @@
 package app.ember.bench
 
+import android.content.Context
+import android.content.Intent
+import android.view.WindowManager
+import java.io.File
 import java.lang.ref.WeakReference
 
 /**
@@ -10,8 +14,12 @@ import java.lang.ref.WeakReference
 object Bridge {
     private var activityRef: WeakReference<BenchGameActivity>? = null
 
+    @Volatile
+    private var appContext: Context? = null
+
     fun attach(activity: BenchGameActivity) {
         activityRef = WeakReference(activity)
+        appContext = activity.applicationContext
     }
 
     fun detach(activity: BenchGameActivity) {
@@ -48,6 +56,66 @@ object Bridge {
     @JvmStatic
     fun shareWatchdogLog() {
         activity()?.runOnUiThread { activity()?.shareWatchdogLog() }
+    }
+
+    // ---- Phase 1 shell bridge (Rust -> Kotlin) ----
+
+    @JvmStatic
+    fun openBench() {
+        activity()?.runOnUiThread {
+            activity()?.startActivity(
+                Intent(activity(), BenchActivity::class.java),
+            )
+        }
+    }
+
+    @JvmStatic
+    fun openDiagnostics() {
+        activity()?.runOnUiThread {
+            activity()?.startActivity(
+                Intent(activity(), CrashActivity::class.java),
+            )
+        }
+    }
+
+    /** FLAG_SECURE while login/PIN/key entry is visible. */
+    @JvmStatic
+    fun setSecureWindow(on: Boolean) {
+        activity()?.runOnUiThread {
+            val window = activity()?.window ?: return@runOnUiThread
+            if (on) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+
+    @JvmStatic
+    fun cacheDirPath(): String? =
+        appContext?.let { File(it.cacheDir, "ember").apply { mkdirs() }.absolutePath }
+
+    @JvmStatic
+    fun versionName(): String = try {
+        appContext?.packageManager
+            ?.getPackageInfo(appContext!!.packageName, 0)?.versionName
+            ?: "0.2.0-phase1"
+    } catch (_: Exception) {
+        "0.2.0-phase1"
+    }
+
+    // SecureStore: called from Rust worker threads only.
+    @JvmStatic
+    fun secureStoreGet(slot: String): ByteArray? =
+        appContext?.let { SecureStore.get(it, slot) }
+
+    @JvmStatic
+    fun secureStorePut(slot: String, bytes: ByteArray): Boolean =
+        appContext?.let { SecureStore.put(it, slot, bytes) } ?: false
+
+    @JvmStatic
+    fun secureStoreDelete(slot: String) {
+        appContext?.let { SecureStore.delete(it, slot) }
     }
 
     // Implemented in Rust (bench/src/bridge.rs).
