@@ -84,16 +84,21 @@ class EmberApplication : Application() {
         // crash must leave the diagnostics process untouched; the
         // report is read on next launch).
         val process = getProcessName()
-        val isBench = process.endsWith(":bench")
-        Thread { Breadcrumbs.mark(if (isBench) "bench-app-start" else "app-start") }.start()
-        if (isBench) return
+        val isNative = process.endsWith(":bench") || process.endsWith(":player")
+        val label = when {
+            process.endsWith(":bench") -> "bench-app-start"
+            process.endsWith(":player") -> "player-app-start"
+            else -> "app-start"
+        }
+        Thread { Breadcrumbs.mark(label) }.start()
+        if (isNative) return
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
                 val sw = StringWriter()
                 error.printStackTrace(PrintWriter(sw))
                 val report = buildString {
-                    appendLine("EMBER Bench crash")
+                    appendLine("EMBER crash")
                     appendLine("thread: ${thread.name}")
                     appendLine()
                     appendLine(sw.toString())
@@ -138,19 +143,24 @@ class CrashActivity : Activity() {
             setPadding(32, 32, 32, 32)
             setTextIsSelectable(true)
         }
+        fun launch(target: Class<*>, mark: String) {
+            // Synchronous tiny deletes: they must finish before the
+            // new breadcrumb trail starts, or the delete could land
+            // after the first marks and wipe them.
+            File(filesDir, "crash.txt").delete()
+            File(filesDir, "last-panic.txt").delete()
+            File(filesDir, "stage.txt").delete()
+            Breadcrumbs.init(this@CrashActivity)
+            Breadcrumbs.mark(mark)
+            startActivity(Intent(this@CrashActivity, target))
+        }
         val run = Button(this).apply {
-            this.text = "تشغيل الاختبار"
-            setOnClickListener {
-                // Synchronous tiny deletes: they must finish before the
-                // new breadcrumb trail starts, or the delete could land
-                // after the first marks and wipe them.
-                File(filesDir, "crash.txt").delete()
-                File(filesDir, "last-panic.txt").delete()
-                File(filesDir, "stage.txt").delete()
-                Breadcrumbs.init(this@CrashActivity)
-                Breadcrumbs.mark("run-test-tapped")
-                startActivity(Intent(this@CrashActivity, BenchActivity::class.java))
-            }
+            this.text = "تشغيل EMBER"
+            setOnClickListener { launch(PlayerLoaderActivity::class.java, "run-player-tapped") }
+        }
+        val runBench = Button(this).apply {
+            this.text = "تشغيل الاختبار (Bench)"
+            setOnClickListener { launch(BenchActivity::class.java, "run-test-tapped") }
         }
         val copy = Button(this).apply {
             this.text = "نسخ التقرير"
@@ -166,7 +176,7 @@ class CrashActivity : Activity() {
                     Intent.createChooser(
                         Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "EMBER Bench crash report")
+                            putExtra(Intent.EXTRA_SUBJECT, "EMBER crash report")
                             putExtra(Intent.EXTRA_TEXT, report)
                         },
                         "مشاركة التقرير",
@@ -190,6 +200,7 @@ class CrashActivity : Activity() {
             setBackgroundColor(Color.rgb(24, 8, 8))
             gravity = Gravity.TOP
             addView(run)
+            addView(runBench)
             addView(copy)
             addView(share)
             addView(clear)
@@ -252,5 +263,28 @@ class CrashActivity : Activity() {
     private companion object {
         const val MAX_DISPLAY_CHARS = 48 * 1024
         const val MAX_FILE_CHARS = 64 * 1024
+    }
+}
+
+/**
+ * Launcher entry (main process, no native load, no report reads):
+ * straight to the player unless a crash/panic report is waiting, in
+ * which case the diagnostics screen is the support channel (the
+ * owner has no computer/adb).
+ */
+class LauncherActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Breadcrumbs.init(this)
+        val hasReport = File(filesDir, "crash.txt").exists() ||
+            File(filesDir, "last-panic.txt").exists()
+        startActivity(
+            Intent(
+                this,
+                if (hasReport) CrashActivity::class.java
+                else PlayerLoaderActivity::class.java,
+            ),
+        )
+        finish()
     }
 }
