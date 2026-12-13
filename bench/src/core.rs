@@ -1,0 +1,1980 @@
+//! EMBER Phase 1 core: read-only Nuvio sync, Stremio catalog/meta,
+//! optional TMDB artwork enrichment. All network shapes follow
+//! ember-phase1/{nuvio,catalog}-spec.md. There are deliberately NO
+//! write-back methods anywhere in this module: read-only is enforced
+//! by the absence of push/delete calls, not by a flag.
+//!
+//! Secrets (session tokens, configured addon URLs, server key, TMDB
+//! key) are held in `Secret` (redacted Debug) and never logged.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::Read;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub const VERSION: &str = "0.2.0-phase1";
+pub const USER_AGENT: &str = "EMBER/0.2.0-phase1 (Android)";
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Opaque secret string: Debug/Display are redacted, bytes are wiped
+/// on drop on a best-effort basis.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Secret(s.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+    pub fn masked_hint(&self) -> String {
+        let tail: String = self.0.chars().rev().take(4).collect::<String>()
+            .chars().rev().collect();
+        format!("\u{2022}\u{2022}\u{2022}\u{2022}{tail}")
+    }
+}
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Secret(\u{2022}\u{2022}\u{2022})")
+    }
+}
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\u{2022}\u{2022}\u{2022}")
+    }
+}
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // Best-effort wipe; the allocation may have been copied by
+        // serde/HTTP layers, so this is hygiene, not a guarantee.
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        for b in bytes.iter_mut() {
+            *b = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoreError {
+    Network,
+    RateLimited { retry_after_secs: u64 },
+    SessionInvalid,
+    InvalidCredentials,
+    PinLocked { retry_after_secs: u32 },
+    Server { status: u16 },
+    Contract(&'static str),
+    NotConfigured,
+    HttpOnlyAddon,
+}
+
+impl CoreError {
+    /// Arabic user-facing message; never contains server bodies/URLs.
+    pub fn arabic(&self) -> String {
+        match self {
+            CoreError::Network => "تعذّر الاتصال بالخادم. تحقق من الاتصال ثم حاول مجددًا".into(),
+            CoreError::RateLimited { retry_after_secs } => {
+                format!("طلبات كثيرة الآن. حاول بعد {retry_after_secs} ثانية")
+            }
+            CoreError::SessionInvalid => "انتهت الجلسة. سجّل الدخول مجددًا".into(),
+            CoreError::InvalidCredentials => {
+                "البريد الإلكتروني أو كلمة المرور غير صحيحة".into()
+            }
+            CoreError::PinLocked { retry_after_secs } => {
+                format!("الملف مقفل مؤقتًا. حاول بعد {retry_after_secs} ثانية")
+            }
+            CoreError::Server { status } => format!("خطأ من الخادم ({status}). حاول مجددًا"),
+            CoreError::Contract(_) => "رد غير متوقع من الخادم. حاول مجددًا".into(),
+            CoreError::NotConfigured => {
+                "أدخل رابط الخادم ومفتاحه العام أولًا (إعداد مرة واحدة)".into()
+            }
+            CoreError::HttpOnlyAddon => "إضافة غير آمنة (http) لا تُستخدم".into(),
+        }
+    }
+}
+
+pub type CoreResult<T> = Result<T, CoreError>;
+
+// ---------------------------------------------------------------- HTTP
+
+fn agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .user_agent(USER_AGENT)
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub retry_after_secs: Option<u64>,
+}
+
+fn read_capped(resp: ureq::http::Response<ureq::Body>, cap: usize) -> CoreResult<HttpResponse> {
+    let status = resp.status().as_u16();
+    let retry_after_secs = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let mut body = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((cap + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|_| CoreError::Network)?;
+    if body.len() > cap {
+        return Err(CoreError::Contract("response-too-large"));
+    }
+    Ok(HttpResponse { status, body, retry_after_secs })
+}
+
+fn map_status(resp: &HttpResponse) -> CoreResult<()> {
+    match resp.status {
+        200..=299 => Ok(()),
+        429 => Err(CoreError::RateLimited {
+            retry_after_secs: resp.retry_after_secs.unwrap_or(30).min(300),
+        }),
+        401 | 403 => Err(CoreError::SessionInvalid),
+        s => Err(CoreError::Server { status: s }),
+    }
+}
+
+/// GET JSON with size cap. URL is never logged.
+pub fn get_json(url: &str, cap: usize, headers: &[(&str, &str)]) -> CoreResult<serde_json::Value> {
+    let mut req = agent(20).get(url).header("Accept", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req.call().map_err(|_| CoreError::Network)?;
+    let resp = read_capped(resp, cap)?;
+    map_status(&resp)?;
+    serde_json::from_slice(&resp.body).map_err(|_| CoreError::Contract("json"))
+}
+
+/// GET raw bytes (artwork) with size cap.
+pub fn get_bytes(url: &str, cap: usize) -> CoreResult<Vec<u8>> {
+    let resp = agent(30)
+        .get(url)
+        .header("Accept", "image/jpeg,image/png,image/*")
+        .call()
+        .map_err(|_| CoreError::Network)?;
+    let resp = read_capped(resp, cap)?;
+    map_status(&resp)?;
+    Ok(resp.body)
+}
+
+// ------------------------------------------------------------- encoding
+
+/// RFC 3986 path-segment encoding; `keep_colon` for meta ids.
+pub fn encode_segment(s: &str, keep_colon: bool) -> String {
+    let mut out = String::new();
+    for &b in s.as_bytes() {
+        let ok = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~')
+            || (keep_colon && b == b':');
+        if ok {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Query-value encoding (space as %20).
+pub fn encode_query(s: &str) -> String {
+    encode_segment(s, false)
+}
+
+// ------------------------------------------------------------ Nuvio API
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub base_url: String,
+    pub publishable_key: Secret,
+    #[serde(default)]
+    pub fallback_url: Option<String>,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ServerConfig(redacted)")
+    }
+}
+
+impl ServerConfig {
+    pub fn new(base_url: &str, key: &str) -> CoreResult<Self> {
+        let base = base_url.trim().trim_end_matches('/').to_string();
+        if !base.starts_with("https://") || key.trim().is_empty() {
+            return Err(CoreError::NotConfigured);
+        }
+        Ok(ServerConfig {
+            base_url: base,
+            publishable_key: Secret::new(key.trim()),
+            fallback_url: None,
+        })
+    }
+    pub fn is_configured(&self) -> bool {
+        self.base_url.starts_with("https://") && !self.publishable_key.is_empty()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub access_token: Secret,
+    pub refresh_token: Secret,
+    pub expires_at_unix: i64,
+    pub user_id: String,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Session(redacted)")
+    }
+}
+
+impl Session {
+    pub fn needs_refresh(&self) -> bool {
+        self.expires_at_unix > 0 && now_unix() + 60 >= self.expires_at_unix
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub profile_index: u8,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar_color_hex: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub uses_primary_addons: bool,
+    #[serde(default)]
+    pub pin_enabled: bool,
+    #[serde(default)]
+    pub pin_locked_until: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PinVerify {
+    pub unlocked: bool,
+    pub retry_after_secs: u32,
+}
+
+#[derive(Clone)]
+pub struct AddonRow {
+    /// Configured manifest URL: secret, never displayed/logged.
+    pub manifest_url: Secret,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub sort_order: i64,
+}
+
+impl fmt::Debug for AddonRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AddonRow(name={:?}, enabled={})", self.name, self.enabled)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibraryItem {
+    pub content_id: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub poster: Option<String>,
+    #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
+    pub logo: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub release_info: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub imdb_rating: Option<f64>,
+    #[serde(default, deserialize_with = "de_string_vec")]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProgressRecord {
+    #[serde(default)]
+    pub content_id: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub video_id: String,
+    #[serde(default)]
+    pub season: Option<i64>,
+    #[serde(default)]
+    pub episode: Option<i64>,
+    #[serde(default)]
+    pub position: i64,
+    #[serde(default)]
+    pub duration: i64,
+    #[serde(default)]
+    pub last_watched: i64,
+    #[serde(default)]
+    pub progress_key: String,
+}
+
+impl ProgressRecord {
+    pub fn key(&self) -> String {
+        if !self.progress_key.trim().is_empty() {
+            return self.progress_key.clone();
+        }
+        match (self.season, self.episode) {
+            (Some(s), Some(e)) => format!("{}_s{}e{}", self.content_id, s, e),
+            _ => self.content_id.clone(),
+        }
+    }
+    pub fn fraction(&self) -> f32 {
+        if self.duration > 0 {
+            (self.position as f64 / self.duration as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchedItem {
+    #[serde(default)]
+    pub content_id: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub season: Option<i64>,
+    #[serde(default)]
+    pub episode: Option<i64>,
+    #[serde(default, deserialize_with = "de_watched_at")]
+    pub watched_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeltaOp {
+    Upsert,
+    Delete,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeltaEvent<T> {
+    pub event_id: i64,
+    pub op: DeltaOp,
+    pub item: T,
+}
+
+// Tolerant deserializers ------------------------------------------------
+
+pub fn de_opt_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(_) => None,
+    })
+}
+
+pub fn de_opt_f64<'de, D>(d: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n.as_f64().filter(|x| *x > 0.0),
+        Some(serde_json::Value::String(s)) => {
+            s.trim().parse::<f64>().ok().filter(|x| *x > 0.0)
+        }
+        _ => None,
+    })
+}
+
+pub fn de_string_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::Array(a)) => a
+            .into_iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => vec![s],
+        _ => Vec::new(),
+    })
+}
+
+/// watched_at may be epoch ms or a packed YYYYMMDDHHmmss value.
+pub fn normalize_watched_at(raw: i64) -> i64 {
+    // Packed form is 14 digits starting with a plausible year.
+    if (20_000_101_000_000..=21_001_231_235_959).contains(&raw) {
+        let s = raw.to_string();
+        if s.len() == 14 {
+            let (y, mo, d, h, mi, sec) = (
+                s[0..4].parse::<i64>().unwrap_or(0),
+                s[4..6].parse::<i64>().unwrap_or(0),
+                s[6..8].parse::<i64>().unwrap_or(0),
+                s[8..10].parse::<i64>().unwrap_or(0),
+                s[10..12].parse::<i64>().unwrap_or(0),
+                s[12..14].parse::<i64>().unwrap_or(0),
+            );
+            if (1..=12).contains(&mo) && (1..=31).contains(&d) {
+                // Days since epoch (civil algorithm), UTC.
+                let yy = if mo <= 2 { y - 1 } else { y };
+                let era = yy.div_euclid(400);
+                let yoe = yy - era * 400;
+                let mp = (mo + 9) % 12;
+                let doy = (153 * mp + 2) / 5 + d - 1;
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                let days = era * 146_097 + doe - 719_468;
+                return ((days * 24 + h) * 3600 + mi * 60 + sec) * 1000;
+            }
+        }
+    }
+    raw
+}
+
+pub fn de_watched_at<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    let raw = match v {
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    Ok(normalize_watched_at(raw))
+}
+
+// ------------------------------------------------------- Nuvio client
+
+/// Read-only Nuvio client. No push/delete methods exist by design.
+pub struct NuvioClient {
+    pub config: ServerConfig,
+}
+
+impl NuvioClient {
+    pub fn new(config: ServerConfig) -> Self {
+        NuvioClient { config }
+    }
+
+    fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        bearer: Option<&str>,
+        cap: usize,
+    ) -> CoreResult<serde_json::Value> {
+        if !self.config.is_configured() {
+            return Err(CoreError::NotConfigured);
+        }
+        let url = format!("{}{}", self.config.base_url, path);
+        let auth = format!(
+            "Bearer {}",
+            bearer.unwrap_or_else(|| self.config.publishable_key.expose())
+        );
+        let resp = agent(30)
+            .post(&url)
+            .header("apikey", self.config.publishable_key.expose())
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .send(serde_json::to_vec(body).unwrap_or_default())
+            .map_err(|_| CoreError::Network)?;
+        let resp = read_capped(resp, cap)?;
+        map_status(&resp)?;
+        if resp.body.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_slice(&resp.body).map_err(|_| CoreError::Contract("json"))
+    }
+
+    fn rpc(
+        &self,
+        name: &str,
+        params: serde_json::Value,
+        session: &Session,
+    ) -> CoreResult<serde_json::Value> {
+        self.post_json(
+            &format!("/rest/v1/rpc/{name}"),
+            &params,
+            Some(session.access_token.expose()),
+            8 * 1024 * 1024,
+        )
+    }
+
+    fn parse_session(&self, v: &serde_json::Value) -> CoreResult<Session> {
+        let access = v
+            .get("access_token")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::Contract("access_token"))?;
+        let refresh = v
+            .get("refresh_token")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::Contract("refresh_token"))?;
+        let expires_in = v.get("expires_in").and_then(|x| x.as_i64()).unwrap_or(3600);
+        let expires_at = v
+            .get("expires_at")
+            .and_then(|x| x.as_i64())
+            .filter(|x| *x > 0)
+            .unwrap_or_else(|| now_unix() + expires_in.max(60));
+        let user = v.get("user");
+        Ok(Session {
+            access_token: Secret::new(access),
+            refresh_token: Secret::new(refresh),
+            expires_at_unix: expires_at,
+            user_id: user
+                .and_then(|u| u.get("id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            email: user
+                .and_then(|u| u.get("email"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        })
+    }
+
+    pub fn sign_in_email(&self, email: &str, password: &str) -> CoreResult<Session> {
+        let body = serde_json::json!({"email": email.trim(), "password": password});
+        match self.post_json("/auth/v1/token?grant_type=password", &body, None, 256 * 1024) {
+            Ok(v) => self.parse_session(&v),
+            Err(CoreError::SessionInvalid) => Err(CoreError::InvalidCredentials),
+            Err(CoreError::Server { status: 400 }) => Err(CoreError::InvalidCredentials),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn refresh_session(&self, refresh_token: &Secret) -> CoreResult<Session> {
+        let body = serde_json::json!({"refresh_token": refresh_token.expose()});
+        let v = self.post_json(
+            "/auth/v1/token?grant_type=refresh_token",
+            &body,
+            None,
+            256 * 1024,
+        )?;
+        self.parse_session(&v)
+    }
+
+    pub fn validate_session(&self, session: &Session) -> CoreResult<()> {
+        if !self.config.is_configured() {
+            return Err(CoreError::NotConfigured);
+        }
+        let url = format!("{}/auth/v1/user", self.config.base_url);
+        let auth = format!("Bearer {}", session.access_token.expose());
+        let resp = agent(20)
+            .get(&url)
+            .header("apikey", self.config.publishable_key.expose())
+            .header("Authorization", &auth)
+            .call()
+            .map_err(|_| CoreError::Network)?;
+        let resp = read_capped(resp, 256 * 1024)?;
+        map_status(&resp)?;
+        Ok(())
+    }
+
+    pub fn sign_out(&self, session: &Session) {
+        let _ = self.post_json(
+            "/auth/v1/logout",
+            &serde_json::json!({}),
+            Some(session.access_token.expose()),
+            64 * 1024,
+        );
+    }
+
+    // Device-link (TV login). Codes/nonces are memory-only secrets.
+    pub fn device_link_start(&self, device_name: &str) -> CoreResult<DeviceLinkStart> {
+        let nonce = random_uuid();
+        let redirect = format!("{}/link", self.config.base_url);
+        let body = serde_json::json!({
+            "p_device_nonce": nonce,
+            "p_redirect_base_url": redirect,
+            "p_device_name": device_name,
+            "p_device_type": "mobile",
+        });
+        let v = self.post_json(
+            "/rest/v1/rpc/start_device_login_session",
+            &body,
+            None,
+            256 * 1024,
+        )?;
+        let row = first_row(&v).ok_or(CoreError::Contract("device_link"))?;
+        let user_code_raw = row
+            .get("user_code")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default();
+        Ok(DeviceLinkStart {
+            device_code: Secret::new(
+                row.get("device_code")
+                    .and_then(|x| x.as_str())
+                    .ok_or(CoreError::Contract("device_code"))?,
+            ),
+            nonce: Secret::new(nonce),
+            user_code: format_user_code(user_code_raw),
+            verification_uri: row
+                .get("verification_uri_complete")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            poll_interval_secs: row
+                .get("poll_interval_seconds")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(3)
+                .clamp(2, 10),
+        })
+    }
+
+    pub fn device_link_poll(&self, start: &DeviceLinkStart) -> CoreResult<DeviceLinkStatus> {
+        let body = serde_json::json!({
+            "p_code": start.device_code.expose(),
+            "p_device_nonce": start.nonce.expose(),
+        });
+        let v = self.post_json("/rest/v1/rpc/poll_tv_login_session", &body, None, 64 * 1024)?;
+        let status = first_row(&v)
+            .and_then(|r| r.get("status"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("expired");
+        Ok(match status {
+            "pending" => DeviceLinkStatus::Pending,
+            "approved" => DeviceLinkStatus::Approved,
+            _ => DeviceLinkStatus::Expired,
+        })
+    }
+
+    pub fn device_link_exchange(&self, start: &DeviceLinkStart) -> CoreResult<Session> {
+        let body = serde_json::json!({
+            "code": start.device_code.expose(),
+            "device_nonce": start.nonce.expose(),
+        });
+        let v = self.post_json("/functions/v1/tv-logins-exchange", &body, None, 256 * 1024)?;
+        let mut session = self.parse_session(&v)?;
+        if session.user_id.is_empty() {
+            // Fetch user with the fresh token (spec §2.2).
+            if self.validate_session(&session).is_ok() {
+                if let Ok(user) = self.fetch_user(&session) {
+                    session.user_id = user.0;
+                    session.email = user.1;
+                }
+            }
+        }
+        Ok(session)
+    }
+
+    fn fetch_user(&self, session: &Session) -> CoreResult<(String, Option<String>)> {
+        let url = format!("{}/auth/v1/user", self.config.base_url);
+        let auth = format!("Bearer {}", session.access_token.expose());
+        let v = get_json(
+            &url,
+            256 * 1024,
+            &[
+                ("apikey", self.config.publishable_key.expose()),
+                ("Authorization", &auth),
+            ],
+        )?;
+        Ok((
+            v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            v.get("email").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        ))
+    }
+
+    pub fn pull_profiles(&self, session: &Session) -> CoreResult<Vec<Profile>> {
+        let v = self.rpc("sync_pull_profiles", serde_json::json!({}), session)?;
+        let mut profiles: Vec<Profile> =
+            serde_json::from_value(v).map_err(|_| CoreError::Contract("profiles"))?;
+        profiles.retain(|p| (1..=6).contains(&p.profile_index));
+        profiles.sort_by_key(|p| p.profile_index);
+        Ok(profiles)
+    }
+
+    /// Server-verified PIN. The PIN is never stored anywhere.
+    pub fn verify_pin(
+        &self,
+        session: &Session,
+        profile_index: u8,
+        pin: &str,
+    ) -> CoreResult<PinVerify> {
+        let v = self.rpc(
+            "verify_profile_pin",
+            serde_json::json!({"p_profile_id": profile_index, "p_pin": pin}),
+            session,
+        )?;
+        let row = first_row(&v).cloned().unwrap_or(v);
+        let unlocked = row.get("unlocked").and_then(|x| x.as_bool()).unwrap_or(false);
+        let retry = row
+            .get("retry_after_seconds")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0) as u32;
+        if !unlocked && retry > 0 {
+            return Err(CoreError::PinLocked { retry_after_secs: retry });
+        }
+        Ok(PinVerify { unlocked, retry_after_secs: retry })
+    }
+
+    pub fn pull_addons(
+        &self,
+        session: &Session,
+        effective_profile_index: u8,
+    ) -> CoreResult<Vec<AddonRow>> {
+        if !self.config.is_configured() {
+            return Err(CoreError::NotConfigured);
+        }
+        let url = format!(
+            "{}/rest/v1/addons?profile_id=eq.{}&order=sort_order.asc&select=url,name,enabled,sort_order",
+            self.config.base_url, effective_profile_index
+        );
+        let auth = format!("Bearer {}", session.access_token.expose());
+        let v = match get_json(
+            &url,
+            1024 * 1024,
+            &[
+                ("apikey", self.config.publishable_key.expose()),
+                ("Authorization", &auth),
+            ],
+        ) {
+            Ok(v) => v,
+            Err(CoreError::Server { .. }) => {
+                // Explicit select may be rejected; fall back to all columns.
+                let url2 = format!(
+                    "{}/rest/v1/addons?profile_id=eq.{}&order=sort_order.asc",
+                    self.config.base_url, effective_profile_index
+                );
+                get_json(
+                    &url2,
+                    1024 * 1024,
+                    &[
+                        ("apikey", self.config.publishable_key.expose()),
+                        ("Authorization", &auth),
+                    ],
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(parse_addon_rows(&v))
+    }
+
+    pub fn pull_library(&self, session: &Session, idx: u8) -> CoreResult<Vec<LibraryItem>> {
+        // Cursor-before-snapshot, then delta (spec §5.2). Delta failure
+        // keeps the snapshot; it never discards good data.
+        let cursor = self.delta_cursor(session, idx, "sync_get_library_delta_cursor").ok();
+        let mut items: Vec<LibraryItem> = Vec::new();
+        let mut offset = 0u32;
+        loop {
+            let v = self.rpc(
+                "sync_pull_library",
+                serde_json::json!({"p_profile_id": idx, "p_limit": 500, "p_offset": offset}),
+                session,
+            )?;
+            let page: Vec<LibraryItem> =
+                serde_json::from_value(v).map_err(|_| CoreError::Contract("library"))?;
+            let n = page.len();
+            items.extend(page);
+            if n < 500 {
+                break;
+            }
+            offset += 500;
+            if offset > 20_000 {
+                break;
+            }
+        }
+        if let Some(since) = cursor {
+            if let Ok(events) = self.pull_delta::<LibraryItem>(
+                session,
+                idx,
+                "sync_pull_library_delta",
+                since,
+                500,
+            ) {
+                apply_library_delta(&mut items, &events);
+            }
+        }
+        items.sort_by(|a, b| b.added_at.cmp(&a.added_at));
+        Ok(items)
+    }
+
+    pub fn pull_progress(
+        &self,
+        session: &Session,
+        idx: u8,
+    ) -> CoreResult<Vec<ProgressRecord>> {
+        let cursor = self
+            .delta_cursor(session, idx, "sync_get_watch_progress_delta_cursor")
+            .ok();
+        let v = self.rpc(
+            "sync_pull_watch_progress",
+            serde_json::json!({"p_profile_id": idx}),
+            session,
+        )?;
+        let mut items: Vec<ProgressRecord> =
+            serde_json::from_value(v).map_err(|_| CoreError::Contract("progress"))?;
+        if let Some(since) = cursor {
+            if let Ok(events) = self.pull_delta::<ProgressRecord>(
+                session,
+                idx,
+                "sync_pull_watch_progress_delta",
+                since,
+                900,
+            ) {
+                apply_progress_delta(&mut items, &events);
+            }
+        }
+        items.sort_by(|a, b| b.last_watched.cmp(&a.last_watched));
+        Ok(items)
+    }
+
+    pub fn pull_watched(&self, session: &Session, idx: u8) -> CoreResult<Vec<WatchedItem>> {
+        let mut items = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let v = self.rpc(
+                "sync_pull_watched_items",
+                serde_json::json!({"p_profile_id": idx, "p_page": page, "p_page_size": 900}),
+                session,
+            )?;
+            let batch: Vec<WatchedItem> =
+                serde_json::from_value(v).map_err(|_| CoreError::Contract("watched"))?;
+            let n = batch.len();
+            items.extend(batch);
+            if n < 900 || page > 20 {
+                break;
+            }
+            page += 1;
+        }
+        Ok(items)
+    }
+
+    /// Provider presence only (masked): Phase 1 does not need the
+    /// credential values, so they are dropped immediately after parse.
+    pub fn pull_provider_presence(
+        &self,
+        session: &Session,
+        idx: u8,
+    ) -> CoreResult<Vec<String>> {
+        let v = self.rpc(
+            "sync_pull_provider_credentials",
+            serde_json::json!({"p_profile_id": idx}),
+            session,
+        )?;
+        let mut names = Vec::new();
+        if let Some(rows) = v.as_array() {
+            for row in rows {
+                if let Some(p) = row.get("provider").and_then(|x| x.as_str()) {
+                    names.push(p.to_string());
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    fn delta_cursor(&self, session: &Session, idx: u8, name: &str) -> CoreResult<i64> {
+        let v = self.rpc(name, serde_json::json!({"p_profile_id": idx}), session)?;
+        Ok(v.as_i64()
+            .or_else(|| first_row(&v).and_then(|r| r.as_i64()))
+            .or_else(|| {
+                first_row(&v)
+                    .and_then(|r| r.get("cursor").or_else(|| r.get("event_id")))
+                    .and_then(|x| x.as_i64())
+            })
+            .unwrap_or(0))
+    }
+
+    fn pull_delta<T>(
+        &self,
+        session: &Session,
+        idx: u8,
+        name: &str,
+        mut since: i64,
+        limit: u32,
+    ) -> CoreResult<Vec<DeltaEvent<T>>>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let mut all = Vec::new();
+        loop {
+            let v = self.rpc(
+                name,
+                serde_json::json!({
+                    "p_profile_id": idx,
+                    "p_since_event_id": since,
+                    "p_limit": limit,
+                }),
+                session,
+            )?;
+            let rows = v.as_array().cloned().unwrap_or_default();
+            let n = rows.len();
+            let mut advanced = false;
+            for row in rows {
+                let event_id = row.get("event_id").and_then(|x| x.as_i64()).unwrap_or(0);
+                let op = match row.get("operation").and_then(|x| x.as_str()) {
+                    Some("upsert") => DeltaOp::Upsert,
+                    Some("delete") => DeltaOp::Delete,
+                    _ => DeltaOp::Unknown,
+                };
+                if let Ok(item) = serde_json::from_value::<T>(row) {
+                    all.push(DeltaEvent { event_id, op, item });
+                }
+                if event_id > since {
+                    since = event_id;
+                    advanced = true;
+                }
+            }
+            if n < limit as usize || !advanced {
+                break;
+            }
+        }
+        all.sort_by_key(|e| e.event_id);
+        Ok(all)
+    }
+}
+
+pub struct DeviceLinkStart {
+    pub device_code: Secret,
+    pub nonce: Secret,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub poll_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DeviceLinkStatus {
+    Pending,
+    Approved,
+    Expired,
+}
+
+fn first_row(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    v.as_array().and_then(|a| a.first()).or(Some(v))
+}
+
+pub fn format_user_code(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect::<String>()
+        .to_uppercase();
+    if clean.len() == 6 {
+        format!("{}-{}", &clean[..3], &clean[3..])
+    } else {
+        clean
+    }
+}
+
+pub fn random_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut bytes);
+    } else {
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bytes[..16].copy_from_slice(&t.to_le_bytes()[..16.min(16)]);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Normalize an addon transport URL: ensure trailing /manifest.json
+/// (before any query). The URL itself is secret.
+pub fn normalize_manifest_url(raw: &str) -> String {
+    let raw = raw.trim();
+    let (path, query) = match raw.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw, None),
+    };
+    let path = path.trim_end_matches('/');
+    let normalized = if path.ends_with("/manifest.json") {
+        path.to_string()
+    } else {
+        format!("{path}/manifest.json")
+    };
+    match query {
+        Some(q) => format!("{normalized}?{q}"),
+        None => normalized,
+    }
+}
+
+pub fn parse_addon_rows(v: &serde_json::Value) -> Vec<AddonRow> {
+    let mut rows = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    if let Some(arr) = v.as_array() {
+        for row in arr {
+            let Some(url) = row.get("url").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let normalized = normalize_manifest_url(url);
+            if seen.contains(&normalized) {
+                continue;
+            }
+            seen.push(normalized.clone());
+            rows.push(AddonRow {
+                manifest_url: Secret::new(normalized),
+                name: row
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string()),
+                enabled: row.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                sort_order: row.get("sort_order").and_then(|x| x.as_i64()).unwrap_or(0),
+            });
+        }
+    }
+    rows
+}
+
+pub fn effective_addon_profile(profile: &Profile) -> u8 {
+    if profile.profile_index != 1 && profile.uses_primary_addons {
+        1
+    } else {
+        profile.profile_index
+    }
+}
+
+pub fn apply_library_delta(items: &mut Vec<LibraryItem>, events: &[DeltaEvent<LibraryItem>]) {
+    for ev in events {
+        let key = (&ev.item.content_type, &ev.item.content_id);
+        match ev.op {
+            DeltaOp::Upsert => {
+                if let Some(slot) = items
+                    .iter_mut()
+                    .find(|i| (&i.content_type, &i.content_id) == key)
+                {
+                    *slot = ev.item.clone();
+                } else {
+                    items.push(ev.item.clone());
+                }
+            }
+            DeltaOp::Delete => {
+                items.retain(|i| (&i.content_type, &i.content_id) != key);
+            }
+            DeltaOp::Unknown => {}
+        }
+    }
+}
+
+pub fn apply_progress_delta(
+    items: &mut Vec<ProgressRecord>,
+    events: &[DeltaEvent<ProgressRecord>],
+) {
+    for ev in events {
+        let key = ev.item.key();
+        match ev.op {
+            DeltaOp::Upsert => {
+                if let Some(slot) = items.iter_mut().find(|i| i.key() == key) {
+                    *slot = ev.item.clone();
+                } else {
+                    items.push(ev.item.clone());
+                }
+            }
+            DeltaOp::Delete => items.retain(|i| i.key() != key),
+            DeltaOp::Unknown => {}
+        }
+    }
+}
+
+// ------------------------------------------------- Stremio catalog/meta
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtraDecl {
+    pub name: String,
+    pub is_required: bool,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogDecl {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub extra: Vec<ExtraDecl>,
+}
+
+impl CatalogDecl {
+    pub fn has_extra(&self, name: &str) -> bool {
+        self.extra.iter().any(|e| e.name == name)
+    }
+    pub fn browsable(&self) -> bool {
+        !self.extra.iter().any(|e| e.is_required)
+    }
+    pub fn arabic_label(&self) -> String {
+        arabic_catalog_label(&self.id, &self.name, &self.kind)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResourceDecl {
+    pub name: String,
+    pub types: Vec<String>,
+    pub id_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub resources: Vec<ResourceDecl>,
+    pub types: Vec<String>,
+    pub id_prefixes: Vec<String>,
+    pub catalogs: Vec<CatalogDecl>,
+}
+
+impl Manifest {
+    pub fn supports_meta(&self, kind: &str, item_id: &str) -> bool {
+        self.resources.iter().any(|r| {
+            r.name == "meta"
+                && (r.types.is_empty() || r.types.iter().any(|t| t == kind))
+                && (r.id_prefixes.is_empty()
+                    || r.id_prefixes.iter().any(|p| item_id.starts_with(p.as_str())))
+        })
+    }
+}
+
+/// An enabled addon with its (secret) base URL and parsed manifest.
+#[derive(Clone)]
+pub struct Addon {
+    pub base: Secret,
+    pub display_name: String,
+    pub manifest: Manifest,
+}
+
+impl fmt::Debug for Addon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Addon(id={}, name={})", self.manifest.id, self.manifest.name)
+    }
+}
+
+/// Base = transport URL minus one trailing /manifest.json (config
+/// segment preserved verbatim). HTTPS only.
+pub fn addon_base(manifest_url: &str) -> CoreResult<String> {
+    let url = manifest_url.trim();
+    if !url.starts_with("https://") {
+        return Err(CoreError::HttpOnlyAddon);
+    }
+    let (path, _query) = match url.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (url, None),
+    };
+    let base = path
+        .strip_suffix("/manifest.json")
+        .unwrap_or_else(|| path.trim_end_matches('/'));
+    Ok(base.trim_end_matches('/').to_string())
+}
+
+pub fn parse_manifest(v: &serde_json::Value) -> CoreResult<Manifest> {
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .ok_or(CoreError::Contract("manifest.id"))?
+        .to_string();
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or(&id)
+        .to_string();
+    let types = str_vec(v.get("types"));
+    let id_prefixes = str_vec(v.get("idPrefixes"));
+    let mut resources = Vec::new();
+    if let Some(arr) = v.get("resources").and_then(|x| x.as_array()) {
+        for r in arr {
+            match r {
+                serde_json::Value::String(s) => resources.push(ResourceDecl {
+                    name: s.clone(),
+                    types: types.clone(),
+                    id_prefixes: id_prefixes.clone(),
+                }),
+                serde_json::Value::Object(_) => resources.push(ResourceDecl {
+                    name: r.get("name").and_then(|x| x.as_str()).unwrap_or_default().into(),
+                    types: {
+                        let t = str_vec(r.get("types"));
+                        if t.is_empty() { types.clone() } else { t }
+                    },
+                    id_prefixes: {
+                        let p = str_vec(r.get("idPrefixes"));
+                        if p.is_empty() { id_prefixes.clone() } else { p }
+                    },
+                }),
+                _ => {}
+            }
+        }
+    }
+    let mut catalogs = Vec::new();
+    if let Some(arr) = v.get("catalogs").and_then(|x| x.as_array()) {
+        for c in arr {
+            let (Some(cid), Some(kind)) = (
+                c.get("id").and_then(|x| x.as_str()),
+                c.get("type").and_then(|x| x.as_str()),
+            ) else {
+                continue;
+            };
+            let mut extra = Vec::new();
+            if let Some(extras) = c.get("extra").and_then(|x| x.as_array()) {
+                for e in extras {
+                    if let Some(name) = e.get("name").and_then(|x| x.as_str()) {
+                        extra.push(ExtraDecl {
+                            name: name.to_string(),
+                            is_required: e
+                                .get("isRequired")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            options: str_vec(e.get("options")),
+                        });
+                    }
+                }
+            }
+            catalogs.push(CatalogDecl {
+                id: cid.to_string(),
+                kind: kind.to_string(),
+                name: c
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(cid)
+                    .to_string(),
+                extra,
+            });
+        }
+    }
+    Ok(Manifest { id, name, resources, types, id_prefixes, catalogs })
+}
+
+fn str_vec(v: Option<&serde_json::Value>) -> Vec<String> {
+    match v {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+pub fn fetch_addon(row: &AddonRow) -> CoreResult<Addon> {
+    let base = addon_base(row.manifest_url.expose())?;
+    let url = format!("{base}/manifest.json");
+    let v = get_json(&url, 256 * 1024, &[])?;
+    let manifest = parse_manifest(&v)?;
+    Ok(Addon {
+        display_name: row.name.clone().unwrap_or_else(|| manifest.name.clone()),
+        base: Secret::new(base),
+        manifest,
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MetaPreview {
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub poster: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub background: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub logo: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        rename = "releaseInfo",
+        deserialize_with = "de_opt_string"
+    )]
+    pub release_info: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub runtime: Option<String>,
+    #[serde(
+        default,
+        rename = "imdbRating",
+        deserialize_with = "de_opt_f64"
+    )]
+    pub imdb_rating: Option<f64>,
+    #[serde(default, deserialize_with = "de_string_vec")]
+    pub genres: Vec<String>,
+}
+
+impl MetaPreview {
+    pub fn sanitized(mut self) -> Self {
+        self.poster = self.poster.and_then(|u| artwork_url(&u));
+        self.background = self.background.and_then(|u| artwork_url(&u));
+        self.logo = self.logo.and_then(|u| artwork_url(&u));
+        self
+    }
+}
+
+/// HTTPS artwork only; http upgraded solely for image.tmdb.org.
+pub fn artwork_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.starts_with("https://") {
+        Some(url.to_string())
+    } else if let Some(rest) = url.strip_prefix("http://image.tmdb.org/") {
+        Some(format!("https://image.tmdb.org/{rest}"))
+    } else {
+        None
+    }
+}
+
+/// Rewrite a TMDB image size segment to the bucket we need.
+pub fn tmdb_resize(url: &str, size: &str) -> String {
+    const SIZES: [&str; 9] = [
+        "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "original",
+    ];
+    if let Some(rest) = url.strip_prefix("https://image.tmdb.org/t/p/") {
+        if let Some((seg, tail)) = rest.split_once('/') {
+            if SIZES.contains(&seg) {
+                return format!("https://image.tmdb.org/t/p/{size}/{tail}");
+            }
+        }
+    }
+    url.to_string()
+}
+
+pub fn catalog_url(base: &str, kind: &str, catalog_id: &str, extras: &[(String, String)]) -> String {
+    let mut url = format!(
+        "{base}/catalog/{}/{}.json",
+        encode_segment(kind, false),
+        encode_segment(catalog_id, false)
+    );
+    let pairs: Vec<String> = extras
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| format!("{k}={}", encode_query(v)))
+        .collect();
+    if !pairs.is_empty() {
+        url = format!(
+            "{base}/catalog/{}/{}/{}.json",
+            encode_segment(kind, false),
+            encode_segment(catalog_id, false),
+            pairs.join("&")
+        );
+    }
+    url
+}
+
+pub fn meta_url(base: &str, kind: &str, item_id: &str) -> String {
+    format!(
+        "{base}/meta/{}/{}.json",
+        encode_segment(kind, false),
+        encode_segment(item_id, true)
+    )
+}
+
+pub fn fetch_catalog(
+    addon: &Addon,
+    decl: &CatalogDecl,
+    skip: usize,
+    extra: Option<(&str, &str)>,
+) -> CoreResult<Vec<MetaPreview>> {
+    let mut extras: Vec<(String, String)> = Vec::new();
+    if let Some((k, v)) = extra {
+        extras.push((k.to_string(), v.to_string()));
+    }
+    if skip > 0 && decl.has_extra("skip") {
+        extras.push(("skip".into(), skip.to_string()));
+    }
+    let url = catalog_url(addon.base.expose(), &decl.kind, &decl.id, &extras);
+    let v = get_json(&url, 4 * 1024 * 1024, &[])?;
+    Ok(parse_catalog_response(&v))
+}
+
+pub fn parse_catalog_response(v: &serde_json::Value) -> Vec<MetaPreview> {
+    let mut out = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    if let Some(metas) = v.get("metas").and_then(|x| x.as_array()) {
+        for m in metas {
+            if let Ok(item) = serde_json::from_value::<MetaPreview>(m.clone()) {
+                if item.id.is_empty() || item.name.is_empty() {
+                    continue;
+                }
+                let key = (item.kind.clone(), item.id.clone());
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                out.push(item.sanitized());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Video {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub season: Option<u32>,
+    #[serde(default)]
+    pub episode: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub released: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub thumbnail: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub overview: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MetaDetail {
+    #[serde(flatten)]
+    pub preview: MetaPreview,
+    #[serde(default, deserialize_with = "de_string_vec")]
+    pub cast: Vec<String>,
+    #[serde(default, deserialize_with = "de_string_vec")]
+    pub director: Vec<String>,
+    #[serde(default, deserialize_with = "de_string_vec")]
+    pub writer: Vec<String>,
+    #[serde(default)]
+    pub videos: Vec<Video>,
+}
+
+pub fn fetch_meta(addons: &[Addon], kind: &str, item_id: &str) -> CoreResult<MetaDetail> {
+    let mut last_err = CoreError::Contract("meta");
+    for addon in addons {
+        if !addon.manifest.supports_meta(kind, item_id) {
+            continue;
+        }
+        let url = meta_url(addon.base.expose(), kind, item_id);
+        match get_json(&url, 8 * 1024 * 1024, &[]) {
+            Ok(v) => {
+                if let Some(meta) = v.get("meta") {
+                    if let Ok(mut detail) =
+                        serde_json::from_value::<MetaDetail>(meta.clone())
+                    {
+                        detail.preview = detail.preview.sanitized();
+                        for video in &mut detail.videos {
+                            video.thumbnail =
+                                video.thumbnail.take().and_then(|u| artwork_url(&u));
+                            if video.overview.is_none() {
+                                video.overview = video.description.clone();
+                            }
+                        }
+                        return Ok(detail);
+                    }
+                }
+                last_err = CoreError::Contract("meta-shape");
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Group episodes by season (specials last), episodes ascending.
+pub fn group_episodes(videos: &[Video]) -> Vec<(Option<u32>, Vec<Video>)> {
+    let mut groups: Vec<(Option<u32>, Vec<Video>)> = Vec::new();
+    for v in videos {
+        if let Some(g) = groups.iter_mut().find(|(s, _)| *s == v.season) {
+            g.1.push(v.clone());
+        } else {
+            groups.push((v.season, vec![v.clone()]));
+        }
+    }
+    for (_, eps) in &mut groups {
+        eps.sort_by_key(|e| e.episode.unwrap_or(u32::MAX));
+    }
+    groups.sort_by_key(|(s, _)| match s {
+        Some(0) => (2, 0),
+        Some(n) => (0, *n),
+        None => (1, 0),
+    });
+    groups
+}
+
+pub fn arabic_catalog_label(id: &str, name: &str, kind: &str) -> String {
+    let hay = format!("{} {}", id.to_lowercase(), name.to_lowercase());
+    let base: Option<&str> = if hay.contains("trending") {
+        Some("الرائج الآن")
+    } else if hay.contains("airing") {
+        Some("يُعرض اليوم")
+    } else if hay.contains("acclaimed") || hay.contains("top") {
+        Some("الأعلى تقييمًا")
+    } else if hay.contains("upcoming") {
+        Some("قادم قريبًا")
+    } else if hay.contains("popular") {
+        Some("الأكثر شعبية")
+    } else if hay.contains("netflix") {
+        Some("Netflix")
+    } else if hay.contains("disney") {
+        Some("Disney+")
+    } else if hay.contains("prime") {
+        Some("Prime Video")
+    } else if hay.contains("documentar") {
+        Some("وثائقيات")
+    } else if hay.contains("family") {
+        Some("عائلي")
+    } else if hay.contains("international") {
+        Some("عالمي")
+    } else if hay.contains("independent") || hay.contains("indie") {
+        Some("مستقل")
+    } else if hay.contains("language") {
+        Some("حسب اللغة")
+    } else if hay.contains("year") {
+        Some("حسب السنة")
+    } else if hay.contains("new") || hay.contains("latest") {
+        Some("جديد")
+    } else {
+        None
+    };
+    match base {
+        Some(label) => {
+            let suffix = match kind {
+                "movie" => " — أفلام",
+                "series" => " — مسلسلات",
+                _ => "",
+            };
+            // Brand rows read naturally without a kind suffix when the
+            // addon name already carries it; keep suffix for clarity.
+            format!("{label}{suffix}")
+        }
+        None => name.to_string(),
+    }
+}
+
+// ----------------------------------------------------------------- TMDB
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TmdbKeyStatus {
+    Valid,
+    Invalid,
+    Unreachable,
+}
+
+fn tmdb_is_v4(key: &str) -> bool {
+    key.matches('.').count() == 2 && key.len() > 40
+}
+
+fn tmdb_get(key: &Secret, path_and_query: &str) -> CoreResult<serde_json::Value> {
+    let sep = if path_and_query.contains('?') { "&" } else { "?" };
+    if tmdb_is_v4(key.expose()) {
+        let url = format!("https://api.themoviedb.org{path_and_query}");
+        let auth = format!("Bearer {}", key.expose());
+        get_json(&url, 4 * 1024 * 1024, &[("Authorization", &auth)])
+    } else {
+        let url = format!(
+            "https://api.themoviedb.org{path_and_query}{sep}api_key={}",
+            encode_query(key.expose())
+        );
+        get_json(&url, 4 * 1024 * 1024, &[])
+    }
+}
+
+pub fn tmdb_validate(key: &Secret) -> TmdbKeyStatus {
+    if key.is_empty() {
+        return TmdbKeyStatus::Invalid;
+    }
+    match tmdb_get(key, "/3/configuration") {
+        Ok(_) => TmdbKeyStatus::Valid,
+        Err(CoreError::SessionInvalid) => TmdbKeyStatus::Invalid,
+        Err(CoreError::Server { status: 401 }) => TmdbKeyStatus::Invalid,
+        Err(_) => TmdbKeyStatus::Unreachable,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArtworkSet {
+    pub backdrop: Option<String>,
+    pub logo: Option<String>,
+    pub posters: Vec<String>,
+    pub has_arabic_poster: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TmdbImage {
+    file_path: String,
+    lang: Option<String>,
+    vote_average: f64,
+    vote_count: i64,
+    width: i64,
+}
+
+fn parse_tmdb_images(v: Option<&serde_json::Value>) -> Vec<TmdbImage> {
+    let mut out = Vec::new();
+    if let Some(arr) = v.and_then(|x| x.as_array()) {
+        for img in arr {
+            if let Some(path) = img.get("file_path").and_then(|x| x.as_str()) {
+                out.push(TmdbImage {
+                    file_path: path.to_string(),
+                    lang: img
+                        .get("iso_639_1")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string()),
+                    vote_average: img
+                        .get("vote_average")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0),
+                    vote_count: img.get("vote_count").and_then(|x| x.as_i64()).unwrap_or(0),
+                    width: img.get("width").and_then(|x| x.as_i64()).unwrap_or(0),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn lang_rank(lang: &Option<String>, backdrop: bool) -> u8 {
+    match (lang.as_deref(), backdrop) {
+        (Some("ar"), _) => 0,
+        (None, true) => 1,
+        (Some("en"), true) => 2,
+        (Some("en"), false) => 1,
+        (None, false) => 2,
+        _ => 3,
+    }
+}
+
+fn sort_images(images: &mut [TmdbImage], backdrop: bool) {
+    images.sort_by(|a, b| {
+        lang_rank(&a.lang, backdrop)
+            .cmp(&lang_rank(&b.lang, backdrop))
+            .then(b.vote_average.partial_cmp(&a.vote_average).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.vote_count.cmp(&a.vote_count))
+            .then(b.width.cmp(&a.width))
+    });
+}
+
+pub fn select_artwork(v: &serde_json::Value) -> ArtworkSet {
+    let mut backdrops = parse_tmdb_images(v.get("backdrops"));
+    let mut posters = parse_tmdb_images(v.get("posters"));
+    let mut logos = parse_tmdb_images(v.get("logos"));
+    sort_images(&mut backdrops, true);
+    sort_images(&mut posters, false);
+    sort_images(&mut logos, false);
+    let img = |size: &str, path: &str| format!("https://image.tmdb.org/t/p/{size}{path}");
+    ArtworkSet {
+        backdrop: backdrops.first().map(|i| img("original", &i.file_path)),
+        logo: logos.first().map(|i| img("w500", &i.file_path)),
+        has_arabic_poster: posters.iter().any(|p| p.lang.as_deref() == Some("ar")),
+        posters: posters
+            .iter()
+            .take(6)
+            .map(|i| img("w780", &i.file_path))
+            .collect(),
+    }
+}
+
+/// Resolve a catalog id to (tmdb_kind, tmdb_id); tt… via /find.
+pub fn tmdb_resolve(
+    key: &Secret,
+    kind: &str,
+    item_id: &str,
+    cache: &mut HashMap<String, (String, i64)>,
+) -> CoreResult<(String, i64)> {
+    if let Some(rest) = item_id.strip_prefix("tmdb:") {
+        let id: i64 = rest.parse().map_err(|_| CoreError::Contract("tmdb-id"))?;
+        return Ok((if kind == "series" { "tv".into() } else { "movie".into() }, id));
+    }
+    if item_id.starts_with("tt") {
+        if let Some(hit) = cache.get(item_id) {
+            return Ok(hit.clone());
+        }
+        let v = tmdb_get(
+            key,
+            &format!("/3/find/{}?external_source=imdb_id&language=ar-SA", encode_segment(item_id, false)),
+        )?;
+        for (field, tmdb_kind) in [("movie_results", "movie"), ("tv_results", "tv")] {
+            if let Some(first) = v
+                .get(field)
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.first())
+            {
+                if let Some(id) = first.get("id").and_then(|x| x.as_i64()) {
+                    let resolved = (tmdb_kind.to_string(), id);
+                    cache.insert(item_id.to_string(), resolved.clone());
+                    return Ok(resolved);
+                }
+            }
+        }
+    }
+    Err(CoreError::Contract("tmdb-resolve"))
+}
+
+pub fn tmdb_artwork(
+    key: &Secret,
+    kind: &str,
+    item_id: &str,
+    cache: &mut HashMap<String, (String, i64)>,
+) -> CoreResult<ArtworkSet> {
+    let (tmdb_kind, id) = tmdb_resolve(key, kind, item_id, cache)?;
+    let v = tmdb_get(
+        key,
+        &format!(
+            "/3/{tmdb_kind}/{id}/images?language=ar-SA&include_image_language=ar,en,null"
+        ),
+    )?;
+    Ok(select_artwork(&v))
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_debug_is_redacted() {
+        let s = Secret::new("FAKE_SECRET_VALUE");
+        assert!(!format!("{s:?}").contains("FAKE"));
+        assert!(!format!("{s}").contains("FAKE"));
+        assert_eq!(s.masked_hint(), "\u{2022}\u{2022}\u{2022}\u{2022}ALUE");
+    }
+
+    #[test]
+    fn session_fixture_parses() {
+        let client = NuvioClient::new(
+            ServerConfig::new("https://example.invalid", "FAKE_KEY").unwrap(),
+        );
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"access_token":"FAKE_ACCESS","token_type":"bearer","expires_in":3600,
+                "expires_at":1893456000,"refresh_token":"FAKE_REFRESH",
+                "user":{"id":"synthetic-user","email":"user@example.invalid"}}"#,
+        )
+        .unwrap();
+        let session = client.parse_session(&v).unwrap();
+        assert_eq!(session.expires_at_unix, 1893456000);
+        assert_eq!(session.user_id, "synthetic-user");
+        assert!(!format!("{session:?}").contains("FAKE"));
+    }
+
+    #[test]
+    fn profile_and_pin_fixtures_parse() {
+        let profiles: Vec<Profile> = serde_json::from_str(
+            r##"[{"id":"synthetic-1","user_id":"synthetic-user","profile_index":2,
+                 "name":"رئيسي","avatar_color_hex":"#1E88E5","uses_primary_addons":true,
+                 "pin_enabled":true,"pin_locked_until":null,
+                 "updated_at":"2030-01-01T00:00:00Z"}]"##,
+        )
+        .unwrap();
+        assert_eq!(profiles[0].profile_index, 2);
+        assert_eq!(effective_addon_profile(&profiles[0]), 1);
+    }
+
+    #[test]
+    fn addon_rows_normalize_and_dedupe() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[{"url":"https://addons.example.invalid/catalog/manifest.json","name":"تجريبية","enabled":true,"sort_order":0},
+                {"url":"https://addons.example.invalid/subs","name":null,"enabled":false,"sort_order":1},
+                {"url":"https://addons.example.invalid/catalog/manifest.json","name":"dup","enabled":true,"sort_order":2}]"#,
+        )
+        .unwrap();
+        let rows = parse_addon_rows(&v);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].manifest_url.expose().ends_with("/subs/manifest.json"));
+        assert!(!format!("{:?}", rows[0]).contains("example.invalid"));
+        assert_eq!(
+            addon_base(rows[0].manifest_url.expose()).unwrap(),
+            "https://addons.example.invalid/catalog"
+        );
+        assert!(addon_base("http://addons.example.invalid/manifest.json").is_err());
+    }
+
+    #[test]
+    fn library_delta_delete_and_progress_key() {
+        let mut items: Vec<LibraryItem> = serde_json::from_str(
+            r#"[{"content_id":"tt0000001","content_type":"movie","name":"فيلم تجريبي",
+                 "poster":null,"release_info":"2030","imdb_rating":7.5,
+                 "genres":["Drama"],"added_at":1893456000000}]"#,
+        )
+        .unwrap();
+        let events = vec![DeltaEvent {
+            event_id: 42,
+            op: DeltaOp::Delete,
+            item: LibraryItem {
+                content_id: "tt0000001".into(),
+                content_type: "movie".into(),
+                ..Default::default()
+            },
+        }];
+        apply_library_delta(&mut items, &events);
+        assert!(items.is_empty());
+
+        let progress: ProgressRecord = serde_json::from_str(
+            r#"{"content_id":"tt0000002","content_type":"series","video_id":"tt0000002:1:2",
+                "season":1,"episode":2,"position":600000,"duration":2700000,
+                "last_watched":1893456000000}"#,
+        )
+        .unwrap();
+        assert_eq!(progress.key(), "tt0000002_s1e2");
+    }
+
+    #[test]
+    fn watched_at_packed_normalizes() {
+        // 2030-01-01T00:00:00Z == 1893456000000 ms.
+        assert_eq!(normalize_watched_at(20300101000000), 1893456000000);
+        assert_eq!(normalize_watched_at(1893456000000), 1893456000000);
+    }
+
+    #[test]
+    fn manifest_and_catalog_fixtures_parse() {
+        let manifest = parse_manifest(
+            &serde_json::from_str(
+                r#"{"id":"synthetic.catalog","name":"كتالوج تجريبي","version":"1.0.0",
+                    "resources":["catalog",
+                      {"name":"meta","types":["movie","series"],"idPrefixes":["tt","tmdb:"]}],
+                    "types":["movie","series"],"idPrefixes":["tt","tmdb:"],
+                    "catalogs":[
+                      {"type":"movie","id":"tmdb.trending","name":"Trending",
+                       "extra":[{"name":"genre","options":["Drama"]},{"name":"skip"}]},
+                      {"type":"movie","id":"tmdb.search","name":"Search",
+                       "extra":[{"name":"search","isRequired":true}]}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(manifest.supports_meta("movie", "tt0000001"));
+        assert!(manifest.supports_meta("series", "tmdb:990001"));
+        assert!(!manifest.supports_meta("movie", "other:1"));
+        assert!(manifest.catalogs[0].browsable());
+        assert!(!manifest.catalogs[1].browsable());
+        assert_eq!(manifest.catalogs[0].arabic_label(), "الرائج الآن — أفلام");
+
+        let items = parse_catalog_response(
+            &serde_json::from_str(
+                r#"{"metas":[
+                    {"id":"tt0000001","type":"movie","name":"فيلم",
+                     "poster":"https://image.tmdb.org/t/p/w500/synthetic.jpg",
+                     "releaseInfo":2030,"imdbRating":"8.4","genres":"Drama"},
+                    {"id":"tt0000001","type":"movie","name":"مكرر"},
+                    {"id":"","type":"movie","name":"بلا معرف"},
+                    {"id":"tt0000009","type":"movie","name":"بلا تقييم","imdbRating":"N/A",
+                     "poster":"http://untrusted.example.invalid/p.jpg"}]}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].imdb_rating, Some(8.4));
+        assert_eq!(items[0].release_info.as_deref(), Some("2030"));
+        assert_eq!(items[1].imdb_rating, None);
+        assert_eq!(items[1].poster, None);
+    }
+
+    #[test]
+    fn url_construction_encoding() {
+        assert_eq!(
+            catalog_url(
+                "https://catalog.example.invalid/CFG",
+                "series",
+                "tmdb.airing-today",
+                &[("skip".into(), "100".into())]
+            ),
+            "https://catalog.example.invalid/CFG/catalog/series/tmdb.airing-today/skip=100.json"
+        );
+        let search = catalog_url(
+            "https://catalog.example.invalid/CFG",
+            "movie",
+            "tmdb.search",
+            &[("search".into(), "العهد & أكثر".into())],
+        );
+        assert!(search.contains("search=%D8%A7%D9%84%D8%B9%D9%87%D8%AF%20%26%20"));
+        assert_eq!(
+            meta_url("https://catalog.example.invalid/CFG", "series", "tmdb:990001"),
+            "https://catalog.example.invalid/CFG/meta/series/tmdb:990001.json"
+        );
+        assert_eq!(
+            tmdb_resize("https://image.tmdb.org/t/p/w500/abc.jpg", "w342"),
+            "https://image.tmdb.org/t/p/w342/abc.jpg"
+        );
+        assert_eq!(
+            tmdb_resize("https://other.example.invalid/w500/abc.jpg", "w342"),
+            "https://other.example.invalid/w500/abc.jpg"
+        );
+    }
+
+    #[test]
+    fn meta_episodes_group_specials_last() {
+        let detail: MetaDetail = serde_json::from_str(
+            r#"{"id":"tt0000002","type":"series","name":"مسلسل تجريبي",
+                "cast":["ممثل"],"director":"مخرج",
+                "videos":[
+                  {"id":"tt0000002:0:1","title":"خاصة","season":0,"episode":1},
+                  {"id":"tt0000002:1:2","title":"ثانية","season":1,"episode":2},
+                  {"id":"tt0000002:1:1","title":"أولى","season":1,"episode":1}]}"#,
+        )
+        .unwrap();
+        let groups = group_episodes(&detail.videos);
+        assert_eq!(groups[0].0, Some(1));
+        assert_eq!(groups[0].1[0].episode, Some(1));
+        assert_eq!(groups[1].0, Some(0));
+        assert_eq!(detail.director, vec!["مخرج".to_string()]);
+    }
+
+    #[test]
+    fn tmdb_artwork_selection_arabic_first() {
+        let set = select_artwork(
+            &serde_json::from_str(
+                r#"{"posters":[
+                      {"file_path":"/en.jpg","iso_639_1":"en","vote_average":9.0,"vote_count":100,"width":2000},
+                      {"file_path":"/ar.jpg","iso_639_1":"ar","vote_average":5.0,"vote_count":2,"width":1000}],
+                    "backdrops":[
+                      {"file_path":"/en-bg.jpg","iso_639_1":"en","vote_average":9.0,"vote_count":100,"width":3840},
+                      {"file_path":"/null-bg.jpg","iso_639_1":null,"vote_average":5.0,"vote_count":2,"width":1920},
+                      {"file_path":"/ar-bg.jpg","iso_639_1":"ar","vote_average":4.0,"vote_count":1,"width":1280}],
+                    "logos":[
+                      {"file_path":"/en-logo.png","iso_639_1":"en","vote_average":9.0,"vote_count":9,"width":1000},
+                      {"file_path":"/ar-logo.png","iso_639_1":"ar","vote_average":5.0,"vote_count":1,"width":800}]}"#,
+            )
+            .unwrap(),
+        );
+        assert!(set.posters[0].ends_with("/ar.jpg"));
+        assert!(set.backdrop.unwrap().ends_with("/ar-bg.jpg"));
+        assert!(set.logo.unwrap().ends_with("/ar-logo.png"));
+        assert!(set.has_arabic_poster);
+    }
+
+    #[test]
+    fn device_code_formatting() {
+        assert_eq!(format_user_code("abc123"), "ABC-123");
+        assert_eq!(format_user_code("ab-c123"), "ABC-123");
+    }
+}
