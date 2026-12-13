@@ -11,10 +11,10 @@ source ci/versions.conf
 log() { echo "::group::$*"; }
 end() { echo "::endgroup::"; }
 
-# ---- Secrets: export every repository secret as an environment variable (values masked by Actions).
+# ---- Secrets: export only EMBER_* repository secrets (values masked).
 if [[ -n "${CI_SECRETS_JSON:-}" && "${CI_SECRETS_JSON}" != "null" ]]; then
   while IFS= read -r name; do
-    [[ "$name" == "github_token" || "$name" == "GITHUB_TOKEN" ]] && continue
+    [[ "$name" == EMBER_* ]] || continue
     value="$(jq -r --arg k "$name" '.[$k]' <<<"$CI_SECRETS_JSON")"
     echo "::add-mask::$value"
     export "$name=$value"
@@ -27,9 +27,16 @@ unset CI_SECRETS_JSON
 # EMBER_KEY_PASSWORD. Absent = debug-signed test build (loud warning;
 # updates then need uninstall first, wiping the encrypted session).
 if [[ -n "${EMBER_KEYSTORE_B64:-}" ]]; then
+  for required in EMBER_KEYSTORE_PASSWORD EMBER_KEY_ALIAS EMBER_KEY_PASSWORD; do
+    if [[ -z "${!required:-}" ]]; then
+      echo "::error::Missing required secret $required for release signing"
+      exit 1
+    fi
+  done
   log "Release signing keystore"
   export EMBER_KEYSTORE_PATH="${RUNNER_TEMP:-/tmp}/ember-release.keystore"
   printf '%s' "$EMBER_KEYSTORE_B64" | base64 -d > "$EMBER_KEYSTORE_PATH"
+  chmod 600 "$EMBER_KEYSTORE_PATH"
   unset EMBER_KEYSTORE_B64
   echo "persistent release signing enabled"
   end
@@ -99,9 +106,13 @@ log "APK inspection"
 AAPT2="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS#build-tools;}/aapt2"
 "$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk || true
 "$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk \
-  | grep "package: name='app.ember.player'" >/dev/null
+  | grep "package: name='${APP_APPLICATION_ID}'" >/dev/null
 "$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk \
-  | grep "versionName='0.2.1-phase1'" >/dev/null
+  | grep "versionName='${APP_VERSION_NAME}'" >/dev/null
+"$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk \
+  | grep "versionCode='${APP_VERSION_CODE}'" >/dev/null
+unzip -l android/app/build/outputs/apk/release/app-release.apk \
+  | grep 'lib/arm64-v8a/libember_bench.so' >/dev/null
 unzip -l android/app/build/outputs/apk/release/app-release.apk | grep -E 'lib/|\.dex' || true
 # Native-load forensics: what the Rust cdylib needs at dlopen time.
 READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
@@ -150,8 +161,15 @@ elif [[ "$ref" == "main" && -n "${ROLLING_TAG:-}" ]]; then
   legacy="dist/${ROLLING_APK_LEGACY_NAME:-ember-bench-latest.apk}"
   cp "$apk" "$latest"
   cp "$apk" "$legacy"
-  gh release delete "$ROLLING_TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
-  gh release create "$ROLLING_TAG" "$latest" "$legacy" --prerelease --target "$GITHUB_SHA" \
-    --title "Latest build of main (${GITHUB_SHA:0:7})" --notes-file "$notes"
+  # Update assets in place: deleting first would 404 the owner's
+  # stable link during the window (and forever if create failed).
+  if gh release view "$ROLLING_TAG" >/dev/null 2>&1; then
+    gh release upload "$ROLLING_TAG" "$latest" "$legacy" --clobber
+    gh release edit "$ROLLING_TAG" --prerelease \
+      --title "Latest build of main (${GITHUB_SHA:0:7})" --notes-file "$notes"
+  else
+    gh release create "$ROLLING_TAG" "$latest" "$legacy" --prerelease --target "$GITHUB_SHA" \
+      --title "Latest build of main (${GITHUB_SHA:0:7})" --notes-file "$notes"
+  fi
   end
 fi
