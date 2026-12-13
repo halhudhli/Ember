@@ -98,6 +98,7 @@ export component InfoStrip inherits Rectangle {
             EmberButton {
                 label: Strings.focus-details;
                 primary: true;
+                enabled: root.meta.id != "";
                 clicked => { root.open-details(root.meta.id); }
             }
         }
@@ -140,6 +141,7 @@ export component HomeScreen inherits Rectangle {
         state: LoadState.empty;
         title: Strings.state-empty-title;
         body: Strings.state-empty-body;
+        retry => { root.retry(); }
     }
 
     if root.state == LoadState.ready: VerticalLayout {
@@ -160,7 +162,7 @@ export component HomeScreen inherits Rectangle {
                     spacing: 16px;
                     Rectangle {
                         width: prompt-dismiss.preferred-width + 20px;
-                        height: 38px;
+                        height: 48px;
                         y: (parent.height - self.height) / 2;
                         prompt-dismiss := Text {
                             text: Strings.tmdb-prompt-dismiss;
@@ -173,7 +175,7 @@ export component HomeScreen inherits Rectangle {
                     }
                     Rectangle {
                         width: prompt-action.preferred-width + 28px;
-                        height: 38px;
+                        height: 48px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 19px;
                         background: Theme.accent;
@@ -241,27 +243,20 @@ export component TitleScreen inherits Rectangle {
         retry => { root.retry(); }
     }
 
+    if root.state == LoadState.empty: StateView {
+        width: parent.width; height: parent.height;
+        state: LoadState.empty;
+        title: Strings.state-empty-title;
+        body: Strings.state-empty-body;
+        retry => { root.retry(); }
+    }
+
     if root.state == LoadState.ready: Flickable {
         width: parent.width; height: parent.height;
         content-height: page-layout.preferred-height;
         page-layout := VerticalLayout {
             padding: Theme.page-pad;
             spacing: 22px;
-
-            HorizontalLayout {
-                alignment: end;
-                SmokePanel {
-                    width: 52px; height: 52px;
-                    border-radius: 26px;
-                    Icon {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        name: "back";
-                        tint: Theme.text;
-                    }
-                    TouchArea { clicked => { root.back(); } }
-                }
-            }
 
             Rectangle { height: parent.width * 16%; } // artwork breathing room
 
@@ -301,6 +296,21 @@ export component TitleScreen inherits Rectangle {
                     tint: Theme.accent;
                 }
                 if root.meta.meta-line != "": Chip { label: root.meta.meta-line; }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 14px;
+                Text {
+                    text: "التشغيل والمصادر يصلان في مرحلة لاحقة";
+                    color: Theme.text-faint;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                }
+                EmberButton {
+                    label: "▶ التشغيل";
+                    primary: true;
+                    enabled: false;
+                }
             }
             if root.meta.progress >= 0: SmokePanel {
                 height: 64px;
@@ -438,6 +448,21 @@ export component TitleScreen inherits Rectangle {
             }
         }
     }
+
+    // Back always reachable, whatever the load state.
+    SmokePanel {
+        x: parent.width - 92px;
+        y: 40px;
+        width: 52px; height: 52px;
+        border-radius: 26px;
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            name: "back";
+            tint: Theme.text;
+        }
+        TouchArea { clicked => { root.back(); } }
+    }
 }
 
 export component LibraryScreen inherits Rectangle {
@@ -467,6 +492,7 @@ export component LibraryScreen inherits Rectangle {
             state: LoadState.empty;
             title: Strings.library-empty-title;
             body: Strings.library-empty-body;
+            retry => { root.retry(); }
         }
         if root.state == LoadState.error: StateView {
             vertical-stretch: 1;
@@ -571,6 +597,7 @@ export component SettingsScreen inherits Rectangle {
     callback open-bench();
     callback open-diagnostics();
     callback play-local();
+    callback text-edit-requested(string);
     in property <string> account;
 
     Flickable {
@@ -667,13 +694,16 @@ export component SettingsScreen inherits Rectangle {
                         clicked => { root.tmdb-save(root.tmdb-input); }
                     }
                     EmberField {
+                        field-id: "tmdb-key";
+                        ltr: true;
+                        enabled: root.tmdb-state != TmdbState.checking;
+                        edit-requested(id) => { root.text-edit-requested(id); }
                         horizontal-stretch: 1;
                         label: Strings.settings-tmdb;
                         placeholder: Strings.settings-tmdb-placeholder;
                         password: true;
                         invalid: root.tmdb-state == TmdbState.invalid;
                         value <=> root.tmdb-input;
-                        accepted => { root.tmdb-save(root.tmdb-input); }
                     }
                 }
                 Text {
