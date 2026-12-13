@@ -72,7 +72,7 @@ open class BenchActivity : Activity() {
             addView(label)
         }
         setContentView(container)
-        Breadcrumbs.mark("bench-loader-ui-shown")
+        Breadcrumbs.mark("$modeName-loader-ui-shown")
 
         Thread {
             val started = SystemClock.elapsedRealtime()
@@ -139,11 +139,32 @@ open class BenchActivity : Activity() {
 
         Thread {
             var waited = 0
-            while (!loadFinished && waited < 60) {
+            while (!loadFinished && waited < 120) {
                 Thread.sleep(5_000)
                 waited += 5
                 if (!loadFinished) {
                     Breadcrumbs.mark("lib-load-still-running-${waited}s")
+                    if (waited == 15) {
+                        // Escape hatch: a hung loadLibrary must not
+                        // trap the owner on a label with no support path.
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && !loadFinished) {
+                                label.text =
+                                    "التحميل يستغرق وقتًا طويلًا. افتح قارئ الأعطال وشارك التقرير."
+                                container.addView(Button(this@BenchActivity).apply {
+                                    text = "فتح قارئ الأعطال"
+                                    setOnClickListener {
+                                        startActivity(
+                                            Intent(
+                                                this@BenchActivity,
+                                                CrashActivity::class.java,
+                                            ),
+                                        )
+                                    }
+                                })
+                            }
+                        }
+                    }
                 }
             }
         }.start()
