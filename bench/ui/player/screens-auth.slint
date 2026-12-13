@@ -118,7 +118,7 @@ export component LoginScreen inherits Rectangle {
                             // RTL: password tab first at the right
                             for tab in [
                                 { mode: LoginMode.device-code, label: Strings.login-mode-device },
-                                { mode: LoginMode.password, label: Strings.login-mode-password },
+                                { mode: LoginMode.password, label: Strings.login-mode-credential },
                             ]: Rectangle {
                                 border-radius: 11px;
                                 background: root.mode == tab.mode ? Theme.accent : transparent;
@@ -165,7 +165,7 @@ export component LoginScreen inherits Rectangle {
                             value <=> root.email;
                         }
                         EmberField {
-                            label: Strings.login-password;
+                            label: Strings.login-credential;
                             placeholder: "••••••••";
                             password: true;
                             value <=> root.password;
