@@ -8,6 +8,10 @@
 | AndroidX AppCompat `androidx.appcompat:appcompat:1.8.0` | Required superclass of GameActivity (its POM declares no dependencies); also provides FileProvider + activity-result APIs | Apache-2.0 |
 | IBM Plex Sans Arabic (bundled font) | Arabic UI/subtitle font | SIL Open Font License 1.1 (see `bench/assets/IBMPlexSansArabic-OFL.txt`) |
 | jni crate 0.21 | Rust↔Kotlin bridge | MIT OR Apache-2.0 |
+| ureq 3 (+ rustls, webpki-roots) | Rust HTTP/TLS client (Nuvio/addons/TMDB/artwork) | MIT OR Apache-2.0 (webpki-roots: MPL-2.0 CA bundle, unmodified) |
+| serde + serde_json 1 | JSON for sync/catalog/session | MIT OR Apache-2.0 |
+| zune-jpeg 0.5, png 0.18 | Poster/backdrop/logo decode off UI thread | MIT OR Apache-2.0 |
+| sha2 0.10 | Artwork disk-cache keys | MIT OR Apache-2.0 |
 | EMBER icon concept artwork | App icon / splash | Generated for this project; project-owned |
 
 No media content is bundled or shipped. Test videos and subtitles are
@@ -53,6 +57,9 @@ must earn its place; anything not needed for the current phase is excluded.
   time, so Arabic shaping/BiDi/diacritics render identically regardless
   of device fonts. No font-loading code at runtime.
 
-Deliberately excluded in Phase 0a: image decoders, HTTP clients, JSON
-libraries (watchdog JSON is written by hand), logging frameworks,
-analytics, and any WebView.
+Phase 1 additions are equally narrow: ureq is blocking (worker
+threads, no async runtime), image decoding is JPEG/PNG only (Slint
+decoders stay off; WebP is a placeholder until real rows need it),
+and secret storage is manual AES-GCM + Android Keystore — no
+deprecated androidx.security, no OkHttp/Coil/Glide, no new AndroidX.
+Deliberately excluded: logging frameworks, analytics, any WebView.
