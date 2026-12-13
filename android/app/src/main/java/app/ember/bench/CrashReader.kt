@@ -30,10 +30,14 @@ object CrashReader {
         val parts = mutableListOf<String>()
         try {
             val am = context.getSystemService(ActivityManager::class.java)
-            val exits = am?.getHistoricalProcessExitReasons(context.packageName, 0, 1)
+            val exits = am?.getHistoricalProcessExitReasons(context.packageName, 0, 5)
             val last = exits?.firstOrNull()
+            exits?.forEach { exit ->
+                parts += "exit: process=${exit.processName} " +
+                    "reason=${reasonName(exit.reason)} status=${exit.status} " +
+                    "time=${exit.timestamp}"
+            }
             if (last != null) {
-                parts += "last-exit: ${reasonName(last.reason)} status=${last.status}"
                 last.description?.let { parts += "description: $it" }
                 if (includeTrace) {
                     try {
