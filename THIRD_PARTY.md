@@ -10,7 +10,7 @@
 | jni crate 0.21 | Rust↔Kotlin bridge | MIT OR Apache-2.0 |
 | ureq 3 (+ rustls, webpki-roots) | Rust HTTP/TLS client (Nuvio/addons/TMDB/artwork) | MIT OR Apache-2.0 (webpki-roots: MPL-2.0 CA bundle, unmodified) |
 | serde + serde_json 1 | JSON for sync/catalog/session | MIT OR Apache-2.0 |
-| zune-jpeg 0.5, png 0.18 | Poster/backdrop/logo decode off UI thread | MIT OR Apache-2.0 |
+| zune-jpeg 0.5, png 0.18, image-webp 0.2 | Poster/backdrop/logo decode off UI thread | MIT OR Apache-2.0 |
 | sha2 0.10 | Artwork disk-cache keys | MIT OR Apache-2.0 |
 | EMBER icon concept artwork | App icon / splash | Generated for this project; project-owned |
 
