@@ -281,7 +281,7 @@ mod android {
         call_bridge_string("cacheDirPath").map(PathBuf::from)
     }
     pub fn version_name() -> String {
-        call_bridge_string("versionName").unwrap_or_else(|| "0.2.3-phase1".into())
+        call_bridge_string("versionName").unwrap_or_else(|| "0.2.4-phase1".into())
     }
     pub fn open_bench() {
         call_bridge("openBench", "()V", &[]);
@@ -517,7 +517,7 @@ pub fn cache_dir_path() -> Option<std::path::PathBuf> {
 }
 #[cfg(not(target_os = "android"))]
 pub fn version_name() -> String {
-    "0.2.3-phase1".into()
+    "0.2.4-phase1".into()
 }
 #[cfg(not(target_os = "android"))]
 pub fn open_bench() {}
