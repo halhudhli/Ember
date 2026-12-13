@@ -3,7 +3,8 @@
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import {
-    CatalogRow, PosterItem, TitleMeta, SeasonGroup, LoadState, TmdbState
+    CatalogRow, PosterItem, TitleMeta, SeasonGroup, LoadState, TmdbState,
+    RowKind
 } from "types.slint";
 import {
     SmokePanel, EmberButton, EmberField, Icon, Chip, PosterCard,
@@ -201,22 +202,40 @@ export component HomeScreen inherits Rectangle {
                 }
             }
         }
-        Flickable {
+        home-flick := Flickable {
             vertical-stretch: 1;
             content-height: rows-layout.preferred-height;
+            // Vertical scroll activity too: pauses cycling/decode and
+            // defers poster model updates like horizontal rows.
+            changed content-y => { root.row-scrolled("home-vertical"); }
             rows-layout := VerticalLayout {
                 padding-top: 18px;
                 padding-bottom: 30px;
                 spacing: 26px;
-                for row in root.rows: RowView {
-                    row-data: row;
-                    focused-id: root.focused-id;
-                    cycle-a: root.cycle-a;
-                    cycle-b: root.cycle-b;
-                    cycle-front-a: root.cycle-front-a;
-                    cycling: root.cycling;
-                    poster-tapped(r, i) => { root.poster-tapped(r, i); }
-                    scrolled(r) => { root.row-scrolled(r); }
+                // Manual vertical windowing (mawj LazyColumn
+                // equivalent): fixed-height slot per row keeps the
+                // scroll geometry stable while only rows near the
+                // viewport instantiate their cards. Estimated row
+                // pitch (331px + 26px spacing) overestimates the
+                // shorter continue-watching row by 56px, covered by
+                // the 420px buffer.
+                for row[idx] in root.rows: Rectangle {
+                    height: row.kind == RowKind.continue-watching
+                        ? 275px : 331px;
+                    property <length> est-y: 18px + idx * 357px;
+                    if self.est-y + 331px > -home-flick.content-y - 420px
+                        && self.est-y < -home-flick.content-y
+                            + home-flick.height + 420px: RowView {
+                        width: parent.width;
+                        row-data: row;
+                        focused-id: root.focused-id;
+                        cycle-a: root.cycle-a;
+                        cycle-b: root.cycle-b;
+                        cycle-front-a: root.cycle-front-a;
+                        cycling: root.cycling;
+                        poster-tapped(r, i) => { root.poster-tapped(r, i); }
+                        scrolled(r) => { root.row-scrolled(r); }
+                    }
                 }
             }
         }
@@ -474,6 +493,7 @@ export component LibraryScreen inherits Rectangle {
     in property <bool> cycle-front-a;
     in property <bool> cycling;
     callback poster-tapped(string);
+    callback scrolled();
     callback retry();
 
     VerticalLayout {
@@ -501,25 +521,35 @@ export component LibraryScreen inherits Rectangle {
             body: Strings.state-error-body;
             retry => { root.retry(); }
         }
-        if root.state == LoadState.ready: Flickable {
+        if root.state == LoadState.ready: lib-flick := Flickable {
             vertical-stretch: 1;
             property <int> cols: max(2, floor(
                 (self.width + 16px) / (Theme.poster-w + 16px)));
             property <int> rows-count: ceil(root.items.length / self.cols);
             content-width: self.cols * (Theme.poster-w + 16px) - 16px;
             content-height: self.rows-count * (Theme.poster-h + 68px);
-            for item[idx] in root.items: PosterCard {
-                // RTL grid: logical first item at top-right.
+            changed content-y => { root.scrolled(); }
+            // Windowed grid: only rows near the viewport (+1 row
+            // buffer) instantiate cards, however large the library.
+            for item[idx] in root.items: Rectangle {
                 x: parent.width - (mod(idx, parent.cols) + 1) * Theme.poster-w
                     - mod(idx, parent.cols) * 16px;
                 y: floor(idx / parent.cols) * (Theme.poster-h + 68px);
-                item: item;
-                focused: item.id == root.focused-id;
-                cycling: item.id == root.focused-id && root.cycling;
-                cycle-a: root.cycle-a;
-                cycle-b: root.cycle-b;
-                cycle-front-a: root.cycle-front-a;
-                tapped => { root.poster-tapped(item.id); }
+                width: Theme.poster-w;
+                height: Theme.poster-h + 52px;
+                if (self.y + Theme.poster-h + 68px
+                        > -lib-flick.content-y - (Theme.poster-h + 68px)
+                    && self.y < -lib-flick.content-y + lib-flick.height
+                        + (Theme.poster-h + 68px))
+                    || item.id == root.focused-id: PosterCard {
+                    item: item;
+                    focused: item.id == root.focused-id;
+                    cycling: item.id == root.focused-id && root.cycling;
+                    cycle-a: root.cycle-a;
+                    cycle-b: root.cycle-b;
+                    cycle-front-a: root.cycle-front-a;
+                    tapped => { root.poster-tapped(item.id); }
+                }
             }
         }
     }
@@ -584,6 +614,7 @@ export component SettingsScreen inherits Rectangle {
     in property <string> profile-name;
     in property <string> sync-status;       // "آخر مزامنة: قبل ٥ دقائق"
     in property <string> cache-size;        // "١٢٠ ميغابايت"
+    in property <string> frame-stats;       // scroll frame p50/p95
     in property <string> version;
     in property <TmdbState> tmdb-state: TmdbState.none;
     in property <string> tmdb-masked;       // "••••a1b2" — full key never returns to UI
@@ -755,6 +786,13 @@ export component SettingsScreen inherits Rectangle {
 
             SettingsSection {
                 title: Strings.settings-diagnostics;
+                if root.frame-stats != "": Text {
+                    text: root.frame-stats;
+                    color: Theme.text-dim;
+                    font-size: 15px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
                 HorizontalLayout {
                     spacing: 14px;
                     alignment: end;
