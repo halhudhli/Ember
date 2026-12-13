@@ -17,6 +17,12 @@ object Bridge {
     @Volatile
     private var appContext: Context? = null
 
+    /** Application context from EmberApplication.onCreate (all
+     * processes), so secure-store/cache calls never race attach(). */
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
     fun attach(activity: BenchGameActivity) {
         activityRef = WeakReference(activity)
         appContext = activity.applicationContext
@@ -78,6 +84,28 @@ object Bridge {
         }
     }
 
+    /**
+     * Native text entry sheet (real EditText + IME). Slint TextInput
+     * does not receive typed letters through GameActivity on the
+     * owner's tablet, so every text field routes through here.
+     * Result returns via nativeTextResult.
+     */
+    @JvmStatic
+    fun showTextEntry(
+        fieldId: String,
+        label: String,
+        initial: String,
+        kind: String,
+        hint: String,
+        actionLabel: String,
+    ) {
+        activity()?.runOnUiThread {
+            activity()?.let {
+                TextEntryOverlay.show(it, fieldId, label, initial, kind, hint, actionLabel)
+            }
+        }
+    }
+
     /** FLAG_SECURE while login/PIN/key entry is visible. */
     @JvmStatic
     fun setSecureWindow(on: Boolean) {
@@ -99,9 +127,9 @@ object Bridge {
     fun versionName(): String = try {
         appContext?.packageManager
             ?.getPackageInfo(appContext!!.packageName, 0)?.versionName
-            ?: "0.2.0-phase1"
+            ?: "0.2.2-phase1"
     } catch (_: Exception) {
-        "0.2.0-phase1"
+        "0.2.2-phase1"
     }
 
     // SecureStore: called from Rust worker threads only.
@@ -132,4 +160,7 @@ object Bridge {
 
     @JvmStatic
     external fun nativeStatus(text: String)
+
+    @JvmStatic
+    external fun nativeTextResult(fieldId: String, value: String, accepted: Boolean)
 }
