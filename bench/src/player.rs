@@ -530,7 +530,7 @@ fn protected_poster_keys(s: &AppState) -> HashSet<String> {
 struct UiModels {
     home: Option<Rc<VecModel<CatalogRow>>>,
     row_items: Vec<Rc<VecModel<PosterItem>>>,
-    home_signature: Vec<(String, Vec<String>)>,
+    home_signature: Vec<(String, String, RowKind, Vec<String>)>,
     library: Option<Rc<VecModel<PosterItem>>>,
     library_signature: Vec<String>,
 }
@@ -595,12 +595,18 @@ fn refresh_home_models(ui: &PlayerWindow, state: &Shared) {
         (rows, library_items, library_state, home_state, s.offline)
     };
 
-    let home_signature: Vec<(String, Vec<String>)> = rows_snapshot
-        .iter()
-        .map(|(id, _, _, items)| {
-            (id.clone(), items.iter().map(|i| i.id.to_string()).collect())
-        })
-        .collect();
+    let home_signature: Vec<(String, String, RowKind, Vec<String>)> =
+        rows_snapshot
+            .iter()
+            .map(|(id, title, kind, items)| {
+                (
+                    id.clone(),
+                    title.clone(),
+                    *kind,
+                    items.iter().map(|i| i.id.to_string()).collect(),
+                )
+            })
+            .collect();
     let library_signature: Vec<String> =
         library_items.iter().map(|i| i.id.to_string()).collect();
 
