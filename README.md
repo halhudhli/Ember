@@ -6,17 +6,24 @@ transparent UI panels are smoke over the artwork. Personal use,
 open source (GPL-3.0-or-later), ships no media.
 
 Full plan: [PLAN.md](PLAN.md) ·
-Phase 0a acceptance criteria: [PHASE-0A-ACCEPTANCE.md](PHASE-0A-ACCEPTANCE.md) ·
+Phase 1 acceptance: [PHASE-1-ACCEPTANCE.md](PHASE-1-ACCEPTANCE.md) ·
+Phase 0a acceptance: [PHASE-0A-ACCEPTANCE.md](PHASE-0A-ACCEPTANCE.md) ·
 Architecture notes: [docs/ARCHITECTURE-0A.md](docs/ARCHITECTURE-0A.md)
 
-## Status: Phase 0a bench
+## Status: Phase 1 player shell (0.2.0-phase1)
 
-This repository currently contains only the Phase 0a benchmark
-(`app.ember.bench`, arm64-v8a, minSdk 35, targetSdk 37): a transparent
-Slint UI over a dedicated video `SurfaceView` driven by libmpv with
-`vo=mediacodec_embed` + `hwdec=mediacodec`. It proves (or disproves)
-the stack gate before any product code. No accounts, no addons, no
-library yet.
+Single APK `app.ember.player` (arm64-v8a, minSdk 35, targetSdk 37):
+EMBER login (email/password or device-link) over the owner's Nuvio
+account, profiles + server-verified PIN, **read-only** sync (addons
+exactly as configured, library, continue watching), cinematic
+catalog home (ar-SA, focus backdrop, first-tap focus / second-tap
+title page), library grid, settings with optional in-app TMDB key
+(Keystore-encrypted), and the Phase 0a bench + crash reader inside
+the same APK. Rust core (`ureq`+rustls, serde) + Slint UI; Kotlin is
+a thin shell (activities, Keystore vault, libmpv surface).
+No server values, keys, or configured addon URLs are in this repo:
+the account server is configured once in-app and stored encrypted
+on-device. Owner test steps: PHASE-1-ACCEPTANCE.md.
 
 ### Owner test steps (MagicPad 3)
 
@@ -63,7 +70,7 @@ cd android && gradle :app:assembleRelease
 
 ## Layout
 
-- `bench/` — Rust + Slint bench (UI, SRT parser, watchdog, JNI bridge)
+- `bench/` — Rust core + Slint UI (player shell, bench, sync/catalog/TMDB, image pipeline, SRT, watchdog, JNI bridge); directory name kept from Phase 0a
 - `android/` — Gradle project: GameActivity shell, video SurfaceView,
   libmpv player controller, SAF pickers, crash reader, share sheet
 - `scripts/` — Rust build, asset decoding, secret/fixture scanner
