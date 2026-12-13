@@ -1,0 +1,448 @@
+// EMBER Phase 1 shell — root window.
+// Window background stays transparent (proven in Phase 0a): the same surface
+// composites over the video SurfaceView in later phases. In the shell the
+// full-screen artwork layers below provide the backdrop.
+import { Theme } from "theme.slint";
+import { Strings } from "strings.slint";
+import {
+    Screen, LoadState, LoginMode, CatalogRow, PosterItem, ProfileItem,
+    TitleMeta, SeasonGroup, TmdbState
+} from "types.slint";
+import { SmokePanel, Icon, Chrome } from "components.slint";
+import { LoginScreen, ProfilesScreen, PinPad } from "screens-auth.slint";
+import {
+    HomeScreen, TitleScreen, LibraryScreen, SettingsScreen
+} from "screens-main.slint";
+
+export { Screen, LoadState, LoginMode, RowKind, TmdbState } from "types.slint";
+export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup } from "types.slint";
+export { Theme } from "theme.slint";
+export { Strings } from "strings.slint";
+export { Chrome } from "components.slint";
+
+// Bundled Arabic font (path points at the bench asset in this prototype;
+// the shipped app bundles it under its own assets/).
+import "../../assets/IBMPlexSansArabic.ttf";
+
+component NavItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> horizontal: false;
+    callback clicked();
+    width: root.horizontal ? 110px : Theme.nav-rail-width - 16px;
+    height: root.horizontal ? 56px : 72px;
+    border-radius: 16px;
+    background: root.active ? #f5a62326 : transparent;
+    animate background { duration: Theme.fade-fast; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                name: root.icon;
+                tint: root.active ? Theme.accent : Theme.text-dim;
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.active ? Theme.accent : Theme.text-dim;
+            font-size: 13px;
+            font-weight: root.active ? 700 : 500;
+            horizontal-alignment: center;
+        }
+    }
+    if root.active && !root.horizontal: Rectangle {
+        x: parent.width - 3px; y: 14px;
+        width: 3px; height: parent.height - 28px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+export component PlayerWindow inherits Window {
+    title: "EMBER";
+    background: transparent;
+    default-font-family: "IBM Plex Sans Arabic";
+    default-font-size: 16px;
+
+    // --- navigation / global state (Rust-owned) ---
+    in-out property <Screen> screen: Screen.login;
+    in property <bool> offline: false;
+    in property <bool> splash-visible: true;
+    in property <image> splash-icon;
+    callback nav-selected(Screen);
+    callback back-requested();
+
+    // --- background artwork (max two decoded: current + next) ---
+    in property <image> bg-current;
+    in property <bool> has-bg-current: false;
+    in property <image> bg-next;
+    in-out property <float> bg-fade: 0; // Rust: set bg-next, then bg-fade = 1
+    callback bg-fade-finished();        // Rust: promote next, clear next, reset fade
+
+    // --- login ---
+    in-out property <LoginMode> login-mode: LoginMode.password;
+    in-out property <string> login-email;
+    in-out property <string> login-password;
+    in-out property <string> server-url;
+    in-out property <string> server-key;
+    in property <bool> server-configured: false;
+    in property <bool> login-busy: false;
+    in property <string> login-error;
+    in property <string> device-code;
+    in property <image> device-qr;
+    in property <bool> has-device-qr: false;
+    in property <bool> device-expired: false;
+    callback login-submit(string, string);
+    callback login-mode-changed(LoginMode);
+    callback refresh-device-code();
+
+    // --- profiles / PIN ---
+    in property <[ProfileItem]> profiles;
+    in property <bool> pin-visible: false;
+    in property <string> pin-profile-name;
+    in property <int> pin-length: 4;
+    in property <int> pin-entered: 0;
+    in property <int> pin-error-count: 0;
+    in property <bool> pin-busy: false;
+    in property <string> pin-error-text;
+    callback profile-selected(string);
+    callback pin-digit(string);
+    callback pin-backspace();
+    callback pin-cancelled();
+
+    // --- home / focus ---
+    in property <[CatalogRow]> home-rows;
+    in property <LoadState> home-state: LoadState.loading;
+    in property <string> focused-id;
+    in property <TitleMeta> focused-meta;
+    in property <bool> has-focus: false;
+    in property <image> cycle-a;
+    in property <image> cycle-b;
+    in property <bool> cycle-front-a: true;
+    in property <bool> cycling: false;
+    in property <bool> show-tmdb-prompt: false;
+    callback poster-tapped(string, string);
+    callback row-scrolled(string);
+    callback open-details(string);
+    callback home-retry();
+    callback tmdb-prompt-open();
+    callback tmdb-prompt-dismiss();
+
+    // --- title ---
+    in property <TitleMeta> title-meta;
+    in property <[SeasonGroup]> title-seasons;
+    in property <LoadState> title-state: LoadState.ready;
+    callback title-retry();
+
+    // --- library ---
+    in property <[PosterItem]> library-items;
+    in property <LoadState> library-state: LoadState.loading;
+    callback library-poster-tapped(string);
+    callback library-retry();
+
+    // --- settings ---
+    in property <string> settings-profile-name;
+    in property <string> settings-sync-status;
+    in property <string> settings-cache-size;
+    in property <string> settings-version;
+    in property <TmdbState> tmdb-state: TmdbState.none;
+    in property <string> tmdb-masked;
+    in-out property <string> tmdb-input;
+    callback switch-profile();
+    callback sign-out();
+    callback tmdb-save(string);
+    callback tmdb-remove();
+    callback clear-cache();
+    callback export-log();
+    callback open-bench();
+    callback open-diagnostics();
+    callback play-local();
+    in property <string> settings-account;
+
+    property <bool> portrait: root.width < root.height;
+    property <bool> show-nav: root.screen == Screen.home
+        || root.screen == Screen.library
+        || root.screen == Screen.settings;
+
+    // Background crossfade completion -> tell Rust to free the old decode.
+    property <bool> fade-armed: false;
+    changed bg-fade => {
+        if (root.bg-fade >= 0.999) { root.fade-armed = true; }
+    }
+    Timer {
+        interval: 60ms;
+        running: root.fade-armed;
+        triggered => {
+            root.fade-armed = false;
+            root.bg-fade-finished();
+        }
+    }
+
+    FocusScope {
+        width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.back-requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Backdrop layers (shell screens only; auth screens draw their own)
+        if root.screen != Screen.login && root.screen != Screen.profiles: Rectangle {
+            width: parent.width; height: parent.height;
+            background: Theme.bg-deep;
+            if root.has-bg-current: Image {
+                width: parent.width; height: parent.height;
+                source: root.bg-current;
+                image-fit: cover;
+            }
+            Image {
+                width: parent.width; height: parent.height;
+                source: root.bg-next;
+                image-fit: cover;
+                opacity: root.bg-fade;
+                animate opacity { duration: Theme.bg-crossfade; easing: ease-in-out; }
+            }
+            // Legibility scrims: stronger at bottom (rows) and start side
+            // (info text, right in RTL); settings/library dim further.
+            Rectangle {
+                width: parent.width; height: parent.height;
+                background: @linear-gradient(180deg,
+                    #05050659 0%, transparent 34%, #050506b3 72%, #050506f2 100%);
+            }
+            Rectangle {
+                width: parent.width; height: parent.height;
+                background: @linear-gradient(270deg,
+                    #0505068c 0%, transparent 55%);
+            }
+            Rectangle {
+                width: parent.width; height: parent.height;
+                background: Theme.bg-deep;
+                opacity: root.screen == Screen.settings
+                    || root.screen == Screen.library ? 0.45 : 0;
+                animate opacity { duration: Theme.fade-med; }
+            }
+        }
+
+        // Content (leaves room for the right nav rail / bottom bar)
+        Rectangle {
+            x: 0; y: 0;
+            width: parent.width - (root.show-nav && !root.portrait
+                ? Theme.nav-rail-width : 0px);
+            height: parent.height - (root.show-nav && root.portrait ? 68px : 0px);
+
+            if root.screen == Screen.login: LoginScreen {
+                width: parent.width; height: parent.height;
+                mode <=> root.login-mode;
+                email <=> root.login-email;
+                password <=> root.login-password;
+                server-url <=> root.server-url;
+                server-key <=> root.server-key;
+                server-configured: root.server-configured;
+                busy: root.login-busy;
+                error-text: root.login-error;
+                device-code: root.device-code;
+                device-qr: root.device-qr;
+                has-device-qr: root.has-device-qr;
+                device-expired: root.device-expired;
+                submit(e, p) => { root.login-submit(e, p); }
+                mode-changed(m) => { root.login-mode-changed(m); }
+                refresh-device-code => { root.refresh-device-code(); }
+            }
+            if root.screen == Screen.profiles: ProfilesScreen {
+                width: parent.width; height: parent.height;
+                profiles: root.profiles;
+                profile-selected(id) => { root.profile-selected(id); }
+            }
+            if root.screen == Screen.home: HomeScreen {
+                width: parent.width; height: parent.height;
+                rows: root.home-rows;
+                state: root.home-state;
+                focused-id: root.focused-id;
+                focused-meta: root.focused-meta;
+                has-focus: root.has-focus;
+                cycle-a: root.cycle-a;
+                cycle-b: root.cycle-b;
+                cycle-front-a: root.cycle-front-a;
+                cycling: root.cycling;
+                show-tmdb-prompt: root.show-tmdb-prompt;
+                poster-tapped(r, i) => { root.poster-tapped(r, i); }
+                row-scrolled(r) => { root.row-scrolled(r); }
+                open-details(id) => { root.open-details(id); }
+                retry => { root.home-retry(); }
+                tmdb-prompt-open => { root.tmdb-prompt-open(); }
+                tmdb-prompt-dismiss => { root.tmdb-prompt-dismiss(); }
+            }
+            if root.screen == Screen.title: TitleScreen {
+                width: parent.width; height: parent.height;
+                meta: root.title-meta;
+                seasons: root.title-seasons;
+                state: root.title-state;
+                back => { root.back-requested(); }
+                retry => { root.title-retry(); }
+            }
+            if root.screen == Screen.library: LibraryScreen {
+                width: parent.width; height: parent.height;
+                items: root.library-items;
+                state: root.library-state;
+                focused-id: root.focused-id;
+                cycle-a: root.cycle-a;
+                cycle-b: root.cycle-b;
+                cycle-front-a: root.cycle-front-a;
+                cycling: root.cycling;
+                poster-tapped(id) => { root.library-poster-tapped(id); }
+                retry => { root.library-retry(); }
+            }
+            if root.screen == Screen.settings: SettingsScreen {
+                width: parent.width; height: parent.height;
+                profile-name: root.settings-profile-name;
+                sync-status: root.settings-sync-status;
+                cache-size: root.settings-cache-size;
+                version: root.settings-version;
+                tmdb-state: root.tmdb-state;
+                tmdb-masked: root.tmdb-masked;
+                tmdb-input <=> root.tmdb-input;
+                switch-profile => { root.switch-profile(); }
+                sign-out => { root.sign-out(); }
+                tmdb-save(k) => { root.tmdb-save(k); }
+                tmdb-remove => { root.tmdb-remove(); }
+                clear-cache => { root.clear-cache(); }
+                export-log => { root.export-log(); }
+                open-bench => { root.open-bench(); }
+                open-diagnostics => { root.open-diagnostics(); }
+                play-local => { root.play-local(); }
+                account: root.settings-account;
+            }
+        }
+
+        // Nav rail (right, landscape) / bottom bar (portrait)
+        if root.show-nav && !root.portrait: SmokePanel {
+            x: parent.width - Theme.nav-rail-width + 8px;
+            y: 12px;
+            width: Theme.nav-rail-width - 16px;
+            height: parent.height - 24px;
+            border-radius: 22px;
+            VerticalLayout {
+                padding-top: 18px;
+                padding-bottom: 18px;
+                spacing: 10px;
+                alignment: start;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 14px; height: 14px; border-radius: 7px;
+                        background: @radial-gradient(circle,
+                            #ffd98a 0%, Theme.accent 55%, #b85c0e 100%);
+                        drop-shadow-blur: 14px;
+                        drop-shadow-color: #f5a623aa;
+                    }
+                }
+                Rectangle { height: 18px; }
+                NavItem {
+                    icon: "home"; label: Strings.nav-home;
+                    active: root.screen == Screen.home;
+                    clicked => { root.nav-selected(Screen.home); }
+                }
+                NavItem {
+                    icon: "library"; label: Strings.nav-library;
+                    active: root.screen == Screen.library;
+                    clicked => { root.nav-selected(Screen.library); }
+                }
+                Rectangle { vertical-stretch: 1; }
+                NavItem {
+                    icon: "settings"; label: Strings.nav-settings;
+                    active: root.screen == Screen.settings;
+                    clicked => { root.nav-selected(Screen.settings); }
+                }
+            }
+        }
+        if root.show-nav && root.portrait: SmokePanel {
+            x: 12px;
+            y: parent.height - 68px;
+            width: parent.width - 24px;
+            height: 60px;
+            border-radius: 20px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                NavItem {
+                    icon: "settings"; label: Strings.nav-settings; horizontal: true;
+                    active: root.screen == Screen.settings;
+                    clicked => { root.nav-selected(Screen.settings); }
+                }
+                NavItem {
+                    icon: "library"; label: Strings.nav-library; horizontal: true;
+                    active: root.screen == Screen.library;
+                    clicked => { root.nav-selected(Screen.library); }
+                }
+                NavItem {
+                    icon: "home"; label: Strings.nav-home; horizontal: true;
+                    active: root.screen == Screen.home;
+                    clicked => { root.nav-selected(Screen.home); }
+                }
+            }
+        }
+
+        // Offline pill (top-start = top-right in RTL, clear of the rail)
+        if root.offline && root.show-nav: SmokePanel {
+            x: parent.width - self.width
+                - (root.portrait ? 16px : Theme.nav-rail-width + 16px);
+            y: 16px;
+            width: offline-label.preferred-width + 32px;
+            height: 40px;
+            border-radius: 20px;
+            offline-label := Text {
+                text: Strings.offline;
+                color: Theme.accent;
+                font-size: 14.5px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.pin-visible: PinPad {
+            width: parent.width; height: parent.height;
+            profile-name: root.pin-profile-name;
+            pin-length: root.pin-length;
+            entered: root.pin-entered;
+            error-count: root.pin-error-count;
+            busy: root.pin-busy;
+            error-text: root.pin-error-text;
+            digit(d) => { root.pin-digit(d); }
+            backspace => { root.pin-backspace(); }
+            cancelled => { root.pin-cancelled(); }
+        }
+
+        // Splash (same treatment as Phase 0a bench)
+        Rectangle {
+            width: parent.width; height: parent.height;
+            background: Theme.bg-deep;
+            opacity: root.splash-visible ? 1 : 0;
+            animate opacity { duration: 700ms; easing: ease-in-out; }
+            visible: self.opacity > 0.01;
+            VerticalLayout {
+                alignment: center;
+                spacing: 18px;
+                HorizontalLayout {
+                    alignment: center;
+                    Image {
+                        source: root.splash-icon;
+                        width: 220px; height: 220px;
+                    }
+                }
+                Text {
+                    text: "E M B E R";
+                    color: Theme.text;
+                    font-size: 44px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}
