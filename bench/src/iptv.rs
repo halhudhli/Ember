@@ -34,7 +34,7 @@
 //! `Serialize`; persist them via the secure store only. Use
 //! [`redact_url_host`] for any diagnostic that needs a URL.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -400,6 +400,53 @@ fn jbool(v: &serde_json::Value, key: &str) -> bool {
     }
 }
 
+/// Provider id as a canonical string: numbers and numeric strings
+/// agree (`7`, `"7"`, `7.0` all become `"7"` — panels mix these
+/// between the categories and streams answers, and a mismatch
+/// silently loses every category name), arrays take their first
+/// element (`category_id: [7, 8]`), comma lists their first entry.
+fn jid(v: &serde_json::Value, key: &str) -> Option<String> {
+    value_to_id(v.get(key)?)
+}
+
+fn value_to_id(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let s = s.trim().split(',').next().unwrap_or("").trim();
+            if s.is_empty() {
+                None
+            } else if let Ok(n) = s.parse::<i64>() {
+                Some(n.to_string())
+            } else if let Ok(f) = s.parse::<f64>() {
+                if f.fract() == 0.0 && f.abs() < 9.0e15 {
+                    Some((f as i64).to_string())
+                } else {
+                    Some(s.to_string())
+                }
+            } else {
+                Some(s.to_string())
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Some(u.to_string())
+            } else {
+                n.as_f64().map(|f| {
+                    if f.fract() == 0.0 && f.abs() < 9.0e15 {
+                        (f as i64).to_string()
+                    } else {
+                        f.to_string()
+                    }
+                })
+            }
+        }
+        serde_json::Value::Array(a) => a.first().and_then(value_to_id),
+        _ => None,
+    }
+}
+
 /// The array a provider means: the value itself, or under `js`,
 /// `js.data`, `data`, `epg_listings`, … depending on the endpoint.
 fn jarray<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a Vec<serde_json::Value>> {
@@ -599,17 +646,25 @@ impl Playlist {
         }
         // Keep the seeded order (e.g. Xtream category order), refresh
         // counts, drop empties, append any group the seed missed.
-        let mut merged: Vec<Group> = Vec::new();
+        // O(groups) via an id index — the old nested `find`/`any`
+        // was O(groups^2) and, through groups_from_channels,
+        // O(channels x groups) on a 20k-channel account.
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(derived.len());
+        for (i, g) in derived.iter().enumerate() {
+            by_id.entry(g.id.as_str()).or_insert(i);
+        }
+        let mut used = vec![false; derived.len()];
+        let mut merged: Vec<Group> = Vec::with_capacity(derived.len());
         for seeded in self.groups.drain(..) {
-            if let Some(found) = derived
-                .iter()
-                .find(|g| g.id == seeded.id && g.name == seeded.name)
-            {
-                merged.push(found.clone());
+            if let Some(&i) = by_id.get(seeded.id.as_str()) {
+                if !used[i] && derived[i].name == seeded.name {
+                    used[i] = true;
+                    merged.push(derived[i].clone());
+                }
             }
         }
-        for g in derived {
-            if !merged.iter().any(|m| m.id == g.id && m.name == g.name) {
+        for (i, g) in derived.into_iter().enumerate() {
+            if !used[i] {
                 merged.push(g);
             }
         }
@@ -664,25 +719,48 @@ pub fn channel_in_group(channel: &Channel, group: &Group) -> bool {
 /// Derive groups from channels in first-seen order with counts.
 /// Ungrouped channels collect under [`UNGROUPED_LABEL`] last.
 pub fn groups_from_channels(channels: &[Channel]) -> Vec<Group> {
+    // O(channels): id -> group index map. The old linear `find`
+    // per channel was 20k x 263 string compares on the owner's
+    // account. Groups are distinct by (id, name); the map keys on
+    // id and verifies the name, falling back to a scan only for
+    // the pathological same-id-different-name case.
     let mut groups: Vec<Group> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut ungrouped = 0usize;
     for channel in channels {
-        match (&channel.group_id, &channel.group) {
-            (None, None) => ungrouped += 1,
-            (gid, name) => {
-                let id = gid.clone().unwrap_or_else(|| name.clone().unwrap_or_default());
-                let name = name.clone().unwrap_or_else(|| id.clone());
-                if let Some(g) = groups.iter_mut().find(|g| g.id == id && g.name == name) {
-                    g.channel_count += 1;
-                } else {
-                    groups.push(Group {
-                        id,
-                        name,
-                        channel_count: 1,
-                    });
-                }
+        let (id, name): (&str, &str) = match (&channel.group_id, &channel.group) {
+            (None, None) => {
+                ungrouped += 1;
+                continue;
             }
-        }
+            (Some(gid), Some(name)) => (gid.as_str(), name.as_str()),
+            (Some(gid), None) => (gid.as_str(), gid.as_str()),
+            (None, Some(name)) => (name.as_str(), name.as_str()),
+        };
+        let index = match by_id.get(id) {
+            Some(&i) if groups[i].name == name => i,
+            Some(_) => match groups.iter().position(|g| g.id == id && g.name == name) {
+                Some(i) => i,
+                None => {
+                    groups.push(Group {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        channel_count: 0,
+                    });
+                    groups.len() - 1
+                }
+            },
+            None => {
+                by_id.insert(id.to_string(), groups.len());
+                groups.push(Group {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    channel_count: 0,
+                });
+                groups.len() - 1
+            }
+        };
+        groups[index].channel_count += 1;
     }
     if ungrouped > 0 {
         groups.push(Group {
@@ -836,25 +914,20 @@ pub fn parse_m3u(text: &str) -> Playlist {
     let mut epg_url: Option<String> = None;
     let mut pending: Option<PendingExtinf> = None;
     let mut sticky_group: Option<String> = None;
-    let mut seen_ids: Vec<(String, usize)> = Vec::new();
+    let mut seen_ids: HashMap<String, usize> = HashMap::new();
 
     let push_channel = |channels: &mut Vec<Channel>,
-                            seen_ids: &mut Vec<(String, usize)>,
+                            seen_ids: &mut HashMap<String, usize>,
                             mut channel: Channel| {
-        let base = channel.id.clone();
-        let count = seen_ids
-            .iter_mut()
-            .find(|(id, _)| *id == base)
-            .map(|(_, n)| {
-                *n += 1;
-                *n
-            })
-            .unwrap_or_else(|| {
-                seen_ids.push((base.clone(), 1));
-                1
-            });
+        // O(1) duplicate suffixing; a linear scan here made a
+        // 20k-entry M3U quadratic.
+        let count = {
+            let entry = seen_ids.entry(channel.id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
         if count > 1 {
-            channel.id = format!("{base}-{count}");
+            channel.id = format!("{}-{count}", channel.id);
         }
         if channels.len() < MAX_CHANNELS {
             channels.push(channel);
@@ -1143,60 +1216,597 @@ pub fn sort_channels_by_name(channels: &mut [Channel]) {
 
 // ---------------------------------------------------------------- Xtream
 
-/// Normalize a provider base URL: require http/https + host, strip
-/// query/fragment/trailing slash and any well-known endpoint suffix
-/// the user may have pasted (`/player_api.php`, `/get.php`, …).
-/// Returns the base plus the pasted query string, if any, so
-/// credentials embedded in a pasted `get.php?username=…` link can
-/// be recovered instead of rejected.
-fn normalize_base_url(raw: &str) -> IptvResult<(String, Option<String>)> {
-    let raw = raw.trim();
-    let (before_fragment, _) = match raw.split_once('#') {
-        Some((a, _)) => (a, ()),
-        None => (raw, ()),
-    };
-    let (base, query) = match before_fragment.split_once('?') {
-        Some((a, q)) => (a, Some(q.to_string())),
-        None => (before_fragment, None),
-    };
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return Err(IptvError::InvalidUrl);
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err(IptvError::InvalidUrl);
-    }
-    let rest = rest.trim_end_matches('/');
-    let host = rest.split('/').next().unwrap_or("");
-    let host_only = host.rsplit('@').next().unwrap_or("");
-    if host_only.is_empty() || host.chars().any(|c| c.is_whitespace()) {
-        return Err(IptvError::InvalidUrl);
-    }
-    let mut path = rest[host.len()..].to_string();
-    for suffix in [
-        "/player_api.php",
-        "/get.php",
-        "/xmltv.php",
-        "/portal.php",
-        "/enigma2.php",
-    ] {
-        if let Some(stripped) = path.strip_suffix(suffix) {
-            path = stripped.to_string();
-            break;
-        }
-    }
-    Ok((format!("{scheme}://{host}{path}"), query))
+// --------------------------------------------------------- smart paste
+//
+// One-paste detection (mawj-style): whatever the user pastes — a
+// `get.php` / `player_api.php` / `xmltv.php` / `enigma2.php` link, a
+// bare `host:port`, `user:pass@host`, a scheme-less link, an M3U URL,
+// a Stalker portal with a MAC somewhere in the text, or labelled
+// `Server:/Username:/Password:/MAC:` lines — is split into its parts
+// so the UI only asks for what is actually missing. Credentials are
+// percent-decoded; `Debug` never shows them, and nothing here logs.
+
+/// What a paste turned out to be. `base_url` is
+/// `protocol://host[:port][path-prefix]` with userinfo, endpoint,
+/// query and fragment stripped. `url` carries the full link only
+/// where the link itself is the payload (generic M3U, Stalker
+/// portal endpoint); for Xtream it is `None` because
+/// base+username+password rebuild everything, and retaining the
+/// pasted secret-bearing string would only invite logging it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedPaste {
+    pub kind: PlaylistKind,
+    pub base_url: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: Option<u16>,
+    /// Path prefix before the endpoint (`/panel` in
+    /// `http://host/panel/get.php?…`), `""` when there is none.
+    pub path_prefix: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub mac: Option<String>,
+    pub url: Option<String>,
+    /// Endpoint file the paste pointed at (`get.php`, `portal.php`,
+    /// `live` for a `/live/user/pass/id.ts` stream link, …).
+    pub endpoint: Option<String>,
 }
 
-fn query_param(query: &str, key: &str) -> Option<String> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        if k == key && !v.is_empty() {
-            Some(percent_decode(v))
-        } else {
-            None
+impl ParsedPaste {
+    /// `protocol://host[:port]`, safe for diagnostics/UI notes.
+    pub fn host_label(&self) -> String {
+        redact_url_host(&self.base_url)
+    }
+    /// True when this was an Xtream M3U link (`get.php?…type=m3u…`)
+    /// rather than a generic M3U file: fetch it as Xtream, not as a
+    /// raw playlist download.
+    pub fn is_xtream_m3u_link(&self) -> bool {
+        self.kind == PlaylistKind::Xtream && self.endpoint.as_deref() == Some("get.php")
+    }
+    /// True only for an actual `.m3u`/`.m3u8` file link, as
+    /// opposed to a generic path (`/panel`, `/playlist`) whose
+    /// kind cannot be told from the URL alone.
+    pub fn is_m3u_file(&self) -> bool {
+        self.url
+            .as_deref()
+            .map(|u| u.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase())
+            .is_some_and(|path| path.ends_with(".m3u") || path.ends_with(".m3u8"))
+    }
+    pub fn has_credentials(&self) -> bool {
+        self.username.as_deref().is_some_and(|u| !u.is_empty())
+            && self.password.as_deref().is_some_and(|p| !p.is_empty())
+    }
+}
+
+impl fmt::Debug for ParsedPaste {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let present = |v: &Option<String>| v.as_ref().map(|_| mask(""));
+        f.debug_struct("ParsedPaste")
+            .field("kind", &self.kind)
+            .field("base_url", &self.host_label())
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path_prefix", &self.path_prefix)
+            .field("username", &present(&self.username))
+            .field("password", &present(&self.password))
+            .field("mac", &present(&self.mac))
+            .field("url", &self.url.as_deref().map(redact_url_host))
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+/// Xtream shape the add-playlist UI consumes: empty strings (not
+/// `None`) for missing credentials, so a bare host still returns
+/// `Some` and the UI asks only for what is missing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedXtreamLink {
+    pub base_url: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub path_prefix: String,
+    pub username: String,
+    pub password: String,
+    pub host_label: String,
+}
+
+impl fmt::Debug for ParsedXtreamLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedXtreamLink")
+            .field("base_url", &self.host_label)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path_prefix", &self.path_prefix)
+            .field("username", &mask(&self.username))
+            .field("password", &mask(&self.password))
+            .finish()
+    }
+}
+
+/// Stalker shape the add-playlist UI consumes; `mac` is `""` when
+/// the paste carried none.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedStalkerLink {
+    pub portal_url: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub mac: String,
+    pub host_label: String,
+}
+
+impl fmt::Debug for ParsedStalkerLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedStalkerLink")
+            .field("portal_url", &self.host_label)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("mac", &mask(&self.mac))
+            .finish()
+    }
+}
+
+/// Percent-decode without the query-string `+`→space rule (userinfo
+/// and path segments keep a literal `+`).
+fn percent_decode_strict(s: &str) -> String {
+    percent_decode(&s.replace('+', "%2B"))
+}
+
+/// First MAC address in free text: `00:1A:79:XX:XX:XX` (also
+/// dash-separated), a `mac=`/`MAC:` labelled value in any common
+/// spelling (colon/dash/dot/bare 12 hex), percent-encoded or not.
+/// Normalized to uppercase colon form. `None` when absent — a
+/// random hex string or a stream id is never guessed into a MAC.
+pub fn extract_mac_address(text: &str) -> Option<String> {
+    // Labelled forms first: `mac=001A79AABBCC`, `MAC: 00-1a-79-…`.
+    let lower = text.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find("mac") {
+        let at = search_from + pos;
+        let rest = text[at + 3..].trim_start();
+        if let Some(value) = rest.strip_prefix(['=', ':']) {
+            let token: String = value
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '-' | '.'))
+                .collect();
+            if let Ok(mac) = normalize_mac(&token) {
+                return Some(mac);
+            }
+            // Percent-encoded labelled value: mac=00%3A1A%3A…
+            let raw_token: String = value
+                .trim_start()
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '&' | '"' | '\''))
+                .collect();
+            if let Ok(mac) = normalize_mac(&percent_decode_strict(&raw_token)) {
+                return Some(mac);
+            }
         }
+        search_from = at + 3;
+    }
+    // Bare colon/dash form anywhere in the text.
+    let bytes = text.as_bytes();
+    let is_hex = |b: u8| b.is_ascii_hexdigit();
+    let mut i = 0;
+    while i + 17 <= bytes.len() {
+        let sep = bytes[i + 2];
+        if (sep == b':' || sep == b'-')
+            && (i == 0 || !(is_hex(bytes[i - 1]) || bytes[i - 1] == sep))
+            && (0..6).all(|g| {
+                let at = i + g * 3;
+                is_hex(bytes[at]) && is_hex(bytes[at + 1]) && (g == 5 || bytes[at + 2] == sep)
+            })
+            && (i + 17 == bytes.len() || !(is_hex(bytes[i + 17]) || bytes[i + 17] == sep))
+        {
+            if let Ok(mac) = normalize_mac(&text[i..i + 17]) {
+                return Some(mac);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `Server: … / Username: … / Password: … / MAC: …` labelled lines
+/// (also `=`), as providers send them in welcome messages.
+fn labelled_fields(text: &str) -> HashMap<&'static str, String> {
+    let mut out: HashMap<&'static str, String> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', '•', ' ']);
+        let Some((key, value)) = line.split_once([':', '=']) else {
+            continue;
+        };
+        let key_norm: String = key
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let slot = match key_norm.as_str() {
+            "server" | "host" | "url" | "portal" | "link" | "serverurl" | "portalurl" => "url",
+            "username" | "user" | "login" => "username",
+            "password" | "pass" | "passwd" => "password",
+            "mac" | "macaddress" => "mac",
+            _ => continue,
+        };
+        // A URL line splits at its scheme colon (`http://…`): the
+        // key would be "http", never a slot, so this is safe. But
+        // `URL: http://…` keeps the whole value — good.
+        let value = value
+            .trim()
+            .trim_matches(['"', '\'', '<', '>', ',', ';'])
+            .to_string();
+        if !value.is_empty() {
+            out.entry(slot).or_insert(value);
+        }
+    }
+    out
+}
+
+fn looks_like_host_token(token: &str) -> bool {
+    let token = token.trim_matches(['"', '\'', '<', '>', '(', ')', '[', ']', ',', ';']);
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    if token.contains("://") {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    if [
+        "get.php",
+        "player_api.php",
+        "xmltv.php",
+        "enigma2.php",
+        "portal.php",
+        "load.php",
+        ".m3u",
+        "stalker_portal",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    // host[:port][/path] or user:pass@host — needs a dot in the host
+    // part, a port, or userinfo, so plain words are not hosts.
+    let authority = token.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port.rsplit(':').next().unwrap_or("");
+    let has_port = host_port
+        .rsplit(':')
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        && host_port.contains(':');
+    (host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
+        || has_port
+        || authority.contains('@')
+}
+
+/// The URL-ish token inside a paste: a labelled server line wins,
+/// else the first token that looks like a link/host (preferring one
+/// with a scheme or a known endpoint over a bare host mention).
+fn paste_candidate<'a>(text: &'a str, labelled: &'a HashMap<&'static str, String>) -> Option<String> {
+    if let Some(url) = labelled.get("url") {
+        return Some(url.clone());
+    }
+    let mut bare: Option<String> = None;
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(['"', '\'', '<', '>', '(', ')', ',', ';']);
+        if !looks_like_host_token(token) {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if token.contains("://")
+            || lower.contains(".php")
+            || lower.contains(".m3u")
+            || token.contains('@')
+            || token.contains('?')
+        {
+            return Some(token.to_string());
+        }
+        if bare.is_none() {
+            bare = Some(token.to_string());
+        }
+    }
+    bare
+}
+
+const XTREAM_ENDPOINTS: [&str; 5] = [
+    "get.php",
+    "player_api.php",
+    "xmltv.php",
+    "enigma2.php",
+    "panel_api.php",
+];
+
+/// Parse any pasted playlist source. See the section docs above.
+/// `None` when nothing host-like is present at all.
+pub fn parse_pasted_source(input: &str) -> Option<ParsedPaste> {
+    let text = input.trim();
+    if text.is_empty() || text.len() > 64 * 1024 {
+        return None;
+    }
+    let labelled = labelled_fields(text);
+    let candidate = paste_candidate(text, &labelled)?;
+    let mac_in_text = extract_mac_address(text)
+        .or_else(|| labelled.get("mac").and_then(|m| normalize_mac(m).ok()));
+
+    // Fragment never carries meaning here (a MAC inside it was
+    // already found by extract_mac_address over the whole text).
+    let no_fragment = candidate.split('#').next().unwrap_or("");
+    let (before_query, query) = match no_fragment.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (no_fragment, ""),
+    };
+    // Query params, any order, case-insensitive keys, `&` or `;`.
+    let mut params: HashMap<String, String> = HashMap::new();
+    for pair in query.split(['&', ';']) {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = percent_decode_strict(k.trim()).to_ascii_lowercase();
+            let value = percent_decode(v.trim());
+            if !value.is_empty() {
+                params.entry(key).or_insert(value);
+            }
+        }
+    }
+    let param = |keys: &[&str]| keys.iter().find_map(|k| params.get(*k).cloned());
+
+    // Scheme: explicit http/https, protocol-relative, or missing
+    // (default http — Xtream panels; https when the port says so,
+    // decided after the port is known).
+    let (explicit_scheme, rest) = if let Some((scheme, rest)) = before_query.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        (Some(scheme), rest)
+    } else if let Some(rest) = before_query.strip_prefix("//") {
+        (None, rest)
+    } else {
+        (None, before_query)
+    };
+    let (authority, raw_path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    // user:pass@host (percent-encoded creds decoded, `+` literal).
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((ui, hp)) if !hp.is_empty() => (Some(ui), hp),
+        _ => (None, authority),
+    };
+    let (ui_user, ui_pass) = match userinfo {
+        Some(ui) => match ui.split_once(':') {
+            Some((u, p)) => (
+                Some(percent_decode_strict(u)),
+                Some(percent_decode_strict(p)),
+            ),
+            None => (Some(percent_decode_strict(ui)), None),
+        },
+        None => (None, None),
+    };
+    // Host / port, IPv6-aware.
+    let (host, port) = if let Some(close) = host_port.strip_prefix('[').and_then(|r| {
+        r.find(']').map(|i| (r[..i].to_string(), &r[i + 1..]))
+    }) {
+        let (host, tail) = close;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => Some(p.parse::<u16>().ok().filter(|&p| p > 0)?),
+            None if tail.is_empty() => None,
+            None => return None,
+        };
+        (host.to_ascii_lowercase(), port)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                (h.to_ascii_lowercase(), Some(p.parse::<u16>().ok().filter(|&p| p > 0)?))
+            }
+            Some(_) => return None, // colon with a non-port tail
+            None => (host_port.to_ascii_lowercase(), None),
+        }
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':'))
+        || (!host.contains('.') && !host.contains(':') && host != "localhost" && port.is_none() && raw_path.is_empty())
+    {
+        return None;
+    }
+    let protocol = explicit_scheme.unwrap_or_else(|| {
+        if port == Some(443) {
+            "https".to_string()
+        } else {
+            "http".to_string()
+        }
+    });
+    let host_display = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let origin = match port {
+        Some(p) => format!("{protocol}://{host_display}:{p}"),
+        None => format!("{protocol}://{host_display}"),
+    };
+
+    // Path: endpoint detection, prefix, /live/user/pass/id pattern.
+    let path = raw_path.trim_end_matches('/');
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let last_lower = segments.last().map(|s| s.to_ascii_lowercase());
+    let mut endpoint: Option<String> = None;
+    let mut prefix_segments: &[&str] = &segments;
+    let mut path_user: Option<String> = None;
+    let mut path_pass: Option<String> = None;
+    if let Some(last) = &last_lower {
+        if XTREAM_ENDPOINTS.contains(&last.as_str())
+            || last == "portal.php"
+            || last == "load.php"
+            || last == "enigma2"
+        {
+            endpoint = Some(if last == "enigma2" {
+                "enigma2.php".to_string()
+            } else {
+                last.clone()
+            });
+            prefix_segments = &segments[..segments.len() - 1];
+        }
+    }
+    if endpoint.is_none() {
+        // /live/{user}/{pass}/{id}.ts (also movie/series): the
+        // stream link itself carries the account.
+        if let Some(i) = segments
+            .iter()
+            .position(|s| matches!(s.to_ascii_lowercase().as_str(), "live" | "movie" | "series"))
+        {
+            if segments.len() >= i + 4 {
+                endpoint = Some("live".to_string());
+                prefix_segments = &segments[..i];
+                path_user = Some(percent_decode_strict(segments[i + 1]));
+                path_pass = Some(percent_decode_strict(segments[i + 2]));
+            }
+        }
+    }
+    let is_m3u_file = last_lower
+        .as_deref()
+        .is_some_and(|l| l.ends_with(".m3u") || l.ends_with(".m3u8"));
+    let path_prefix = if prefix_segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", prefix_segments.join("/"))
+    };
+    let base_url = format!("{origin}{path_prefix}");
+
+    let username = param(&["username", "user"])
+        .or(ui_user)
+        .or(path_user)
+        .or_else(|| labelled.get("username").cloned())
+        .filter(|u| !u.trim().is_empty())
+        .map(|u| u.trim().to_string());
+    let password = param(&["password", "pass"])
+        .or(ui_pass)
+        .or(path_pass)
+        .or_else(|| labelled.get("password").cloned())
+        .filter(|p| !p.is_empty());
+    let mac = param(&["mac"])
+        .and_then(|m| normalize_mac(&m).ok())
+        .or(mac_in_text);
+
+    let stalker_path = path.to_ascii_lowercase().contains("stalker_portal")
+        || matches!(endpoint.as_deref(), Some("portal.php") | Some("load.php"))
+        || last_lower.as_deref() == Some("c");
+    let kind = if endpoint
+        .as_deref()
+        .is_some_and(|e| XTREAM_ENDPOINTS.contains(&e) || e == "live")
+    {
+        PlaylistKind::Xtream
+    } else if stalker_path || (mac.is_some() && username.is_none() && !is_m3u_file) {
+        PlaylistKind::Stalker
+    } else if is_m3u_file {
+        PlaylistKind::M3u
+    } else if username.is_some() && password.is_some() {
+        // Bare host + credentials (query/userinfo/labelled): an
+        // Xtream account, not a playlist file.
+        PlaylistKind::Xtream
+    } else if raw_path.is_empty() || path_prefix.is_empty() {
+        // Bare host[:port]: the Xtream server field shape. The UI
+        // asks for credentials next; Stalker callers use
+        // parse_stalker_link, which also accepts a bare host.
+        PlaylistKind::Xtream
+    } else {
+        PlaylistKind::M3u
+    };
+
+    let url = match kind {
+        PlaylistKind::M3u => {
+            // The link is the payload: rebuild it whole (scheme
+            // filled in, userinfo/query preserved as pasted).
+            let mut full = format!("{protocol}://{authority}{raw_path}");
+            if !query.is_empty() {
+                full.push('?');
+                full.push_str(query);
+            }
+            Some(full)
+        }
+        PlaylistKind::Stalker => {
+            // Portal endpoint as pasted (query dropped: a mac= in
+            // it was extracted above), or the base for
+            // StalkerConfig to complete.
+            if endpoint.is_some() || last_lower.as_deref() == Some("c") {
+                Some(format!("{origin}{path}"))
+            } else {
+                Some(base_url.clone())
+            }
+        }
+        PlaylistKind::Xtream => None,
+    };
+
+    Some(ParsedPaste {
+        kind,
+        base_url,
+        protocol,
+        host,
+        port,
+        path_prefix,
+        username,
+        password,
+        mac,
+        url,
+        endpoint,
     })
+}
+
+/// Xtream view of a paste. `Some` for Xtream links and bare hosts
+/// (credentials possibly empty); `None` for a generic M3U file or a
+/// Stalker portal, so the M3U flow can keep those untouched.
+pub fn parse_xtream_link(input: &str) -> Option<ParsedXtreamLink> {
+    let parsed = parse_pasted_source(input)?;
+    if parsed.kind == PlaylistKind::Stalker || parsed.is_m3u_file() {
+        return None;
+    }
+    Some(ParsedXtreamLink {
+        host_label: parsed.host_label(),
+        base_url: parsed.base_url,
+        protocol: parsed.protocol,
+        host: parsed.host,
+        port: parsed.port,
+        path_prefix: parsed.path_prefix,
+        username: parsed.username.unwrap_or_default(),
+        password: parsed.password.unwrap_or_default(),
+    })
+}
+
+/// Stalker view of a paste. `Some` for portal links, a host with a
+/// MAC anywhere in the text, and bare hosts (the Stalker add flow
+/// asks for the MAC next); `None` for Xtream links / M3U files.
+pub fn parse_stalker_link(input: &str) -> Option<ParsedStalkerLink> {
+    let parsed = parse_pasted_source(input)?;
+    let bare_host = parsed.endpoint.is_none() && parsed.username.is_none();
+    if (parsed.kind != PlaylistKind::Stalker && !bare_host) || parsed.is_m3u_file() {
+        return None;
+    }
+    Some(ParsedStalkerLink {
+        host_label: parsed.host_label(),
+        portal_url: parsed.url.unwrap_or_else(|| parsed.base_url.clone()),
+        protocol: parsed.protocol,
+        host: parsed.host,
+        port: parsed.port,
+        mac: parsed.mac.unwrap_or_default(),
+    })
+}
+
+/// True when an M3U-field paste is really an Xtream `get.php` link
+/// (fetch as Xtream; a raw M3U download of it also works but loses
+/// categories/account/EPG wiring).
+pub fn is_xtream_m3u_link(input: &str) -> bool {
+    parse_pasted_source(input).is_some_and(|p| p.is_xtream_m3u_link())
 }
 
 /// Xtream Codes account. No `Serialize`: store via the secure
@@ -1210,24 +1820,31 @@ pub struct XtreamConfig {
 }
 
 impl XtreamConfig {
-    /// Accepts a bare host URL or a pasted `player_api.php` /
-    /// `get.php?username=…&password=…` link; explicit username /
-    /// password arguments win over ones recovered from the link.
+    /// Accepts anything [`parse_pasted_source`] understands as
+    /// Xtream (bare `host:port`, scheme-less, `user:pass@host`,
+    /// pasted endpoint links); explicit username / password
+    /// arguments win over ones recovered from the paste.
     pub fn new(base_url: &str, username: &str, password: &str) -> IptvResult<Self> {
-        let (base, query) = normalize_base_url(base_url)?;
+        // Smart paste: bare host:port, missing scheme, user:pass@
+        // host, and pasted get.php/player_api.php/xmltv.php/
+        // enigma2.php links (any query order, percent-encoded
+        // credentials, path prefix) all normalize here. Explicit
+        // username/password arguments win over recovered ones.
+        let parsed = parse_pasted_source(base_url).ok_or(IptvError::InvalidUrl)?;
+        // A generic path (/panel) classifies as M3u from the URL
+        // alone; in this constructor's context it is an Xtream
+        // base with a prefix. Only a real playlist file or a
+        // Stalker portal is rejected.
+        if parsed.kind == PlaylistKind::Stalker || parsed.is_m3u_file() {
+            return Err(IptvError::InvalidUrl);
+        }
         let username = if username.trim().is_empty() {
-            query
-                .as_deref()
-                .and_then(|q| query_param(q, "username"))
-                .unwrap_or_default()
+            parsed.username.unwrap_or_default()
         } else {
             username.trim().to_string()
         };
         let password = if password.is_empty() {
-            query
-                .as_deref()
-                .and_then(|q| query_param(q, "password"))
-                .unwrap_or_default()
+            parsed.password.unwrap_or_default()
         } else {
             password.to_string()
         };
@@ -1235,7 +1852,7 @@ impl XtreamConfig {
             return Err(IptvError::MissingField("xtream-credentials"));
         }
         Ok(XtreamConfig {
-            base_url: base,
+            base_url: parsed.base_url,
             username,
             password,
         })
@@ -1414,71 +2031,463 @@ pub fn parse_xtream_account(v: &serde_json::Value) -> IptvResult<XtreamAccount> 
     })
 }
 
+/// Outcome of parsing a categories answer, with name coverage so
+/// the fetcher can tell "panel sent names" from "names missing,
+/// groups will show as numeric ids" and retry / warn honestly
+/// instead of silently degrading (the owner's 263 numeric groups).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryParse {
+    pub groups: Vec<Group>,
+    /// Groups whose display name is a real name, not the id.
+    pub named_count: usize,
+    /// Groups that fell back to showing their numeric id.
+    pub unnamed_count: usize,
+}
+
+impl CategoryParse {
+    pub fn has_names(&self) -> bool {
+        self.named_count > 0
+    }
+    /// Worth one retry: nothing parsed, or every group is numeric.
+    pub fn needs_retry(&self) -> bool {
+        self.groups.is_empty() || self.named_count == 0
+    }
+}
+
+fn category_name_of(row: &serde_json::Value) -> Option<String> {
+    ["category_name", "name", "title", "category", "group_name"]
+        .iter()
+        .find_map(|k| jstr(row, k))
+}
+
+fn category_id_of(row: &serde_json::Value) -> Option<String> {
+    ["category_id", "id", "cat_id"]
+        .iter()
+        .find_map(|k| jid(row, k))
+}
+
 /// `get_live_categories` → groups (counts filled later by
 /// [`Playlist::refresh_groups`] once streams are known).
+///
+/// Shape variants seen from real panels, all handled: a bare array;
+/// wrapped under `categories`/`data`/`js`/`result`; an object map
+/// `{"7": "Sports", "8": {"category_name": "News"}}`;
+/// `category_name: null` (falls back to other name keys, then the
+/// id, counted in `unnamed_count`); numeric/string/float ids
+/// canonicalized by [`jid`]; `parent_id` naming a known parent
+/// prefixes the child (`Parent / Child`). Duplicate ids keep
+/// first-seen order, with a later named row upgrading an earlier
+/// unnamed one.
+pub fn parse_xtream_categories_detailed(v: &serde_json::Value) -> CategoryParse {
+    // Collect (id, name, parent_id) rows from every known shape.
+    let mut rows: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    fn collect_array(
+        rows: &mut Vec<(String, Option<String>, Option<String>)>,
+        arr: &[serde_json::Value],
+    ) {
+        for row in arr {
+            if let Some(id) = category_id_of(row) {
+                rows.push((
+                    id,
+                    category_name_of(row),
+                    jid(row, "parent_id").filter(|p| p != "0"),
+                ));
+            }
+        }
+    }
+    fn collect_map(
+        rows: &mut Vec<(String, Option<String>, Option<String>)>,
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        for (key, value) in map {
+            // Only id -> name / id -> row entries are categories;
+            // an error/account object must not become groups.
+            let (name, parent) = match value {
+                serde_json::Value::String(s) if !s.trim().is_empty() => {
+                    (Some(s.trim().to_string()), None)
+                }
+                serde_json::Value::Object(_) => (
+                    category_name_of(value),
+                    jid(value, "parent_id").filter(|p| p != "0"),
+                ),
+                _ => continue,
+            };
+            if value.is_object()
+                && name.is_none()
+                && category_id_of(value).is_none()
+                && !["category_name", "name", "title", "parent_id"]
+                    .iter()
+                    .any(|k| value.get(k).is_some())
+            {
+                continue;
+            }
+            if let Some(id) = value_to_id(&serde_json::Value::String(key.clone())) {
+                rows.push((id, name, parent));
+            }
+        }
+    }
+    match v {
+        serde_json::Value::Array(arr) => collect_array(&mut rows, arr),
+        serde_json::Value::Object(map) => {
+            let mut found = false;
+            for key in ["categories", "data", "js", "result", "items"] {
+                match map.get(key) {
+                    Some(serde_json::Value::Array(arr)) => {
+                        collect_array(&mut rows, arr);
+                        found = true;
+                        break;
+                    }
+                    Some(serde_json::Value::Object(inner)) => {
+                        collect_map(&mut rows, inner);
+                        found = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !found {
+                collect_map(&mut rows, map);
+            }
+        }
+        _ => {}
+    }
+
+    let mut groups: Vec<Group> = Vec::with_capacity(rows.len());
+    let mut parents: Vec<Option<String>> = Vec::with_capacity(rows.len());
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+    for (id, name, parent) in rows {
+        if let Some(&i) = by_id.get(&id) {
+            // Upgrade an unnamed first sighting with a later name.
+            if groups[i].name == groups[i].id {
+                if let Some(name) = name {
+                    groups[i].name = name;
+                }
+            }
+            continue;
+        }
+        by_id.insert(id.clone(), groups.len());
+        groups.push(Group {
+            name: name.unwrap_or_else(|| id.clone()),
+            id,
+            channel_count: 0,
+        });
+        parents.push(parent);
+    }
+    // Parent prefix, once every name is known.
+    let name_by_id: HashMap<String, String> = groups
+        .iter()
+        .filter(|g| g.name != g.id)
+        .map(|g| (g.id.clone(), g.name.clone()))
+        .collect();
+    for (group, parent) in groups.iter_mut().zip(parents.iter()) {
+        if group.name == group.id {
+            continue;
+        }
+        if let Some(parent_name) = parent.as_ref().and_then(|p| name_by_id.get(p)) {
+            if parent_name != &group.name && !group.name.starts_with(parent_name.as_str()) {
+                group.name = format!("{parent_name} / {}", group.name);
+            }
+        }
+    }
+    let named_count = groups.iter().filter(|g| g.name != g.id).count();
+    CategoryParse {
+        unnamed_count: groups.len() - named_count,
+        named_count,
+        groups,
+    }
+}
+
 pub fn parse_xtream_categories(v: &serde_json::Value) -> Vec<Group> {
-    let Some(rows) = jarray(v, &[]) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .filter_map(|row| {
-            let id = jstr(row, "category_id")?;
-            let name = jstr(row, "category_name").unwrap_or_else(|| id.clone());
-            Some(Group {
-                id,
-                name,
-                channel_count: 0,
-            })
-        })
-        .collect()
+    parse_xtream_categories_detailed(v).groups
+}
+
+/// Fill channel group names from categories wherever the channel
+/// has none (or only its numeric id). O(channels + categories).
+/// For categories that arrive after the streams; returns how many
+/// channels gained a real name.
+pub fn apply_category_names(channels: &mut [Channel], categories: &[Group]) -> usize {
+    let by_id: HashMap<&str, &str> = categories
+        .iter()
+        .filter(|g| g.name != g.id)
+        .map(|g| (g.id.as_str(), g.name.as_str()))
+        .collect();
+    let mut filled = 0;
+    for channel in channels.iter_mut() {
+        let needs = match (&channel.group, &channel.group_id) {
+            (None, Some(_)) => true,
+            (Some(name), Some(gid)) => name == gid,
+            _ => false,
+        };
+        if needs {
+            if let Some(name) = channel
+                .group_id
+                .as_deref()
+                .and_then(|gid| by_id.get(gid))
+            {
+                channel.group = Some((*name).to_string());
+                filled += 1;
+            }
+        }
+    }
+    filled
+}
+
+/// Normalized live-stream fields shared by the `Value` parser and
+/// the typed-bytes parser, so both build identical channels.
+struct StreamFields {
+    stream_id: i64,
+    name: Option<String>,
+    category_id: Option<String>,
+    category_name: Option<String>,
+    logo: Option<String>,
+    epg_id: Option<String>,
+    number: Option<u32>,
+    catchup_days: Option<u32>,
+    direct_source: Option<String>,
+}
+
+fn channel_from_fields(
+    fields: StreamFields,
+    config: Option<&XtreamConfig>,
+    ext: &str,
+    name_by_id: &HashMap<&str, &str>,
+) -> Channel {
+    let group = fields
+        .category_id
+        .as_deref()
+        .and_then(|gid| name_by_id.get(gid).map(|n| (*n).to_string()))
+        .or(fields.category_name);
+    let mut channel = Channel::new(
+        format!("xtream:{}", fields.stream_id),
+        fields
+            .name
+            .unwrap_or_else(|| format!("قناة {}", fields.stream_id)),
+    );
+    channel.group = group;
+    channel.group_id = fields.category_id;
+    channel.logo_url = fields.logo;
+    channel.epg_id = fields.epg_id;
+    channel.number = fields.number;
+    channel.catchup_days = fields.catchup_days;
+    if let Some(config) = config {
+        channel.url = Some(match fields.direct_source {
+            Some(direct) if direct.starts_with("http") => direct,
+            _ => config.stream_url(fields.stream_id, ext),
+        });
+    }
+    channel
+}
+
+fn category_name_map<'a>(categories: &'a [Group]) -> HashMap<&'a str, &'a str> {
+    // O(categories) once, O(1) per channel. The old linear `find`
+    // per channel was 20k x 263 on the owner's account. First
+    // sighting wins, matching the old find semantics.
+    let mut map: HashMap<&str, &str> = HashMap::with_capacity(categories.len());
+    for g in categories {
+        map.entry(g.id.as_str()).or_insert(g.name.as_str());
+    }
+    map
 }
 
 /// `get_live_streams` → channels. With `config`, each channel gets
 /// its direct stream URL (or the panel's `direct_source` when set);
 /// without, URLs stay `None` and only metadata is kept (safe to
-/// cache). `categories` supplies group display names.
+/// cache). `categories` supplies group display names; a
+/// `category_name` on the stream row itself is the fallback when
+/// the categories answer failed.
 pub fn parse_xtream_live_streams(
     v: &serde_json::Value,
     config: Option<&XtreamConfig>,
     ext: &str,
     categories: &[Group],
 ) -> Vec<Channel> {
-    let Some(rows) = jarray(v, &[]) else {
-        return Vec::new();
+    let rows: Vec<&serde_json::Value> = match jarray(v, &["streams", "data"]) {
+        Some(arr) => arr.iter().collect(),
+        None => match v.as_object() {
+            // Object map of rows: {"101": {...}, ...}
+            Some(map) => map
+                .values()
+                .filter(|row| ji64(row, "stream_id").is_some())
+                .collect(),
+            None => return Vec::new(),
+        },
     };
+    let name_by_id = category_name_map(categories);
     let mut channels = Vec::with_capacity(rows.len().min(MAX_CHANNELS));
-    for row in rows.iter().take(MAX_CHANNELS) {
+    for row in rows.into_iter().take(MAX_CHANNELS) {
         let Some(stream_id) = ji64(row, "stream_id") else {
             continue;
         };
-        let name = jstr(row, "name").unwrap_or_else(|| format!("قناة {stream_id}"));
-        let group_id = jstr(row, "category_id");
-        let group = group_id.as_ref().and_then(|gid| {
-            categories
-                .iter()
-                .find(|g| &g.id == gid)
-                .map(|g| g.name.clone())
-        });
-        let mut channel = Channel::new(format!("xtream:{stream_id}"), name);
-        channel.group = group;
-        channel.group_id = group_id;
-        channel.logo_url = jstr(row, "stream_icon");
-        channel.epg_id = jstr(row, "epg_channel_id");
-        channel.number = ju32(row, "num");
-        channel.catchup_days = if jbool(row, "tv_archive") {
-            ju32(row, "tv_archive_duration").filter(|&d| d > 0)
+        channels.push(channel_from_fields(
+            StreamFields {
+                stream_id,
+                name: jstr(row, "name"),
+                category_id: jid(row, "category_id"),
+                category_name: jstr(row, "category_name")
+                    .or_else(|| jstr(row, "group_name")),
+                logo: jstr(row, "stream_icon"),
+                epg_id: jstr(row, "epg_channel_id"),
+                number: ju32(row, "num"),
+                catchup_days: if jbool(row, "tv_archive") {
+                    ju32(row, "tv_archive_duration").filter(|&d| d > 0)
+                } else {
+                    None
+                },
+                direct_source: jstr(row, "direct_source"),
+            },
+            config,
+            ext,
+            &name_by_id,
+        ));
+    }
+    channels
+}
+
+/// Typed live-stream row for [`parse_xtream_live_streams_bytes`].
+/// Fields stay `Value` individually (panels mix types freely) but
+/// unknown fields — the bulk of each row on big panels — are
+/// skipped by serde without allocating, and no whole-document
+/// `Value` tree ever coexists with the channel vec. That tree was
+/// the peak-memory moment of a 20k-channel fetch.
+#[derive(Deserialize)]
+struct LiveStreamRow {
+    #[serde(default)]
+    stream_id: Option<serde_json::Value>,
+    #[serde(default)]
+    name: Option<serde_json::Value>,
+    #[serde(default)]
+    stream_icon: Option<serde_json::Value>,
+    #[serde(default)]
+    epg_channel_id: Option<serde_json::Value>,
+    #[serde(default)]
+    category_id: Option<serde_json::Value>,
+    #[serde(default)]
+    category_name: Option<serde_json::Value>,
+    #[serde(default)]
+    num: Option<serde_json::Value>,
+    #[serde(default)]
+    tv_archive: Option<serde_json::Value>,
+    #[serde(default)]
+    tv_archive_duration: Option<serde_json::Value>,
+    #[serde(default)]
+    direct_source: Option<serde_json::Value>,
+}
+
+fn value_string(v: Option<serde_json::Value>) -> Option<String> {
+    match v? {
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn value_i64(v: &Option<serde_json::Value>) -> Option<i64> {
+    match v.as_ref()? {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_bool(v: &Option<serde_json::Value>) -> bool {
+    match v.as_ref() {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        }
+        _ => false,
+    }
+}
+
+/// Streaming-ish `get_live_streams` parse straight from response
+/// bytes: typed rows, unknown fields skipped, no `Value` tree.
+/// `None` when the body is not a JSON array / known wrapper, so
+/// the caller can fall back to [`parse_xtream_live_streams`] on a
+/// `Value` (exotic panel shapes) instead of failing the fetch.
+pub fn parse_xtream_live_streams_bytes(
+    bytes: &[u8],
+    config: Option<&XtreamConfig>,
+    ext: &str,
+    categories: &[Group],
+) -> Option<Vec<Channel>> {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        #[serde(default)]
+        streams: Option<Vec<LiveStreamRow>>,
+        #[serde(default)]
+        data: Option<Vec<LiveStreamRow>>,
+        #[serde(default)]
+        js: Option<Vec<LiveStreamRow>>,
+    }
+    let rows: Vec<LiveStreamRow> = match serde_json::from_slice::<Vec<LiveStreamRow>>(bytes) {
+        Ok(rows) => rows,
+        Err(_) => {
+            let wrapper: Wrapper = serde_json::from_slice(bytes).ok()?;
+            wrapper.streams.or(wrapper.data).or(wrapper.js)?
+        }
+    };
+    let name_by_id = category_name_map(categories);
+    let mut channels = Vec::with_capacity(rows.len().min(MAX_CHANNELS));
+    for row in rows.into_iter().take(MAX_CHANNELS) {
+        let Some(stream_id) = value_i64(&row.stream_id) else {
+            continue;
+        };
+        let catchup_days = if value_bool(&row.tv_archive) {
+            value_i64(&row.tv_archive_duration)
+                .and_then(|d| u32::try_from(d).ok())
+                .filter(|&d| d > 0)
         } else {
             None
         };
-        if let Some(config) = config {
-            channel.url = Some(match jstr(row, "direct_source") {
-                Some(direct) if direct.starts_with("http") => direct,
-                _ => config.stream_url(stream_id, ext),
-            });
-        }
-        channels.push(channel);
+        channels.push(channel_from_fields(
+            StreamFields {
+                stream_id,
+                name: value_string(row.name),
+                category_id: row.category_id.as_ref().and_then(value_to_id),
+                category_name: value_string(row.category_name),
+                logo: value_string(row.stream_icon),
+                epg_id: value_string(row.epg_channel_id),
+                number: value_i64(&row.num).and_then(|n| u32::try_from(n).ok()),
+                catchup_days,
+                direct_source: value_string(row.direct_source),
+            },
+            config,
+            ext,
+            &name_by_id,
+        ));
     }
-    channels
+    Some(channels)
+}
+
+/// Assemble a playlist from already-parsed Xtream categories +
+/// channels, preserving provider category order. One
+/// `refresh_groups` pass, not two.
+pub fn xtream_playlist_from_channels(
+    id: &str,
+    name: &str,
+    config: &XtreamConfig,
+    categories: Vec<Group>,
+    channels: Vec<Channel>,
+) -> Playlist {
+    let mut playlist = Playlist {
+        id: id.to_string(),
+        name: name.to_string(),
+        kind: PlaylistKind::Xtream,
+        channels,
+        groups: categories,
+        epg_url: Some(config.xmltv_url()),
+        fetched_at_unix: 0,
+    };
+    playlist.refresh_groups();
+    playlist
 }
 
 /// Assemble a playlist from Xtream categories + live-streams JSON,
@@ -1493,11 +2502,7 @@ pub fn xtream_playlist(
 ) -> Playlist {
     let categories = parse_xtream_categories(categories_json);
     let channels = parse_xtream_live_streams(streams_json, Some(config), ext, &categories);
-    let mut playlist = Playlist::new(id, name, PlaylistKind::Xtream, channels);
-    playlist.groups = categories;
-    playlist.refresh_groups();
-    playlist.epg_url = Some(config.xmltv_url());
-    playlist
+    xtream_playlist_from_channels(id, name, config, categories, channels)
 }
 
 // ------------------------------------------------------------------- EPG
@@ -1685,36 +2690,39 @@ fn xml_unescape(s: &str) -> String {
 
 /// Attributes of one XML tag body (`start="…" channel='…'`).
 fn xml_attrs(tag_body: &str) -> Vec<(String, String)> {
+    // Byte scan, no Vec<char>: this runs per programme on guides
+    // with hundreds of thousands of entries. Slices land on ASCII
+    // delimiters, so UTF-8 values stay intact.
+    let bytes = tag_body.as_bytes();
     let mut attrs = Vec::new();
-    let chars: Vec<char> = tag_body.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
         let key_start = i;
-        while i < chars.len() && chars[i] != '=' && !chars[i].is_whitespace() {
+        while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= chars.len() || chars[i] != '=' {
+        if i >= bytes.len() || bytes[i] != b'=' {
             break;
         }
-        let key: String = chars[key_start..i].iter().collect();
+        let key = &tag_body[key_start..i];
         i += 1;
-        if i >= chars.len() || (chars[i] != '"' && chars[i] != '\'') {
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
             break;
         }
-        let quote = chars[i];
+        let quote = bytes[i];
         i += 1;
         let value_start = i;
-        while i < chars.len() && chars[i] != quote {
+        while i < bytes.len() && bytes[i] != quote {
             i += 1;
         }
-        let value: String = chars[value_start..i].iter().collect();
-        if i < chars.len() {
+        let value = &tag_body[value_start..i];
+        if i < bytes.len() {
             i += 1;
         }
-        attrs.push((key.to_ascii_lowercase(), xml_unescape(&value)));
+        attrs.push((key.to_ascii_lowercase(), xml_unescape(value)));
     }
     attrs
 }
@@ -1781,11 +2789,39 @@ fn pick_localized(options: Vec<(Option<String>, String)>) -> Option<String> {
     non_empty.first().map(|(_, text)| text.clone())
 }
 
+/// Hard ceiling on retained programmes. A 20k-channel panel's
+/// full guide can carry millions; now/next needs a window, not
+/// the archive. Excess programmes are dropped, earliest kept.
+pub const MAX_EPG_PROGRAMMES: usize = 250_000;
+
+/// Rolling EPG window (skill ref 07): keep [now-6h, now+48h].
+/// Now/next and a two-day grid need no more; a wider window only
+/// multiplies programmes on a 20k-channel panel.
+pub const EPG_WINDOW_PAST_SECS: i64 = 6 * 3600;
+pub const EPG_WINDOW_FUTURE_SECS: i64 = 48 * 3600;
+
 /// Parse an XMLTV guide (hand-rolled: no XML crate is a direct
 /// dependency). Tolerant of attribute order, CDATA, entities,
 /// multi-language titles (Arabic preferred) and zone offsets.
 /// Programmes with unparseable times are skipped, not guessed.
 pub fn parse_xmltv(text: &str) -> XmltvGuide {
+    parse_xmltv_inner(text, None, MAX_CHANNELS * 5)
+}
+
+/// [`parse_xmltv`] pruned to the rolling [now-6h, now+48h] window
+/// *during* the parse:
+/// out-of-window programmes are skipped before their title/desc
+/// are ever allocated, and retention is capped at
+/// [`MAX_EPG_PROGRAMMES`]. This is the fetch path for big panels.
+pub fn parse_xmltv_pruned(text: &str, now_unix: i64) -> XmltvGuide {
+    parse_xmltv_inner(
+        text,
+        Some((now_unix - EPG_WINDOW_PAST_SECS, now_unix + EPG_WINDOW_FUTURE_SECS)),
+        MAX_EPG_PROGRAMMES,
+    )
+}
+
+fn parse_xmltv_inner(text: &str, window: Option<(i64, i64)>, cap: usize) -> XmltvGuide {
     let mut guide = XmltvGuide::default();
     // <channel id="…"><display-name>…</display-name></channel>
     let mut rest = text;
@@ -1815,7 +2851,7 @@ pub fn parse_xmltv(text: &str) -> XmltvGuide {
     // <programme start="…" stop="…" channel="…">…</programme>
     let mut rest = text;
     while let Some(pos) = rest.find("<programme") {
-        if guide.programmes.len() >= MAX_CHANNELS * 5 {
+        if guide.programmes.len() >= cap {
             break;
         }
         let after = &rest[pos + "<programme".len()..];
@@ -1838,6 +2874,12 @@ pub fn parse_xmltv(text: &str) -> XmltvGuide {
         ) else {
             continue;
         };
+        // Prune before allocating title/description.
+        if let Some((from, until)) = window {
+            if end <= from || start >= until {
+                continue;
+            }
+        }
         guide.programmes.push(EpgProgram {
             channel_id: channel_id.to_string(),
             title: pick_localized(xml_child_text(body, "title")).unwrap_or_default(),
@@ -1847,6 +2889,308 @@ pub fn parse_xmltv(text: &str) -> XmltvGuide {
         });
     }
     guide
+}
+
+
+// ------------------------------------------------------------- gunzip
+//
+// Minimal RFC 1951/1952 inflate for `.gz` XMLTV file bodies.
+// flate2 is already in Cargo.lock (via ureq) but is not a direct
+// dependency, and this module stays dependency-light; a guide is
+// the only consumer. Output is hard-capped by the caller, so a
+// zip-bomb guide cannot OOM the tablet. `None` on any corruption.
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_len: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn bits(&mut self, need: u32) -> Option<u32> {
+        while self.bit_len < need {
+            self.bit_buf |= (*self.bytes.get(self.pos)? as u32) << self.bit_len;
+            self.pos += 1;
+            self.bit_len += 8;
+        }
+        let value = self.bit_buf & ((1u32 << need) - 1);
+        self.bit_buf >>= need;
+        self.bit_len -= need;
+        Some(value)
+    }
+    fn align_byte(&mut self) {
+        let drop = self.bit_len % 8;
+        self.bit_buf >>= drop;
+        self.bit_len -= drop;
+    }
+}
+
+/// Canonical Huffman decoder (puff-style counts + symbols).
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Option<Huffman> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return None;
+            }
+            counts[len as usize] += 1;
+        }
+        if counts[0] as usize == lengths.len() {
+            return None; // no codes at all
+        }
+        // Over-subscribed / incomplete check (single-code tables
+        // are legal in DEFLATE, e.g. one distance code).
+        let mut left: i32 = 1;
+        for len in 1..16 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                return None;
+            }
+        }
+        let mut offsets = [0u16; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len];
+        }
+        let mut symbols = vec![0u16; lengths.len() - counts[0] as usize];
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len != 0 {
+                symbols[offsets[len as usize] as usize] = symbol as u16;
+                offsets[len as usize] += 1;
+            }
+        }
+        Some(Huffman { counts, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader) -> Option<u16> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for len in 1..16 {
+            code |= reader.bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return self.symbols.get((index + (code - first)) as usize).copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+const LENGTH_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn inflate_block(
+    reader: &mut BitReader,
+    lit: &Huffman,
+    dist: &Huffman,
+    out: &mut Vec<u8>,
+    cap: usize,
+) -> Option<()> {
+    loop {
+        let symbol = lit.decode(reader)?;
+        match symbol {
+            0..=255 => {
+                if out.len() >= cap {
+                    return None;
+                }
+                out.push(symbol as u8);
+            }
+            256 => return Some(()),
+            257..=285 => {
+                let i = (symbol - 257) as usize;
+                let length = LENGTH_BASE[i] + reader.bits(LENGTH_EXTRA[i])? as usize;
+                let dist_symbol = dist.decode(reader)? as usize;
+                if dist_symbol >= 30 {
+                    return None;
+                }
+                let distance =
+                    DIST_BASE[dist_symbol] + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
+                if distance > out.len() || out.len() + length > cap {
+                    return None;
+                }
+                let start = out.len() - distance;
+                for j in 0..length {
+                    let byte = out[start + j];
+                    out.push(byte);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Decompress a gzip member, refusing output over `cap` bytes.
+/// Trailing members/garbage after the first member are ignored;
+/// the CRC is not verified (the XMLTV parser tolerates damage,
+/// and a bad guide degrades to empty, never to a crash).
+pub fn gunzip_capped(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
+    if bytes.len() < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 8 {
+        return None;
+    }
+    let flags = bytes[3];
+    let mut pos = 10;
+    if flags & 0x04 != 0 {
+        // FEXTRA
+        let xlen = u16::from_le_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]) as usize;
+        pos += 2 + xlen;
+    }
+    for flag in [0x08u8, 0x10] {
+        // FNAME, FCOMMENT: zero-terminated
+        if flags & flag != 0 {
+            while *bytes.get(pos)? != 0 {
+                pos += 1;
+            }
+            pos += 1;
+        }
+    }
+    if flags & 0x02 != 0 {
+        pos += 2; // FHCRC
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    let mut reader = BitReader {
+        bytes: &bytes[pos..],
+        pos: 0,
+        bit_buf: 0,
+        bit_len: 0,
+    };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let is_final = reader.bits(1)?;
+        let block_type = reader.bits(2)?;
+        match block_type {
+            0 => {
+                reader.align_byte();
+                // Stored: LEN/NLEN then raw bytes. The bit buffer
+                // may hold whole bytes; drain it first.
+                let mut raw: Vec<u8> = Vec::new();
+                while reader.bit_len >= 8 {
+                    raw.push((reader.bit_buf & 0xff) as u8);
+                    reader.bit_buf >>= 8;
+                    reader.bit_len -= 8;
+                }
+                raw.extend_from_slice(&reader.bytes[reader.pos..]);
+                if raw.len() < 4 {
+                    return None;
+                }
+                let len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+                let nlen = u16::from_le_bytes([raw[2], raw[3]]);
+                if len != (!nlen) as usize || raw.len() < 4 + len || out.len() + len > cap {
+                    return None;
+                }
+                out.extend_from_slice(&raw[4..4 + len]);
+                // Rebuild the reader past the stored block:
+                // `buffered` of the consumed bytes came from the
+                // bit buffer, the rest from the byte stream; any
+                // buffered surplus goes back into the bit buffer.
+                let consumed = 4 + len;
+                let buffered = raw.len() - (reader.bytes.len() - reader.pos);
+                if consumed >= buffered {
+                    reader.pos += consumed - buffered;
+                    reader.bit_buf = 0;
+                    reader.bit_len = 0;
+                } else {
+                    reader.bit_buf = 0;
+                    reader.bit_len = 0;
+                    for &byte in raw[consumed..buffered].iter().rev() {
+                        reader.bit_buf = (reader.bit_buf << 8) | byte as u32;
+                        reader.bit_len += 8;
+                    }
+                }
+            }
+            1 => {
+                let mut lit_lengths = [8u8; 288];
+                lit_lengths[144..256].fill(9);
+                lit_lengths[256..280].fill(7);
+                let lit = Huffman::new(&lit_lengths)?;
+                let dist = Huffman::new(&[5u8; 30])?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, cap)?;
+            }
+            2 => {
+                let hlit = reader.bits(5)? as usize + 257;
+                let hdist = reader.bits(5)? as usize + 1;
+                let hclen = reader.bits(4)? as usize + 4;
+                const ORDER: [usize; 19] = [
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                ];
+                let mut code_lengths = [0u8; 19];
+                for &slot in ORDER.iter().take(hclen) {
+                    code_lengths[slot] = reader.bits(3)? as u8;
+                }
+                let code_huffman = Huffman::new(&code_lengths)?;
+                let total = hlit + hdist;
+                let mut lengths = vec![0u8; total];
+                let mut i = 0;
+                while i < total {
+                    let symbol = code_huffman.decode(&mut reader)?;
+                    match symbol {
+                        0..=15 => {
+                            lengths[i] = symbol as u8;
+                            i += 1;
+                        }
+                        16 => {
+                            if i == 0 {
+                                return None;
+                            }
+                            let repeat = 3 + reader.bits(2)? as usize;
+                            let prev = lengths[i - 1];
+                            for _ in 0..repeat {
+                                if i >= total {
+                                    return None;
+                                }
+                                lengths[i] = prev;
+                                i += 1;
+                            }
+                        }
+                        17 => {
+                            let repeat = 3 + reader.bits(3)? as usize;
+                            i = i.checked_add(repeat).filter(|&n| n <= total)?;
+                        }
+                        18 => {
+                            let repeat = 11 + reader.bits(7)? as usize;
+                            i = i.checked_add(repeat).filter(|&n| n <= total)?;
+                        }
+                        _ => return None,
+                    }
+                }
+                if lengths[256] == 0 {
+                    return None; // end-of-block code must exist
+                }
+                let lit = Huffman::new(&lengths[..hlit])?;
+                let dist = Huffman::new(&lengths[hlit..])?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, cap)?;
+            }
+            _ => return None,
+        }
+        if is_final == 1 {
+            break;
+        }
+    }
+    Some(out)
 }
 
 // --------------------------------------------------------------- Stalker
@@ -1890,35 +3234,40 @@ pub fn normalize_mac(raw: &str) -> IptvResult<String> {
 }
 
 impl StalkerConfig {
-    /// `portal_url` may be a bare host, a path, or a full endpoint
-    /// ending in `.php` (kept as-is — portals differ:
-    /// `/portal.php`, `/stalker_portal/server/load.php`). Without
-    /// an endpoint, `/portal.php` is appended.
+    /// `portal_url` may be a bare host (scheme optional), a path,
+    /// or a full endpoint (kept as-is — portals differ:
+    /// `/portal.php`, `/stalker_portal/server/load.php`, `/c`).
+    /// Without an endpoint, `/portal.php` is appended. `mac` may
+    /// be empty when the paste itself carries one.
     pub fn new(portal_url: &str, mac: &str) -> IptvResult<Self> {
-        let mac = normalize_mac(mac)?;
-        let raw = portal_url.trim();
-        // Reuse base normalization but keep an explicit .php path:
-        // detect it before normalize_base_url strips suffixes.
-        let without_query = raw.split(['?', '#']).next().unwrap_or("");
-        let has_endpoint = without_query
-            .rsplit('/')
-            .next()
-            .is_some_and(|last| last.to_ascii_lowercase().ends_with(".php"));
-        let (base, _) = if has_endpoint {
-            // Validate scheme/host by normalizing a copy, then keep
-            // the original path (minus trailing slash).
-            let _ = normalize_base_url(raw)?;
-            (
-                without_query.trim_end_matches('/').to_string(),
-                None,
-            )
+        // Smart paste: scheme-less portal, full endpoint
+        // (`/portal.php`, `/stalker_portal/server/load.php`, `/c`),
+        // and a MAC carried in the paste (`?mac=…` or anywhere in
+        // the text) when the explicit argument is empty. An
+        // explicit non-empty MAC must itself be valid.
+        let parsed = parse_pasted_source(portal_url).ok_or(IptvError::InvalidUrl)?;
+        if parsed.is_m3u_file()
+            || (parsed.kind == PlaylistKind::Xtream && parsed.endpoint.is_some())
+        {
+            return Err(IptvError::InvalidUrl);
+        }
+        let mac = if mac.trim().is_empty() {
+            match parsed.mac {
+                Some(mac) => mac,
+                None => return Err(IptvError::InvalidMac),
+            }
         } else {
-            normalize_base_url(raw)?
+            normalize_mac(mac)?
         };
-        let portal_url = if has_endpoint {
-            base
+        let portal = parsed.url.unwrap_or_else(|| parsed.base_url.clone());
+        let portal_url = if portal.to_ascii_lowercase().ends_with(".php")
+            || portal.trim_end_matches('/').ends_with("/c")
+        {
+            portal.trim_end_matches('/').to_string()
+        } else if portal.trim_end_matches('/').ends_with("stalker_portal") {
+            format!("{}/server/load.php", portal.trim_end_matches('/'))
         } else {
-            format!("{base}/portal.php")
+            format!("{}/portal.php", portal.trim_end_matches('/'))
         };
         Ok(StalkerConfig { portal_url, mac })
     }
@@ -2162,25 +3511,67 @@ pub fn parse_stalker_profile(v: &serde_json::Value) -> IptvResult<()> {
 /// `get_genres` → groups. The `"*"` pseudo-genre (all channels) is
 /// dropped; it is a filter, not a group.
 pub fn parse_stalker_genres(v: &serde_json::Value) -> Vec<Group> {
-    let Some(rows) = jarray(v, &["data"]) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .filter_map(|row| {
-            let id = jstr(row, "id")?;
-            if id == "*" {
-                return None;
+    let mut groups: Vec<Group> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut push = |groups: &mut Vec<Group>, id: String, name: Option<String>| {
+        if id == "*" {
+            return; // the "all channels" pseudo-genre is a filter
+        }
+        if let Some(&i) = seen.get(&id) {
+            if groups[i].name == groups[i].id {
+                if let Some(name) = name {
+                    groups[i].name = name;
+                }
             }
-            let name = jstr(row, "title")
-                .or_else(|| jstr(row, "name"))
-                .unwrap_or_else(|| id.clone());
-            Some(Group {
-                id,
-                name,
-                channel_count: 0,
-            })
-        })
-        .collect()
+            return;
+        }
+        seen.insert(id.clone(), groups.len());
+        groups.push(Group {
+            name: name.unwrap_or_else(|| id.clone()),
+            id,
+            channel_count: 0,
+        });
+    };
+    match jarray(v, &["data"]) {
+        Some(rows) => {
+            for row in rows {
+                if let Some(id) = jid(row, "id") {
+                    push(
+                        &mut groups,
+                        id,
+                        jstr(row, "title")
+                            .or_else(|| jstr(row, "name"))
+                            .or_else(|| jstr(row, "genre_name")),
+                    );
+                }
+            }
+        }
+        None => {
+            // Object map shape: {"3": "Sports", "4": {"title": …}}
+            let map = v
+                .get("js")
+                .and_then(|js| js.as_object())
+                .or_else(|| v.as_object());
+            if let Some(map) = map {
+                for (key, value) in map {
+                    let name = match value {
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            Some(s.trim().to_string())
+                        }
+                        serde_json::Value::Object(_) => jstr(value, "title")
+                            .or_else(|| jstr(value, "name")),
+                        _ => continue,
+                    };
+                    if let Some(id) =
+                        value_to_id(&serde_json::Value::String(key.clone()))
+                    {
+                        push(&mut groups, id, name);
+                    }
+                }
+            }
+        }
+    }
+    groups
 }
 
 /// Extract a playable URL from a Stalker `cmd`
@@ -2214,19 +3605,18 @@ pub fn parse_stalker_channels(
     let Some(rows) = jarray(v, &["data"]) else {
         return Vec::new();
     };
+    let name_by_id = category_name_map(genres);
     let mut channels = Vec::with_capacity(rows.len().min(MAX_CHANNELS));
     for row in rows.iter().take(MAX_CHANNELS) {
-        let Some(id) = jstr(row, "id") else {
+        let Some(id) = jid(row, "id") else {
             continue;
         };
         let name = jstr(row, "name").unwrap_or_else(|| format!("قناة {id}"));
-        let group_id = jstr(row, "tv_genre_id").filter(|g| g != "*");
-        let group = group_id.as_ref().and_then(|gid| {
-            genres
-                .iter()
-                .find(|g| &g.id == gid)
-                .map(|g| g.name.clone())
-        });
+        let group_id = jid(row, "tv_genre_id").filter(|g| g != "*");
+        let group = group_id
+            .as_deref()
+            .and_then(|gid| name_by_id.get(gid).map(|n| (*n).to_string()))
+            .or_else(|| jstr(row, "genre_name").or_else(|| jstr(row, "tv_genre_name")));
         let mut channel = Channel::new(format!("stalker:{id}"), name);
         channel.group = group;
         channel.group_id = group_id;
@@ -2790,7 +4180,7 @@ mod tests {
             .live_streams_url(Some("7"))
             .contains("action=get_live_streams&category_id=7"));
         assert!(cfg.xmltv_url().contains("/xmltv.php?username="));
-        assert!(XtreamConfig::new("h.example", "u", "p").is_err());
+        assert!(XtreamConfig::new("h.example", "u", "p").is_ok()); // scheme-less paste
         assert!(XtreamConfig::new("http://h.example", "", "").is_err());
     }
 
@@ -3208,4 +4598,479 @@ mod tests {
         assert_eq!(checker.state(), HealthState::Disabled);
         assert_eq!(checker.try_dispatch(200_000), None);
     }
+    // ------------------------------------------------------ smart paste
+
+    #[test]
+    fn paste_xtream_variants() {
+        // get.php, query order swapped, percent-encoded creds, prefix.
+        let p = parse_pasted_source(
+            "http://h.example:8080/panel/get.php?password=p%40ss%2B1&type=m3u_plus&username=u%20ser",
+        )
+        .unwrap();
+        assert_eq!(p.kind, PlaylistKind::Xtream);
+        assert_eq!(p.base_url, "http://h.example:8080/panel");
+        assert_eq!(p.protocol, "http");
+        assert_eq!(p.host, "h.example");
+        assert_eq!(p.port, Some(8080));
+        assert_eq!(p.path_prefix, "/panel");
+        assert_eq!(p.username.as_deref(), Some("u ser"));
+        assert_eq!(p.password.as_deref(), Some("p@ss+1"));
+        assert!(p.is_xtream_m3u_link());
+        assert!(is_xtream_m3u_link(
+            "h.example:8080/get.php?username=u&password=p&type=m3u_plus"
+        ));
+
+        for endpoint in ["player_api.php", "xmltv.php", "enigma2.php"] {
+            let p = parse_pasted_source(&format!(
+                "https://h.example/{endpoint}?username=u&password=p"
+            ))
+            .unwrap();
+            assert_eq!(p.kind, PlaylistKind::Xtream, "{endpoint}");
+            assert_eq!(p.base_url, "https://h.example");
+            assert_eq!(p.port, None);
+        }
+        // enigma2 without .php, action param present.
+        let p = parse_pasted_source(
+            "http://h.example:25461/enigma2?username=u&password=p",
+        )
+        .unwrap();
+        assert_eq!(p.kind, PlaylistKind::Xtream);
+        assert_eq!(p.base_url, "http://h.example:25461");
+
+        // Bare host:port, missing scheme.
+        let p = parse_pasted_source("h.example:8080").unwrap();
+        assert_eq!(p.kind, PlaylistKind::Xtream);
+        assert_eq!(p.base_url, "http://h.example:8080");
+        assert!(p.username.is_none() && p.password.is_none());
+        // Port 443 implies https when scheme is missing.
+        assert_eq!(
+            parse_pasted_source("h.example:443").unwrap().protocol,
+            "https"
+        );
+        // user:pass@host, with and without scheme, encoded creds.
+        for raw in [
+            "alice:s3cret@h.example:8080",
+            "http://alice:s3cret@h.example:8080/",
+            "http://alice%40x:p%3Ass@h.example:8080/panel/player_api.php",
+        ] {
+            let p = parse_pasted_source(raw).unwrap();
+            assert_eq!(p.kind, PlaylistKind::Xtream, "{raw}");
+            assert!(p.username.is_some() && p.password.is_some(), "{raw}");
+            assert!(!p.base_url.contains('@'), "{raw}");
+        }
+        let p = parse_pasted_source("http://alice%40x:p%3Ass@h.example:8080").unwrap();
+        assert_eq!(p.username.as_deref(), Some("alice@x"));
+        assert_eq!(p.password.as_deref(), Some("p:ss"));
+
+        // Stream link carries the account in its path.
+        let p = parse_pasted_source("http://h.example:8080/live/alice/s3cret/12345.ts").unwrap();
+        assert_eq!(p.kind, PlaylistKind::Xtream);
+        assert_eq!(p.username.as_deref(), Some("alice"));
+        assert_eq!(p.base_url, "http://h.example:8080");
+
+        // Labelled welcome message.
+        let p = parse_pasted_source(
+            "مرحبًا بك\nServer: h.example:8080\nUsername: alice\nPassword: s3cret\n",
+        )
+        .unwrap();
+        assert_eq!(p.base_url, "http://h.example:8080");
+        assert_eq!(p.username.as_deref(), Some("alice"));
+        assert_eq!(p.password.as_deref(), Some("s3cret"));
+
+        // Messy surrounding text around a link.
+        let p = parse_pasted_source(
+            "رابطك هو: http://h.example:8080/get.php?username=u&password=p بالتوفيق",
+        )
+        .unwrap();
+        assert_eq!(p.username.as_deref(), Some("u"));
+
+        // IPv6 host with port and prefix.
+        let p = parse_pasted_source("http://[2001:db8::1]:8080/panel/get.php?username=u&password=p")
+            .unwrap();
+        assert_eq!(p.host, "2001:db8::1");
+        assert_eq!(p.port, Some(8080));
+        assert_eq!(p.base_url, "http://[2001:db8::1]:8080/panel");
+
+        // UI shapes: bare host -> Some with empty creds.
+        let link = parse_xtream_link("h.example:8080").unwrap();
+        assert_eq!(link.base_url, "http://h.example:8080");
+        assert!(link.username.is_empty() && link.password.is_empty());
+        assert_eq!(link.host_label, "http://h.example:8080");
+        // Generic M3U / stalker are not Xtream links.
+        assert!(parse_xtream_link("http://h.example/list.m3u8?token=t").is_none());
+        assert!(parse_xtream_link("http://h.example/portal.php?mac=00:1A:79:00:00:01").is_none());
+        assert!(parse_pasted_source("").is_none());
+        assert!(parse_pasted_source("just some words").is_none());
+        assert!(parse_pasted_source("ftp://h.example/x").is_none());
+    }
+
+    #[test]
+    fn paste_m3u_and_stalker_variants() {
+        let p = parse_pasted_source("http://h.example/lists/main.m3u8?token=abc").unwrap();
+        assert_eq!(p.kind, PlaylistKind::M3u);
+        assert_eq!(
+            p.url.as_deref(),
+            Some("http://h.example/lists/main.m3u8?token=abc")
+        );
+        // Scheme-less M3U gets http filled in.
+        let p = parse_pasted_source("h.example:8080/list.m3u").unwrap();
+        assert_eq!(p.kind, PlaylistKind::M3u);
+        assert_eq!(p.url.as_deref(), Some("http://h.example:8080/list.m3u"));
+
+        // Portal + MAC in query.
+        let p = parse_pasted_source("http://p.example:8080/portal.php?mac=00:1a:79:aa:bb:cc")
+            .unwrap();
+        assert_eq!(p.kind, PlaylistKind::Stalker);
+        assert_eq!(p.mac.as_deref(), Some("00:1A:79:AA:BB:CC"));
+        assert_eq!(p.url.as_deref(), Some("http://p.example:8080/portal.php"));
+        // Portal + MAC elsewhere in the text.
+        let p = parse_pasted_source(
+            "البوابة http://p.example/stalker_portal/server/load.php والجهاز 00:1A:79:11:22:33",
+        )
+        .unwrap();
+        assert_eq!(p.kind, PlaylistKind::Stalker);
+        assert_eq!(p.mac.as_deref(), Some("00:1A:79:11:22:33"));
+        assert_eq!(
+            p.url.as_deref(),
+            Some("http://p.example/stalker_portal/server/load.php")
+        );
+        // Bare portal host + labelled MAC.
+        let link = parse_stalker_link("p.example:8080\nMAC: 001a79aabbcc").unwrap();
+        assert_eq!(link.mac, "00:1A:79:AA:BB:CC");
+        assert_eq!(link.portal_url, "http://p.example:8080");
+        // Bare host alone: Some, empty MAC (UI asks next).
+        let link = parse_stalker_link("p.example:8080").unwrap();
+        assert!(link.mac.is_empty());
+        // Xtream link is not a stalker link.
+        assert!(parse_stalker_link("http://h.example/get.php?username=u&password=p").is_none());
+
+        assert_eq!(
+            extract_mac_address("device 00-1a-79-aa-bb-cc ok").as_deref(),
+            Some("00:1A:79:AA:BB:CC")
+        );
+        assert_eq!(
+            extract_mac_address("mac=00%3A1A%3A79%3AAA%3ABB%3ACC").as_deref(),
+            Some("00:1A:79:AA:BB:CC")
+        );
+        assert!(extract_mac_address("no mac here 12345").is_none());
+        assert!(extract_mac_address("time 12:34:56").is_none());
+    }
+
+    #[test]
+    fn paste_debug_never_shows_secrets() {
+        let p = parse_pasted_source(
+            "http://h.example:8080/get.php?username=alice&password=s3cret-pw",
+        )
+        .unwrap();
+        let dbg = format!("{p:?} {:?}", parse_xtream_link("alice:s3cret-pw@h.example").unwrap());
+        assert!(!dbg.contains("s3cret-pw") && !dbg.contains("alice"), "{dbg}");
+        let s = parse_stalker_link("http://p.example/portal.php?mac=00:1A:79:AA:BB:CC").unwrap();
+        assert!(!format!("{s:?}").contains("00:1A:79"));
+    }
+
+    #[test]
+    fn config_constructors_accept_pastes() {
+        // Missing scheme + explicit creds.
+        let cfg = XtreamConfig::new("h.example:8080", "u", "p").unwrap();
+        assert_eq!(cfg.base_url, "http://h.example:8080");
+        // user:pass@host.
+        let cfg = XtreamConfig::new("alice:s3cret@h.example:8080", "", "").unwrap();
+        assert_eq!(cfg.username, "alice");
+        assert_eq!(cfg.base_url, "http://h.example:8080");
+        // Explicit creds win over the paste.
+        let cfg = XtreamConfig::new(
+            "http://h.example/get.php?username=old&password=old",
+            "new",
+            "newpw",
+        )
+        .unwrap();
+        assert_eq!(cfg.username, "new");
+        // Stalker: scheme-less + MAC from the paste.
+        let sc = StalkerConfig::new("p.example:8080/portal.php?mac=00:1A:79:AA:BB:CC", "")
+            .unwrap();
+        assert_eq!(sc.portal_url, "http://p.example:8080/portal.php");
+        assert_eq!(sc.mac, "00:1A:79:AA:BB:CC");
+        let sc = StalkerConfig::new("p.example/stalker_portal", "00:1A:79:AA:BB:CC").unwrap();
+        assert_eq!(sc.portal_url, "http://p.example/stalker_portal/server/load.php");
+        let sc = StalkerConfig::new("http://p.example/c/", "00:1A:79:AA:BB:CC").unwrap();
+        assert_eq!(sc.portal_url, "http://p.example/c");
+    }
+
+    // ------------------------------------------------- category shapes
+
+    #[test]
+    fn categories_shape_variants() {
+        // Object map, null names, parent prefix, float/string ids.
+        let v = json!({
+            "7": "رياضة",
+            "8": {"category_name": null, "name": "أخبار"},
+            "9": {"category_name": "كرة قدم", "parent_id": "7"},
+            "10": {"category_name": null},
+            "11": {"category_name": "أفلام", "parent_id": 0}
+        });
+        let parsed = parse_xtream_categories_detailed(&v);
+        assert_eq!(parsed.groups.len(), 5);
+        assert_eq!(parsed.named_count, 4);
+        assert_eq!(parsed.unnamed_count, 1);
+        assert!(!parsed.needs_retry());
+        let by_id = |id: &str| parsed.groups.iter().find(|g| g.id == id).unwrap();
+        assert_eq!(by_id("8").name, "أخبار");
+        assert_eq!(by_id("9").name, "رياضة / كرة قدم");
+        assert_eq!(by_id("10").name, "10"); // numeric fallback, counted
+        assert_eq!(by_id("11").name, "أفلام");
+
+        // Wrapped array + duplicate upgrade.
+        let v = json!({"categories": [
+            {"category_id": 7.0, "category_name": null},
+            {"category_id": "7", "category_name": "رياضة"},
+            {"category_id": "8", "category_name": "أخبار", "parent_id": "7"}
+        ]});
+        let parsed = parse_xtream_categories_detailed(&v);
+        assert_eq!(parsed.groups.len(), 2);
+        assert_eq!(parsed.groups[0].id, "7");
+        assert_eq!(parsed.groups[0].name, "رياضة");
+        assert_eq!(parsed.groups[1].name, "رياضة / أخبار");
+
+        // Error/account objects are not categories; retry signal.
+        let parsed = parse_xtream_categories_detailed(&json!({"user_info": {"auth": 0}}));
+        assert!(parsed.groups.is_empty() && parsed.needs_retry());
+        let parsed = parse_xtream_categories_detailed(&json!([
+            {"category_id": "1", "category_name": null},
+            {"category_id": "2"}
+        ]));
+        assert_eq!(parsed.unnamed_count, 2);
+        assert!(parsed.needs_retry());
+    }
+
+    #[test]
+    fn streams_id_canonicalization_and_row_category_name() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "u", "p").unwrap();
+        let cats = parse_xtream_categories(&json!([
+            {"category_id": "7", "category_name": "رياضة"}
+        ]));
+        // Float id, array id, comma id, row-carried name.
+        let streams = json!([
+            {"stream_id": 1, "name": "A", "category_id": 7.0},
+            {"stream_id": 2, "name": "B", "category_id": [7, 8]},
+            {"stream_id": 3, "name": "C", "category_id": "7,8"},
+            {"stream_id": 4, "name": "D", "category_id": "99", "category_name": "من الصف"}
+        ]);
+        let channels = parse_xtream_live_streams(&streams, Some(&cfg), "ts", &cats);
+        assert_eq!(channels[0].group.as_deref(), Some("رياضة"));
+        assert_eq!(channels[1].group.as_deref(), Some("رياضة"));
+        assert_eq!(channels[2].group.as_deref(), Some("رياضة"));
+        assert_eq!(channels[3].group.as_deref(), Some("من الصف"));
+        assert_eq!(channels[3].group_id.as_deref(), Some("99"));
+
+        // Typed-bytes parse agrees, unknown fields skipped.
+        let bytes = serde_json::to_vec(&streams).unwrap();
+        let typed = parse_xtream_live_streams_bytes(&bytes, Some(&cfg), "ts", &cats).unwrap();
+        assert_eq!(typed.len(), 4);
+        assert_eq!(typed[0].group.as_deref(), Some("رياضة"));
+        assert_eq!(typed[3].group.as_deref(), Some("من الصف"));
+        assert!(parse_xtream_live_streams_bytes(b"not json", None, "ts", &[]).is_none());
+        assert!(parse_xtream_live_streams_bytes(b"{\"error\":1}", None, "ts", &[]).is_none());
+
+        // Late categories fill numeric-only channels.
+        let mut bare = parse_xtream_live_streams(&streams, None, "ts", &[]);
+        assert!(bare[0].group.is_none());
+        let filled = apply_category_names(&mut bare, &cats);
+        assert_eq!(filled, 3);
+        assert_eq!(bare[0].group.as_deref(), Some("رياضة"));
+    }
+
+    #[test]
+    fn xmltv_pruned_skips_out_of_window() {
+        // now = 2026-12-13 15:00 UTC.
+        let now = 1797174000;
+        let guide = parse_xmltv_pruned(
+            r#"<tv>
+              <programme start="20261201000000" stop="20261201010000" channel="a">
+                <title>قديم جدًا</title></programme>
+              <programme start="20261213140000" stop="20261213160000" channel="a">
+                <title>الآن</title></programme>
+              <programme start="20270101000000" stop="20270101010000" channel="a">
+                <title>بعيد</title></programme>
+            </tv>"#,
+            now,
+        );
+        assert_eq!(guide.programmes.len(), 1);
+        assert_eq!(guide.programmes[0].title, "الآن");
+    }
+
+    /// Owner-scale fixture: 25k channels / 300 categories through
+    /// the typed-bytes parse + group derivation, with a timing
+    /// ceiling that the old O(channels x groups) path would blow
+    /// past in a debug build.
+    #[test]
+    fn large_xtream_fixture_25k_channels_300_categories() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "u", "p").unwrap();
+        let mut cats_json = String::from("[");
+        for c in 0..300 {
+            if c > 0 {
+                cats_json.push(',');
+            }
+            cats_json.push_str(&format!(
+                "{{\"category_id\":\"{c}\",\"category_name\":\"مجموعة {c}\",\"parent_id\":0}}"
+            ));
+        }
+        cats_json.push(']');
+        let categories =
+            parse_xtream_categories(&serde_json::from_str::<serde_json::Value>(&cats_json).unwrap());
+        assert_eq!(categories.len(), 300);
+
+        let mut streams_json = String::with_capacity(4_000_000);
+        streams_json.push('[');
+        for i in 0..25_000usize {
+            if i > 0 {
+                streams_json.push(',');
+            }
+            // Extra unknown fields like real panels send: the typed
+            // parser must skip them without a Value tree.
+            streams_json.push_str(&format!(
+                "{{\"stream_id\":{},\"name\":\"قناة {i}\",\"stream_icon\":\"http://i.example/{i}.png\",\
+                 \"epg_channel_id\":\"ch{i}\",\"category_id\":\"{}\",\"num\":{},\
+                 \"tv_archive\":0,\"direct_source\":\"\",\"stream_type\":\"live\",\
+                 \"added\":\"1700000000\",\"custom_sid\":\"\",\"is_adult\":\"0\"}}",
+                100_000 + i,
+                i % 300,
+                i + 1
+            ));
+        }
+        streams_json.push(']');
+
+        let t0 = std::time::Instant::now();
+        let channels = parse_xtream_live_streams_bytes(
+            streams_json.as_bytes(),
+            Some(&cfg),
+            "ts",
+            &categories,
+        )
+        .unwrap();
+        let playlist =
+            xtream_playlist_from_channels("pl", "كبيرة", &cfg, categories, channels);
+        let elapsed = t0.elapsed();
+        eprintln!("25k/300 parse+groups: {elapsed:?}");
+        assert_eq!(playlist.channels.len(), 25_000);
+        assert_eq!(playlist.groups.len(), 300);
+        assert!(playlist.groups.iter().all(|g| g.name != g.id));
+        assert_eq!(
+            playlist.groups.iter().map(|g| g.channel_count).sum::<usize>(),
+            25_000
+        );
+        assert_eq!(playlist.channels[0].group.as_deref(), Some("مجموعة 0"));
+        assert_eq!(playlist.channels[299].group.as_deref(), Some("مجموعة 299"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "25k/300 parse+groups took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn gunzip_xmltv_body_and_cap() {
+        // Real gzip (dynamic Huffman) of an XMLTV guide, generated
+        // offline; Arabic titles inside.
+        let blob = base64_decode(
+            "H4sIAAAAAAACA9XZ0UrDMBTG8VcJvRVpcxLnBlnfJbiihbYrXRh4O1TE1/BiCiIUQV8lfRs7N2Xei/DvVXsOSb6r/kjiwjp3F1e+aYpKlYt54pPcLcpVW/nr08bXRT5shru4jc8u/VV26WFU7tpuedn5ui7UKvguzBPJZKJFGz3NxkedZCbLkrG5bI96s+PeYa798qEMVZHHp9jvVh5u44vK1PhyEx/j61jexl4N91+Fj2ET374/+uFh7L3vou6ncOlPtH9JqREpBZHSIFJaRMozRMoJIuU5IuUUkXLG+KtD8GHooxn8aIY/mgGQZgikGQRphkGagZBmKCQMhQSyB2IoJAyFhKGQMBQShkLCUEgYCglDIcNQyDAUMpCjOIZChqGQYShkGAoZhkKGoZBhKGQZClmGQpahkIXcCDEUsgyFLEMhy1DIMhSyf6BQGtb5Jxse1P/cIAAA",
+        )
+        .unwrap();
+        let out = gunzip_capped(&blob, 1024 * 1024).unwrap();
+        assert_eq!(out.len(), 8412);
+        let text = String::from_utf8_lossy(&out);
+        let guide = parse_xmltv_pruned(&text, 1797174000);
+        assert_eq!(guide.programmes.len(), 50);
+        // Output cap refuses a bomb; corruption refuses cleanly.
+        assert!(gunzip_capped(&blob, 1024).is_none());
+        assert!(gunzip_capped(b"not gzip at all........", 1024).is_none());
+        assert!(gunzip_capped(&blob[..40], 1024 * 1024).is_none());
+        // Stored-block gzip.
+        let stored = base64_decode(
+            "H4sIAAAAAAAEAwG+AEH/aGVsbG8gc3RvcmVkIHdvcmxkIGhlbGxvIHN0b3JlZCB3b3JsZCBoZWxsbyBzdG9yZWQgd29ybGQgaGVsbG8gc3RvcmVkIHdvcmxkIGhlbGxvIHN0b3JlZCB3b3JsZCBoZWxsbyBzdG9yZWQgd29ybGQgaGVsbG8gc3RvcmVkIHdvcmxkIGhlbGxvIHN0b3JlZCB3b3JsZCBoZWxsbyBzdG9yZWQgd29ybGQgaGVsbG8gc3RvcmVkIHdvcmxkIMFOX6++AAAA",
+        )
+        .unwrap();
+        assert_eq!(
+            gunzip_capped(&stored, 4096).unwrap(),
+            b"hello stored world ".repeat(10)
+        );
+    }
+
+    #[test]
+    fn epg_window_is_rolling_48h() {
+        let now = 1797174000; // 2026-12-13 15:00 UTC
+        let guide = parse_xmltv_pruned(
+            r#"<tv>
+              <programme start="20261213140000" stop="20261213160000" channel="a">
+                <title>الآن</title></programme>
+              <programme start="20261215140000" stop="20261215150000" channel="a">
+                <title>بعد 47 ساعة</title></programme>
+              <programme start="20261216160000" stop="20261216170000" channel="a">
+                <title>بعد 73 ساعة</title></programme>
+            </tv>"#,
+            now,
+        );
+        let titles: Vec<&str> = guide.programmes.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(titles, ["الآن", "بعد 47 ساعة"]);
+    }
+
+    /// Owner regression (2026-12-13): 20,464 channels, 263 groups
+    /// showing numeric ids because the categories answer failed /
+    /// was nameless, then a crash after reading. The fetch must
+    /// keep the channels, signal the retry, and accept late names.
+    #[test]
+    fn owner_regression_numeric_categories_20k() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "alice", "s3cret-pw").unwrap();
+        let mut streams_json = String::with_capacity(3_000_000);
+        streams_json.push('[');
+        for i in 0..20_464usize {
+            if i > 0 {
+                streams_json.push(',');
+            }
+            streams_json.push_str(&format!(
+                "{{\"stream_id\":{},\"name\":\"قناة {i}\",\"category_id\":\"{}\"}}",
+                50_000 + i,
+                i % 263
+            ));
+        }
+        streams_json.push(']');
+
+        // Categories answer failed outright: retry signal, numeric
+        // groups, channels intact.
+        let failed = parse_xtream_categories_detailed(&json!([]));
+        assert!(failed.needs_retry());
+        let channels =
+            parse_xtream_live_streams_bytes(streams_json.as_bytes(), Some(&cfg), "ts", &[])
+                .unwrap();
+        assert_eq!(channels.len(), 20_464);
+        let mut playlist =
+            xtream_playlist_from_channels("pl", "المالك", &cfg, Vec::new(), channels);
+        assert_eq!(playlist.groups.len(), 263);
+        assert!(playlist.groups.iter().all(|g| g.name == g.id));
+
+        // Snapshot of that playlist carries no secrets.
+        let snapshot = serde_json::to_string(&playlist).unwrap();
+        assert!(!snapshot.contains("s3cret-pw"));
+        assert!(!snapshot.contains("alice"));
+        assert!(!snapshot.contains("/live/"));
+        assert!(!snapshot.contains("xmltv.php"));
+
+        // Retry lands with names (object-map shape): late apply
+        // renames every channel, groups follow.
+        let mut map = serde_json::Map::new();
+        for c in 0..263 {
+            map.insert(c.to_string(), json!(format!("مجموعة {c}")));
+        }
+        let categories = parse_xtream_categories(&serde_json::Value::Object(map));
+        assert_eq!(categories.len(), 263);
+        let filled = apply_category_names(&mut playlist.channels, &categories);
+        assert_eq!(filled, 20_464);
+        playlist.groups = categories;
+        playlist.refresh_groups();
+        assert_eq!(playlist.groups.len(), 263);
+        assert!(playlist.groups.iter().all(|g| g.name != g.id));
+        assert_eq!(
+            playlist.groups.iter().map(|g| g.channel_count).sum::<usize>(),
+            20_464
+        );
+    }
+
 }

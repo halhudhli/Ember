@@ -209,6 +209,8 @@ export component PlayerWindow inherits Window {
     in property <bool> live-favorites-only: false;
     in property <string> live-query;
     in property <bool> live-enabled: false;
+    in property <bool> live-has-more: false;
+    in property <string> live-more-label;
     in property <bool> health-enabled: false;
     callback live-refresh();
     callback live-add(string);
@@ -221,6 +223,7 @@ export component PlayerWindow inherits Window {
     callback live-playlist-selected(string);
     callback live-playlist-remove();
     callback live-enabled-toggled(bool);
+    callback live-more();
     callback health-toggled(bool);
 
     // --- upcoming (Phase 4) ---
@@ -483,6 +486,8 @@ export component PlayerWindow inherits Window {
                 favorites-only: root.live-favorites-only;
                 query: root.live-query;
                 live-enabled: root.live-enabled;
+                live-has-more: root.live-has-more;
+                live-more-label: root.live-more-label;
                 health-enabled: root.health-enabled;
                 refresh => { root.live-refresh(); }
                 add(kind) => { root.live-add(kind); }
@@ -495,6 +500,7 @@ export component PlayerWindow inherits Window {
                 playlist-selected(id) => { root.live-playlist-selected(id); }
                 playlist-remove => { root.live-playlist-remove(); }
                 live-enabled-toggled(on) => { root.live-enabled-toggled(on); }
+                live-more => { root.live-more(); }
                 health-toggled(on) => { root.health-toggled(on); }
             }
             if root.screen == Screen.upcoming: UpcomingScreen {

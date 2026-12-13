@@ -8,14 +8,14 @@ export global Strings {
 
     // Login
     out property <string> login-title: "تسجيل الدخول";
-    out property <string> login-subtitle: "سجّل الدخول بحسابك للمتابعة من حيث توقفت";
+    out property <string> login-subtitle: "تسجيل الدخول بالحساب للمتابعة من نقطة التوقف";
     out property <string> login-email: "البريد الإلكتروني";
     out property <string> login-credential: "كلمة المرور";
     out property <string> login-submit: "دخول";
     out property <string> login-busy: "جارٍ تسجيل الدخول…";
     out property <string> login-mode-credential: "بالبريد وكلمة المرور";
     out property <string> login-mode-device: "بربط جهاز";
-    out property <string> login-device-hint: "افتح صفحة الربط على هاتفك أو حاسوبك، ثم أدخل الرمز التالي:";
+    out property <string> login-device-hint: "تُفتح صفحة الربط على الهاتف أو الحاسوب، ثم يُدخل الرمز التالي:";
     out property <string> login-device-waiting: "بانتظار إتمام الربط…";
     out property <string> login-device-expired: "انتهت صلاحية الرمز";
     out property <string> login-device-refresh: "رمز جديد";
@@ -23,7 +23,7 @@ export global Strings {
     out property <string> login-hide-credential: "إخفاء";
     out property <string> login-error-credentials: "البريد الإلكتروني أو كلمة المرور غير صحيحة";
     out property <string> login-error-network: "تعذّر الاتصال بالخادم. تحقق من الاتصال ثم حاول مجددًا";
-    out property <string> login-error-empty: "أدخل البريد الإلكتروني وكلمة المرور";
+    out property <string> login-error-empty: "يلزم إدخال البريد الإلكتروني وكلمة المرور";
     out property <string> login-server-hint: "للخادم المستضاف ذاتيًا فقط. اترك المفتاح فارغًا لاستخدام الافتراضي.";
     out property <string> login-advanced: "إعدادات متقدمة";
     out property <string> login-advanced-hide: "إخفاء الإعدادات المتقدمة";
@@ -33,9 +33,9 @@ export global Strings {
 
     // Profiles + PIN
     out property <string> profiles-title: "من يشاهد؟";
-    out property <string> profiles-subtitle: "اختر ملفك الشخصي للمتابعة";
+    out property <string> profiles-subtitle: "اختيار الملف الشخصي للمتابعة";
     out property <string> profiles-kids: "أطفال";
-    out property <string> pin-title: "أدخل رمز PIN";
+    out property <string> pin-title: "إدخال رمز PIN";
     out property <string> pin-subtitle: "هذا الملف محمي برمز PIN";
     out property <string> pin-error: "رمز PIN غير صحيح، حاول مجددًا";
     out property <string> pin-cancel: "إلغاء";
@@ -54,7 +54,7 @@ export global Strings {
     out property <string> row-library: "مكتبتي";
     out property <string> focus-details: "التفاصيل";
     out property <string> focus-in-library: "في المكتبة";
-    out property <string> focus-hint: "انقر مجددًا لفتح صفحة العمل";
+    out property <string> focus-hint: "لمسة ثانية تفتح صفحة العمل";
     out property <string> type-movie: "فيلم";
     out property <string> type-series: "مسلسل";
 
@@ -93,7 +93,7 @@ export global Strings {
     out property <string> settings-tmdb-invalid: "المفتاح غير صالح، تحقق منه وحاول مجددًا";
     out property <string> settings-tmdb-unreachable: "تعذّر التحقق الآن لعدم الاتصال. حُفظ المفتاح وسيُتحقق منه لاحقًا";
     out property <string> settings-tmdb-none: "لا يوجد مفتاح — تُستخدم بيانات الإضافات";
-    out property <string> tmdb-prompt: "أضف مفتاح TMDB الخاص بك لصور وبيانات أغنى بالعربية — اختياري تمامًا";
+    out property <string> tmdb-prompt: "يمكن إضافة مفتاح TMDB خاص لصور وبيانات أغنى بالعربية — اختياري تمامًا";
     out property <string> tmdb-prompt-action: "إضافة المفتاح";
     out property <string> tmdb-prompt-dismiss: "لاحقًا";
     out property <string> settings-cache: "ذاكرة الصور المؤقتة";
@@ -133,11 +133,12 @@ export global Strings {
     out property <string> live-disabled-title: "البث المباشر متوقف";
     out property <string> live-disabled-body: "فعّل البث المباشر لعرض قنواتك وقوائمك";
     out property <string> live-empty-title: "لا توجد قنوات بعد";
-    out property <string> live-empty-body: "أضف قائمة M3U أو Xtream أو Stalker لتظهر قنواتك هنا";
+    out property <string> live-empty-body: "لا توجد قوائم بعد — إضافة قائمة M3U أو Xtream أو Stalker";
     out property <string> live-no-favorites: "لا توجد قنوات مفضلة بعد — انقر النجمة بجانب أي قناة لإضافتها";
     out property <string> live-no-results: "لا توجد قنوات مطابقة لبحثك";
     out property <string> live-no-channels: "لا توجد قنوات في هذه المجموعة";
     out property <string> live-loading: "جارٍ تحميل القنوات…";
+    out property <string> live-more: "عرض المزيد من القنوات";
     out property <string> live-error-body: "تعذّر تحميل القنوات. تحقق من الاتصال وبيانات القائمة ثم حاول مجددًا";
 
     // Phase 4 — upcoming / countdowns

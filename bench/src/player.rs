@@ -36,6 +36,21 @@ const FOCUS_DEBOUNCE: Duration = Duration::from_millis(80);
 /// 240 single-copy posters ≈ <120MB (perf-lab target).
 const MAX_POSTERS: usize = 240;
 const MAX_LIBRARY_ITEMS: usize = 300;
+/// Live channels published to the Slint model per page. A 20k-channel
+/// Xtream list must never become a 20k-row model: the window grows
+/// by this much per "load more" tap and resets on group/query/
+/// playlist change.
+const LIVE_PAGE_SIZE: usize = 200;
+/// Logo completions repaint the channel model at most this often
+/// (or once when the in-flight batch drains).
+const LIVE_LOGO_PUBLISH_INTERVAL: Duration = Duration::from_millis(300);
+/// Decoded channel logos kept in memory; beyond this a logo is
+/// treated as failed for the session instead of resubmitting it on
+/// every publish forever.
+const MAX_LIVE_LOGOS: usize = 300;
+/// Logo jobs submitted per publish (the rest follow in later batches
+/// as earlier ones land, so the scheduler is never flooded).
+const LIVE_LOGO_BATCH: usize = 60;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Title {
@@ -261,6 +276,19 @@ struct NavEntry {
     key: String,
 }
 
+/// Filtered live-channel indices cached across publishes. The key
+/// is everything the filter depends on; `fav_version` is folded to
+/// 0 when favourites-only is off so starring a channel does not
+/// invalidate a plain group/query listing.
+struct LiveFilterCache {
+    playlist_gen: u64,
+    group: String,
+    query: String,
+    favorites_only: bool,
+    fav_version: u64,
+    indices: Vec<usize>,
+}
+
 struct AppState {
     config: Option<ServerConfig>,
     session: Option<Session>,
@@ -361,7 +389,46 @@ struct AppState {
     live_note: String,
     live_generation: u64,
     live_loaded: bool,
+    /// Bumped whenever `live_playlist` is replaced (fetch landed,
+    /// snapshot installed, playlist removed). Keys the filter and
+    /// now/next label caches so a same-generation replacement can
+    /// never serve stale rows.
+    live_playlist_gen: u64,
+    /// True while the shown channels come from the on-disk snapshot
+    /// and the background fetch has not landed yet: rows render and
+    /// Xtream taps resolve from the stream id, but M3U/Stalker taps
+    /// and health checks wait for real URLs/cmds.
+    live_snapshot_only: bool,
+    /// Channel window size published to the model (pagination).
+    live_limit: usize,
+    /// Bumped on every favourite toggle; part of the filter-cache
+    /// key only while favourites-only filtering is on.
+    live_fav_version: u64,
+    /// Cached filtered channel indices (into `live_playlist.channels`)
+    /// so logo-batch republishes never re-filter 20k channels.
+    live_filter_cache: Option<LiveFilterCache>,
+    /// Now/next labels for the published window only, keyed by
+    /// channel id, invalidated per playlist generation + minute.
+    live_label_gen: u64,
+    live_label_minute: i64,
+    live_labels: HashMap<String, String>,
+    /// Decoded logos keyed by `playlist_id\u{1}channel_id` (channel
+    /// ids collide across providers).
     live_logos: HashMap<String, DecodedImage>,
+    /// Logo keys queued/loading right now — never submitted twice.
+    live_logo_inflight: HashSet<String>,
+    /// Logo keys that failed (or overflowed the cache) this session
+    /// — never resubmitted on later publishes.
+    live_logo_failed: HashSet<String>,
+    /// A logo landed since the last publish and wants a repaint.
+    live_logo_dirty: bool,
+    /// The published window still has logos beyond the per-publish
+    /// batch cap; submit the next batch when in-flight drains
+    /// (even if every logo so far failed, so nothing stalls).
+    live_logo_more_pending: bool,
+    /// A delayed logo repaint timer is already running.
+    live_logo_publish_scheduled: bool,
+    live_logo_last_publish: Option<Instant>,
     pending_playlist_kind: String,
     pending_playlist_url: String,
     pending_playlist_user: String,
@@ -454,7 +521,13 @@ impl Default for AppState {
             live_guide: HashMap::new(), live_group: String::new(), live_query: String::new(),
             live_favorites: crate::iptv::Favorites::default(), live_favorites_only: false,
             live_state: LoadState::Empty, live_note: String::new(), live_generation: 0,
-            live_loaded: false, live_logos: HashMap::new(),
+            live_loaded: false, live_playlist_gen: 0, live_snapshot_only: false,
+            live_limit: LIVE_PAGE_SIZE, live_fav_version: 0, live_filter_cache: None,
+            live_label_gen: 0, live_label_minute: 0, live_labels: HashMap::new(),
+            live_logos: HashMap::new(), live_logo_inflight: HashSet::new(),
+            live_logo_failed: HashSet::new(), live_logo_dirty: false,
+            live_logo_more_pending: false,
+            live_logo_publish_scheduled: false, live_logo_last_publish: None,
             pending_playlist_kind: String::new(), pending_playlist_url: String::new(),
             pending_playlist_user: String::new(),
             upcoming_items: Vec::new(), upcoming_anime: Vec::new(),
@@ -4706,6 +4779,40 @@ fn start_device_link(state: Shared, weak: slint::Weak<PlayerWindow>) {
 // the owner's tablet, so every field opens the native Android
 // EditText sheet (TextEntryOverlay.kt) and the result lands here.
 
+/// First (and usually only) sheet when adding a playlist: one paste.
+/// An Xtream `get.php?username=…&password=…` link or a Stalker
+/// portal+MAC paste finishes immediately in apply_text_result; only
+/// a bare host/portal chains into the user/pass or MAC sheets, so
+/// the wording promises exactly that.
+fn request_iptv_url_edit(kind: &str) {
+    bridge::set_secure_window(true);
+    let (title, hint) = match kind {
+        "xtream" => (
+            "إضافة Xtream — الصق الرابط",
+            "رابط get.php كاملًا، أو عنوان الخادم فقط",
+        ),
+        "stalker" => (
+            "إضافة Stalker — الصق رابط البوابة",
+            "رابط البوابة، ويمكن لصق عنوان MAC معه",
+        ),
+        "m3u" => (
+            "إضافة M3U — الصق الرابط",
+            "رابط القائمة، أو رابط Xtream get.php",
+        ),
+        _ => ("رابط القائمة / الخادم", "https://…"),
+    };
+    bridge::show_text_entry("iptv-url", title, "", "url", hint, "متابعة");
+}
+
+/// Masked identifier for summary notes: first character + bullets.
+/// Never the whole username/MAC, never any password.
+fn masked_hint(value: &str) -> String {
+    match value.chars().next() {
+        Some(first) => format!("{first}\u{2022}\u{2022}\u{2022}"),
+        None => "\u{2022}\u{2022}\u{2022}".into(),
+    }
+}
+
 fn request_text_edit(ui: &PlayerWindow, field_id: &str) {
     match field_id {
         "email" => bridge::show_text_entry(
@@ -4773,17 +4880,19 @@ fn request_text_edit(ui: &PlayerWindow, field_id: &str) {
                 "حفظ والتحقق",
             );
         }
-        "iptv-url" => {
-            bridge::set_secure_window(true);
-            bridge::show_text_entry("iptv-url", "رابط القائمة / الخادم", "", "url", "https://…", "التالي");
-        }
+        // Generic fallback; the add buttons go through
+        // request_iptv_url_edit for kind-specific wording.
+        "iptv-url" => request_iptv_url_edit(""),
         "iptv-user" => {
+            bridge::set_secure_window(true);
             bridge::show_text_entry("iptv-user", "اسم المستخدم", "", "text", "اسم المستخدم", "التالي");
         }
         "iptv-pass" => {
+            bridge::set_secure_window(true);
             bridge::show_text_entry("iptv-pass", "كلمة المرور", "", "password", "كلمة المرور", "إضافة");
         }
         "iptv-mac" => {
+            bridge::set_secure_window(true);
             bridge::show_text_entry("iptv-mac", "عنوان MAC", "", "text", "00:1A:79:…", "إضافة");
         }
         "live-search" => {
@@ -4813,6 +4922,14 @@ fn apply_text_result(
     if !accepted {
         if matches!(field_id, "tmdb-key" | "mdblist-key" | "omdb-key" | "iptv-url" | "iptv-user" | "iptv-pass" | "iptv-mac") {
             bridge::set_secure_window(false);
+        }
+        if field_id.starts_with("iptv-") {
+            // Abandoned add: drop any half-entered (possibly
+            // credential-bearing) pending values.
+            let mut s = state.lock().unwrap();
+            s.pending_playlist_kind.clear();
+            s.pending_playlist_url.clear();
+            s.pending_playlist_user.clear();
         }
         return;
     }
@@ -4858,15 +4975,112 @@ fn apply_text_result(
             }
         }
         "iptv-url" => {
-            let kind = {
-                let mut s = state.lock().unwrap();
-                s.pending_playlist_url = value.trim().to_string();
-                s.pending_playlist_kind.clone()
-            };
+            // One-paste flow (mawj-style): parse what was pasted
+            // before asking for anything else. A link that already
+            // carries credentials finishes here with a summary note;
+            // only a bare host/portal chains into the next sheet.
+            //
+            // Parser API assumed from the coordinator (iptv.rs):
+            //   parse_xtream_link(&str) -> Option<ParsedXtreamLink
+            //       { base_url, username, password, host_label }>
+            //   parse_stalker_link(&str) -> Option<ParsedStalkerLink
+            //       { portal_url, mac, host_label }>
+            // Either may return Some with empty credential fields
+            // for a bare host, or None; both shapes are handled.
+            let raw = value.trim().to_string();
+            let kind = state.lock().unwrap().pending_playlist_kind.clone();
+            if raw.is_empty() {
+                bridge::set_secure_window(false);
+                state.lock().unwrap().live_note = "الصق الرابط أولًا".into();
+                publish_live(ui, state);
+                return;
+            }
             match kind.as_str() {
-                "xtream" => request_text_edit(ui, "iptv-user"),
-                "stalker" => request_text_edit(ui, "iptv-mac"),
-                _ => finish_add_playlist(ui, state, "", ""),
+                "stalker" => {
+                    let parsed = crate::iptv::parse_stalker_link(&raw);
+                    let (portal, mac, host) = match &parsed {
+                        Some(p) => (
+                            p.portal_url.clone(),
+                            p.mac.trim().to_string(),
+                            p.host_label.clone(),
+                        ),
+                        None => (raw.clone(), String::new(), String::new()),
+                    };
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.pending_playlist_url = portal;
+                        if !mac.is_empty() {
+                            let host = if host.is_empty() {
+                                crate::iptv::redact_url_host(&s.pending_playlist_url)
+                            } else {
+                                host
+                            };
+                            s.live_note = format!(
+                                "تم التعرف على Stalker: {host} • MAC {}",
+                                masked_hint(&mac)
+                            );
+                        }
+                    }
+                    if mac.is_empty() {
+                        request_text_edit(ui, "iptv-mac");
+                    } else {
+                        finish_add_playlist(ui, state, "", &mac);
+                    }
+                }
+                // "xtream", and "m3u" with auto-detect: a pasted
+                // Xtream get.php/player_api link converts to an
+                // Xtream playlist instead of a raw M3U fetch.
+                _ => {
+                    let parsed = crate::iptv::parse_xtream_link(&raw);
+                    let creds = parsed.as_ref().filter(|p| {
+                        !p.username.trim().is_empty() && !p.password.is_empty()
+                    });
+                    if let Some(p) = creds {
+                        let (base, user, pass, host) = (
+                            p.base_url.clone(),
+                            p.username.trim().to_string(),
+                            p.password.clone(),
+                            p.host_label.clone(),
+                        );
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.pending_playlist_kind = "xtream".into();
+                            s.pending_playlist_url = base;
+                            s.pending_playlist_user = user.clone();
+                            let host = if host.is_empty() {
+                                crate::iptv::redact_url_host(&s.pending_playlist_url)
+                            } else {
+                                host
+                            };
+                            s.live_note = format!(
+                                "تم التعرف على Xtream: {host} • المستخدم {}",
+                                masked_hint(&user)
+                            );
+                        }
+                        finish_add_playlist(ui, state, &user, &pass);
+                    } else if kind == "xtream" {
+                        // Bare host (or username-only link): keep the
+                        // normalized base, ask only for what's missing.
+                        let (base, user) = match &parsed {
+                            Some(p) => (p.base_url.clone(), p.username.trim().to_string()),
+                            None => (raw.clone(), String::new()),
+                        };
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.pending_playlist_url = base;
+                            s.pending_playlist_user = user.clone();
+                        }
+                        if user.is_empty() {
+                            request_text_edit(ui, "iptv-user");
+                        } else {
+                            request_text_edit(ui, "iptv-pass");
+                        }
+                    } else {
+                        // Plain M3U link, untouched.
+                        state.lock().unwrap().pending_playlist_url = raw;
+                        finish_add_playlist(ui, state, "", "");
+                    }
+                }
             }
         }
         "iptv-user" => {
@@ -4879,7 +5093,10 @@ fn apply_text_result(
         }
         "iptv-mac" => finish_add_playlist(ui, state, "", value.trim()),
         "live-search" => {
-            state.lock().unwrap().live_query = value.trim().to_string();
+            let mut s = state.lock().unwrap();
+            s.live_query = value.trim().to_string();
+            s.live_limit = LIVE_PAGE_SIZE;
+            drop(s);
             publish_live(ui, state);
         }
         "title-note" => {
@@ -4984,9 +5201,119 @@ fn handle_key_remove(ui: &PlayerWindow, state: &Shared, slot: &'static str) {
 
 // ---------- Phase 4: live TV + upcoming ----------
 
+fn live_logo_key(playlist_id: &str, channel_id: &str) -> String {
+    format!("{playlist_id}\u{1}{channel_id}")
+}
+
+/// Logo repaint coalescing: at most one channel-model publish per
+/// LIVE_LOGO_PUBLISH_INTERVAL while a batch is still landing, plus
+/// one final publish when the batch drains. Called on every logo
+/// completion (worker thread) and by the delay timer (UI thread).
+fn logo_flush_check(state: &Shared, weak: &slint::Weak<PlayerWindow>, on_ui_thread: bool) {
+    enum Action {
+        None,
+        Publish,
+        Schedule(Duration),
+    }
+    let action = {
+        let mut s = state.lock().unwrap();
+        if !s.live_logo_dirty && !s.live_logo_more_pending {
+            s.live_logo_publish_scheduled = false;
+            Action::None
+        } else if (s.live_logo_dirty
+            && (s.live_logo_inflight.is_empty()
+                || s.live_logo_last_publish
+                    .is_none_or(|t| t.elapsed() >= LIVE_LOGO_PUBLISH_INTERVAL)))
+            || (s.live_logo_more_pending && s.live_logo_inflight.is_empty())
+        {
+            s.live_logo_dirty = false;
+            s.live_logo_publish_scheduled = false;
+            Action::Publish
+        } else if !s.live_logo_dirty || s.live_logo_publish_scheduled {
+            Action::None
+        } else {
+            s.live_logo_publish_scheduled = true;
+            let elapsed = s
+                .live_logo_last_publish
+                .map(|t| t.elapsed())
+                .unwrap_or(LIVE_LOGO_PUBLISH_INTERVAL);
+            Action::Schedule(LIVE_LOGO_PUBLISH_INTERVAL.saturating_sub(elapsed))
+        }
+    };
+    match action {
+        Action::None => {}
+        Action::Publish => {
+            if on_ui_thread {
+                if let Some(ui) = weak.upgrade() {
+                    if ui.get_screen() == Screen::Live {
+                        publish_live(&ui, state);
+                    }
+                }
+            } else {
+                let weak = weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        if ui.get_screen() == Screen::Live {
+                            publish_live(&ui, &state);
+                        }
+                    }
+                });
+            }
+        }
+        Action::Schedule(delay) => {
+            let weak = weak.clone();
+            let state = state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let _ = slint::invoke_from_event_loop(move || {
+                    // Clear the flag first: this timer has fired, so
+                    // the check may publish now or arm a fresh one.
+                    state.lock().unwrap().live_logo_publish_scheduled = false;
+                    logo_flush_check(&state, &weak, true);
+                });
+            });
+        }
+    }
+}
+
+/// One logo job finished (worker thread). Successes and failures are
+/// both recorded so nothing is ever resubmitted in a loop: failures
+/// (and cache-overflow successes) land in the failed set for the
+/// session, and only a success marks the model dirty.
+fn on_logo_done(
+    state: &Shared,
+    weak: &slint::Weak<PlayerWindow>,
+    key: String,
+    image: Option<DecodedImage>,
+) {
+    {
+        let mut s = state.lock().unwrap();
+        s.live_logo_inflight.remove(&key);
+        match image {
+            Some(img) if s.live_logos.len() < MAX_LIVE_LOGOS => {
+                s.live_logos.insert(key, img);
+                s.live_logo_dirty = true;
+            }
+            _ => {
+                // Bound the failed set too; clearing it merely
+                // allows one retry much later in the session.
+                if s.live_logo_failed.len() >= 4000 {
+                    s.live_logo_failed.clear();
+                }
+                s.live_logo_failed.insert(key);
+            }
+        }
+    }
+    logo_flush_check(state, weak, false);
+}
+
 fn publish_live(ui: &PlayerWindow, state: &Shared) {
-    let (groups, channels, playlists, st, note, fav_only, query, enabled, health, logo_jobs) = {
-        let s = state.lock().unwrap();
+    let (groups, channels, playlists, st, note, fav_only, query, enabled, health,
+         logo_jobs, has_more, more_label) = {
+        let mut s = state.lock().unwrap();
+        s.live_logo_last_publish = Some(Instant::now());
+        s.live_logo_dirty = false;
         let playlists: Vec<LinkItem> = s.playlists.iter().map(|p| LinkItem {
             id: p.id.clone().into(), label: p.name.clone().into(),
             detail: match p.kind { crate::iptv::PlaylistKind::M3u => "M3U", crate::iptv::PlaylistKind::Xtream => "Xtream", crate::iptv::PlaylistKind::Stalker => "Stalker" }.into(),
@@ -4994,32 +5321,120 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
         let mut groups = vec![LinkItem { id: "".into(), label: "الكل".into(), detail: "".into() }];
         let mut channels = Vec::new();
         let mut logo_jobs: Vec<(String, String)> = Vec::new();
+        let mut logo_more_pending = false;
+        let mut has_more = false;
+        let mut more_label = String::new();
         if let Some(pl) = &s.live_playlist {
             for g in &pl.groups {
                 groups.push(LinkItem { id: g.id.clone().into(), label: g.name.clone().into(), detail: g.channel_count.to_string().into() });
             }
-            let group = pl.groups.iter().find(|g| g.id == s.live_group);
-            let favs = if s.live_favorites_only { Some(&s.live_favorites) } else { None };
-            let filtered = crate::iptv::filter_channels(pl, group, favs, &s.live_query);
-            let now = core::now_unix();
-            for ch in filtered.iter().take(400) {
-                let logo = s.live_logos.get(&ch.id).cloned();
-                if logo.is_none() {
-                    if let Some(u) = &ch.logo_url { if logo_jobs.len() < 60 { logo_jobs.push((ch.id.clone(), u.clone())); } }
+        }
+        // Filter once per (playlist, group, query, favourites) and
+        // cache the indices: logo-batch republishes and pagination
+        // then cost O(window), never O(20k channels).
+        let fav_version = if s.live_favorites_only { s.live_fav_version } else { 0 };
+        let cache_hit = s.live_filter_cache.as_ref().is_some_and(|c| {
+            c.playlist_gen == s.live_playlist_gen
+                && c.group == s.live_group
+                && c.query == s.live_query
+                && c.favorites_only == s.live_favorites_only
+                && c.fav_version == fav_version
+        });
+        if !cache_hit {
+            let indices: Vec<usize> = match &s.live_playlist {
+                Some(pl) => {
+                    let group = pl.groups.iter().find(|g| g.id == s.live_group);
+                    let favs = if s.live_favorites_only { Some(&s.live_favorites) } else { None };
+                    let base = pl.channels.as_ptr();
+                    crate::iptv::filter_channels(pl, group, favs, &s.live_query)
+                        .into_iter()
+                        // References into pl.channels: recover the
+                        // index by pointer offset instead of cloning
+                        // 20k ids or building an id map.
+                        .map(|ch| unsafe {
+                            (ch as *const crate::iptv::Channel).offset_from(base) as usize
+                        })
+                        .collect()
                 }
-                let nn = crate::phase4::now_next_label(&s.live_guide, ch, now);
-                let sub = if nn.is_empty() { ch.group.clone().unwrap_or_default() } else { nn };
-                channels.push(TileItem {
-                    id: ch.id.clone().into(), title: ch.name.clone().into(),
-                    subtitle: sub.into(),
-                    image: logo.as_ref().map(|i| i.to_slint()).unwrap_or_default(),
-                    has_image: logo.is_some(),
-                    wide: s.live_favorites.contains(&pl.id, &ch.id),
-                });
+                None => Vec::new(),
+            };
+            s.live_filter_cache = Some(LiveFilterCache {
+                playlist_gen: s.live_playlist_gen,
+                group: s.live_group.clone(),
+                query: s.live_query.clone(),
+                favorites_only: s.live_favorites_only,
+                fav_version,
+                indices,
+            });
+        }
+        let total = s.live_filter_cache.as_ref().map(|c| c.indices.len()).unwrap_or(0);
+        let shown = s.live_limit.clamp(1, LIVE_PAGE_SIZE * 1000).min(total);
+        has_more = shown < total;
+        if has_more {
+            more_label = format!("عرض المزيد من القنوات ({shown} من {total})");
+        }
+        // Clone just the published window (<= live_limit rows); all
+        // per-row work below is bounded by it, not by playlist size.
+        let window: Vec<crate::iptv::Channel> = match (&s.live_playlist, &s.live_filter_cache) {
+            (Some(pl), Some(cache)) => cache.indices[..shown]
+                .iter()
+                .filter_map(|&i| pl.channels.get(i).cloned())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let playlist_id = s.live_playlist.as_ref().map(|pl| pl.id.clone()).unwrap_or_default();
+        // Now/next labels: window only, cached per playlist
+        // generation + minute so republishes don't rescan a huge
+        // guide for the same rows.
+        let now = core::now_unix();
+        let minute = now / 60;
+        if s.live_label_gen != s.live_playlist_gen || s.live_label_minute != minute {
+            s.live_labels.clear();
+            s.live_label_gen = s.live_playlist_gen;
+            s.live_label_minute = minute;
+        }
+        for ch in &window {
+            if !s.live_labels.contains_key(&ch.id) {
+                let label = crate::phase4::now_next_label(&s.live_guide, ch, now);
+                if s.live_labels.len() >= 2000 {
+                    s.live_labels.clear();
+                }
+                s.live_labels.insert(ch.id.clone(), label);
             }
         }
+        for ch in &window {
+            let key = live_logo_key(&playlist_id, &ch.id);
+            let logo = s.live_logos.get(&key).cloned();
+            if logo.is_none()
+                && !s.live_logo_inflight.contains(&key)
+                && !s.live_logo_failed.contains(&key)
+            {
+                if let Some(u) = &ch.logo_url {
+                    if logo_jobs.len() < LIVE_LOGO_BATCH {
+                        // Mark in-flight under the lock so a
+                        // concurrent publish can never submit the
+                        // same logo twice.
+                        s.live_logo_inflight.insert(key.clone());
+                        logo_jobs.push((key, u.clone()));
+                    } else {
+                        logo_more_pending = true;
+                    }
+                }
+            }
+            let nn = s.live_labels.get(&ch.id).cloned().unwrap_or_default();
+            let sub = if nn.is_empty() { ch.group.clone().unwrap_or_default() } else { nn };
+            channels.push(TileItem {
+                id: ch.id.clone().into(), title: ch.name.clone().into(),
+                subtitle: sub.into(),
+                image: logo.as_ref().map(|i| i.to_slint()).unwrap_or_default(),
+                has_image: logo.is_some(),
+                wide: s.live_favorites.contains(&playlist_id, &ch.id),
+            });
+        }
+        s.live_logo_more_pending = logo_more_pending;
         (groups, channels, playlists, s.live_state, s.live_note.clone(),
-         s.live_favorites_only, s.live_query.clone(), s.prefs.live_enabled, s.prefs.health_enabled, logo_jobs)
+         s.live_favorites_only, s.live_query.clone(), s.prefs.live_enabled,
+         s.prefs.health_enabled, logo_jobs, has_more, more_label)
     };
     ui.set_live_groups(ModelRc::new(VecModel::from(groups)));
     ui.set_live_channels(ModelRc::new(VecModel::from(channels)));
@@ -5030,26 +5445,154 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
     ui.set_live_query(query.into());
     ui.set_live_enabled(enabled);
     ui.set_health_enabled(health);
+    // Coordinator: app.slint must forward these two properties and
+    // the live-more callback to LiveScreen (see screens-phase4).
+    ui.set_live_has_more(has_more);
+    ui.set_live_more_label(more_label.into());
     if !logo_jobs.is_empty() {
         let weak = ui.as_weak();
-        for (idx, (cid, url)) in logo_jobs.into_iter().enumerate() {
+        for (idx, (key, url)) in logo_jobs.into_iter().enumerate() {
             let state2 = state.clone();
             let weak2 = weak.clone();
-            crate::poster_sched::submit(0, idx, format!("logo:{cid}"), move || {
-                if let Some(img) = images::load_artwork(&artwork_dir(), &url, 320, 180) {
-                    let mut s = state2.lock().unwrap();
-                    if s.live_logos.len() < 300 { s.live_logos.insert(cid, img); }
-                    drop(s);
-                    let state3 = state2.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak2.upgrade() {
-                            if ui.get_screen() == Screen::Live { publish_live(&ui, &state3); }
-                        }
-                    });
-                }
-            });
+            let key2 = key.clone();
+            let submitted = crate::poster_sched::submit(
+                0, idx, format!("logo:{key}"), move || {
+                    let image = images::load_artwork(&artwork_dir(), &url, 320, 180);
+                    on_logo_done(&state2, &weak2, key2, image);
+                });
+            if !submitted {
+                // Scheduler already has this key queued; its job
+                // will report through on_logo_done. Just release
+                // our in-flight mark so state stays consistent if
+                // that job belonged to a previous session shape.
+                state.lock().unwrap().live_logo_inflight.remove(&key);
+            }
         }
     }
+}
+
+// ------------------------------------------------ live snapshot
+// Plain-store snapshot of one playlist's channel *metadata* so a
+// refresh (or cold start) paints instantly and fetches in the
+// background. Names/groups/logos/epg ids only: stream URLs, Stalker
+// cmds, headers and every credential stay out — Channel's own
+// serde already skips url/resolve_cmd/headers, and logo URLs that
+// look credential-bearing are dropped outright.
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct LiveSnapshot {
+    #[serde(default)]
+    playlist_id: String,
+    #[serde(default)]
+    saved_at_unix: i64,
+    #[serde(default)]
+    groups: Vec<crate::iptv::Group>,
+    #[serde(default)]
+    channels: Vec<LiveSnapshotChannel>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct LiveSnapshotChannel {
+    id: String,
+    name: String,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    logo_url: Option<String>,
+    #[serde(default)]
+    epg_id: Option<String>,
+    #[serde(default)]
+    number: Option<u32>,
+}
+
+/// A logo URL is safe to persist only when it carries no userinfo
+/// and no credential-looking query parameters.
+fn snapshot_logo_url(url: &Option<String>) -> Option<String> {
+    let url = url.as_ref()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if ["username=", "password=", "token=", "api_key", "apikey", "auth="]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    // user:pass@host userinfo in the authority.
+    if let Some((_, rest)) = url.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return None;
+        }
+    }
+    Some(url.to_string())
+}
+
+fn live_snapshot_path(playlist_id: &str) -> PathBuf {
+    let key = crate::store::hash_key(playlist_id);
+    crate::store::sibling(&artwork_dir(), &format!("live-snapshot-{}.json", &key[..16]))
+}
+
+fn build_live_snapshot(playlist: &crate::iptv::Playlist) -> LiveSnapshot {
+    LiveSnapshot {
+        playlist_id: playlist.id.clone(),
+        saved_at_unix: core::now_unix(),
+        groups: playlist.groups.clone(),
+        channels: playlist
+            .channels
+            .iter()
+            .map(|ch| LiveSnapshotChannel {
+                id: ch.id.clone(),
+                name: ch.name.clone(),
+                group: ch.group.clone(),
+                group_id: ch.group_id.clone(),
+                logo_url: snapshot_logo_url(&ch.logo_url),
+                epg_id: ch.epg_id.clone(),
+                number: ch.number,
+            })
+            .collect(),
+    }
+}
+
+fn save_live_snapshot(snap: &LiveSnapshot) {
+    crate::store::save_json_atomic(&live_snapshot_path(&snap.playlist_id), snap);
+}
+
+/// Snapshot as a displayable playlist (no playable URLs: Xtream
+/// taps still resolve from the stream id, M3U/Stalker taps wait
+/// for the background fetch — see play_channel).
+fn load_live_snapshot(config: &crate::phase4::PlaylistConfig) -> Option<crate::iptv::Playlist> {
+    let snap = crate::store::load_json::<LiveSnapshot>(&live_snapshot_path(&config.id))?;
+    if snap.playlist_id != config.id || snap.channels.is_empty() {
+        return None;
+    }
+    let channels = snap
+        .channels
+        .into_iter()
+        .map(|ch| crate::iptv::Channel {
+            id: ch.id,
+            name: ch.name,
+            group: ch.group,
+            group_id: ch.group_id,
+            logo_url: ch.logo_url,
+            epg_id: ch.epg_id,
+            number: ch.number,
+            catchup_days: None,
+            url: None,
+            resolve_cmd: None,
+            headers: Vec::new(),
+        })
+        .collect();
+    let mut playlist = crate::iptv::Playlist::new(&config.id, &config.name, config.kind, channels);
+    if !snap.groups.is_empty() {
+        playlist.groups = snap.groups;
+        playlist.refresh_groups();
+    }
+    playlist.fetched_at_unix = snap.saved_at_unix;
+    Some(playlist)
 }
 
 fn save_playlists(state: &Shared) {
@@ -5077,6 +5620,7 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
                     if let Ok(f) = serde_json::from_value::<crate::iptv::Favorites>(v["favorites"].clone()) {
                         s.live_favorites = f;
                     }
+                    s.live_fav_version += 1;
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() { refresh_live(&ui, &state2); }
@@ -5086,16 +5630,35 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
         }
         let cfg = s.playlists.iter().find(|p| p.id == s.live_current).cloned()
             .or_else(|| s.playlists.first().cloned());
-        if let Some(c) = &cfg { s.live_current = c.id.clone(); }
+        if let Some(c) = &cfg {
+            // Playlist change resets the pagination window.
+            if s.live_playlist.as_ref().is_none_or(|pl| pl.id != c.id) {
+                s.live_limit = LIVE_PAGE_SIZE;
+            }
+            s.live_current = c.id.clone();
+        }
         s.live_generation += 1;
-        s.live_state = LoadState::Loading;
+        // Channels already on screen (fresh or snapshot) stay up
+        // while the fetch runs behind them; only a cold screen
+        // shows the loading state.
+        let showing_current = cfg.as_ref().is_some_and(|c| {
+            s.live_playlist.as_ref().is_some_and(|pl| pl.id == c.id && !pl.channels.is_empty())
+        });
+        if showing_current {
+            s.live_state = LoadState::Ready;
+            if s.live_snapshot_only {
+                s.live_note = "محفوظة — تحديث بالخلفية".into();
+            }
+        } else {
+            s.live_state = LoadState::Loading;
+        }
         (cfg, s.live_generation)
     };
     publish_live(ui, state);
     let (Some(config), generation) = config else {
         let mut s = state.lock().unwrap();
         s.live_state = LoadState::Empty;
-        s.live_note = "أضف قائمة M3U أو Xtream أو Stalker لبدء البث المباشر".into();
+        s.live_note = "لا توجد قوائم بعد — إضافة قائمة M3U أو Xtream أو Stalker".into();
         drop(s);
         publish_live(ui, state);
         return;
@@ -5103,11 +5666,50 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
     let state = state.clone();
     let weak = ui.as_weak();
     std::thread::spawn(move || {
+        // Instant paint: install the metadata snapshot (if this
+        // playlist is not already showing fresh channels) before
+        // any network work, then fetch behind it.
+        let needs_snapshot = {
+            let s = state.lock().unwrap();
+            s.live_generation == generation
+                && s.live_playlist.as_ref().is_none_or(|pl| pl.id != config.id)
+        };
+        if needs_snapshot {
+            if let Some(pl) = load_live_snapshot(&config) {
+                let n = pl.channels.len();
+                let installed = {
+                    let mut s = state.lock().unwrap();
+                    if s.live_generation == generation
+                        && s.live_playlist.as_ref().is_none_or(|cur| cur.id != config.id)
+                    {
+                        s.live_playlist = Some(pl);
+                        s.live_guide.clear();
+                        s.live_playlist_gen += 1;
+                        s.live_snapshot_only = true;
+                        s.live_limit = LIVE_PAGE_SIZE;
+                        s.live_state = LoadState::Ready;
+                        s.live_note = format!("محفوظة — تحديث بالخلفية • {n} قناة");
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if installed {
+                    crate::perf::mark(&format!("live-snapshot-shown {n}"));
+                    let weak2 = weak.clone();
+                    let state2 = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak2.upgrade() { publish_live(&ui, &state2); }
+                    });
+                }
+            }
+        }
         let t0 = Instant::now();
         crate::perf::mark("live-fetch-start");
         let result = crate::phase4::fetch_playlist(&config);
         let ms = t0.elapsed().as_millis();
         crate::perf::mark(&format!("live-fetch-done {ms}ms"));
+        let mut snapshot_to_save = None;
         {
             let mut s = state.lock().unwrap();
             if s.live_generation != generation { return; }
@@ -5115,12 +5717,36 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
                 Ok((pl, guide)) => {
                     let n = pl.channels.len();
                     s.live_note = format!("{} قناة • {} مجموعة • جُلبت في {}ms", n, pl.groups.len(), ms);
+                    if s.live_playlist.as_ref().is_none_or(|cur| cur.id != pl.id) {
+                        s.live_limit = LIVE_PAGE_SIZE;
+                    }
+                    snapshot_to_save = Some(build_live_snapshot(&pl));
                     s.live_playlist = Some(pl);
                     s.live_guide = guide;
+                    s.live_playlist_gen += 1;
+                    s.live_snapshot_only = false;
                     s.live_state = if n == 0 { LoadState::Empty } else { LoadState::Ready };
                 }
-                Err(e) => { s.live_state = LoadState::Error; s.live_note = e; }
+                Err(e) => {
+                    // Keep whatever is on screen (snapshot or the
+                    // previous fetch) instead of blanking 20k rows
+                    // over one failed refresh.
+                    let showing_current = s.live_playlist.as_ref()
+                        .is_some_and(|pl| pl.id == config.id && !pl.channels.is_empty());
+                    if showing_current {
+                        s.live_state = LoadState::Ready;
+                        s.live_note = format!("تعذّر التحديث — تُعرض القنوات المحفوظة: {e}");
+                    } else {
+                        s.live_state = LoadState::Error;
+                        s.live_note = e;
+                    }
+                }
             }
+        }
+        // Persist metadata for the next instant paint (worker
+        // thread; atomic tmp+rename via store.rs).
+        if let Some(pl) = snapshot_to_save {
+            save_live_snapshot(&pl);
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() { publish_live(&ui, &state); }
@@ -5129,13 +5755,26 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
 }
 
 fn play_channel(state: &Shared, channel_id: &str) {
-    let (config, channel) = {
+    let (config, channel, snapshot_only) = {
         let s = state.lock().unwrap();
         let cfg = s.playlists.iter().find(|p| p.id == s.live_current).cloned();
         let ch = s.live_playlist.as_ref().and_then(|pl| pl.channel_by_id(channel_id).cloned());
-        (cfg, ch)
+        (cfg, ch, s.live_snapshot_only)
     };
     let (Some(config), Some(channel)) = (config, channel) else { return };
+    // Snapshot rows carry no stream URL/cmd. Xtream rebuilds its
+    // URL from the stream id, so it plays instantly; M3U/Stalker
+    // must wait for the background fetch instead of erroring.
+    if snapshot_only
+        && !channel.is_playable()
+        && !channel.needs_resolve()
+        && config.kind != crate::iptv::PlaylistKind::Xtream
+    {
+        bridge::set_status(
+            "القنوات المحفوظة تُحدَّث بالخلفية الآن — انتظر لحظة ثم جرّب مجددًا".into(),
+        );
+        return;
+    }
     std::thread::spawn(move || {
         match crate::phase4::resolve_channel_url(&config, &channel) {
             Ok((url, headers)) => {
@@ -5151,6 +5790,14 @@ fn play_channel(state: &Shared, channel_id: &str) {
 }
 
 fn run_health_check(ui: &PlayerWindow, state: &Shared) {
+    if state.lock().unwrap().live_snapshot_only {
+        // Snapshot channels have no URLs to probe; probing them
+        // would report every channel as dead.
+        state.lock().unwrap().live_note =
+            "انتظر اكتمال تحديث القنوات قبل فحص الصحة".into();
+        publish_live(ui, state);
+        return;
+    }
     let (config, channels) = {
         let s = state.lock().unwrap();
         (s.playlists.iter().find(|p| p.id == s.live_current).cloned(),
@@ -5316,9 +5963,15 @@ fn refresh_upcoming(ui: &PlayerWindow, state: &Shared) {
 
 fn finish_add_playlist(ui: &PlayerWindow, state: &Shared, user: &str, secret: &str) {
     bridge::set_secure_window(false);
+    // Take (and clear) the pending values: a pasted link may carry
+    // credentials and must not linger in state after the add.
     let (kind, url) = {
-        let s = state.lock().unwrap();
-        (s.pending_playlist_kind.clone(), s.pending_playlist_url.clone())
+        let mut s = state.lock().unwrap();
+        s.pending_playlist_user.clear();
+        (
+            std::mem::take(&mut s.pending_playlist_kind),
+            std::mem::take(&mut s.pending_playlist_url),
+        )
     };
     if url.is_empty() { return; }
     let id = format!("pl{}", core::now_unix());
@@ -5339,9 +5992,28 @@ fn finish_add_playlist(ui: &PlayerWindow, state: &Shared, user: &str, secret: &s
     }
     {
         let mut s = state.lock().unwrap();
-        s.live_current = config.id.clone();
-        s.playlists.push(config);
+        // Re-adding the same account/link selects the existing
+        // playlist instead of stacking duplicates.
+        let existing = s.playlists.iter().find(|p| {
+            p.kind == config.kind
+                && p.url == config.url
+                && p.username == config.username
+                && p.password == config.password
+                && p.mac == config.mac
+        }).map(|p| p.id.clone());
+        match existing {
+            Some(id) => {
+                s.live_current = id;
+                s.live_note = "هذه القائمة مضافة من قبل — تم اختيارها".into();
+            }
+            None => {
+                s.live_current = config.id.clone();
+                s.playlists.push(config);
+            }
+        }
         s.live_group.clear();
+        s.live_query.clear();
+        s.live_limit = LIVE_PAGE_SIZE;
     }
     let st2 = state.clone();
     std::thread::spawn(move || save_playlists(&st2));
@@ -5370,24 +6042,47 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
         let _ = st;
     });
     cb!(on_live_playlist_remove, |ui: &PlayerWindow, st: &Shared| {
-        {
+        let removed = {
             let mut s = st.lock().unwrap();
             let cur = s.live_current.clone();
             s.playlists.retain(|p| p.id != cur);
             s.live_current = s.playlists.first().map(|p| p.id.clone()).unwrap_or_default();
             s.live_playlist = None;
             s.live_guide.clear();
-        }
+            s.live_playlist_gen += 1;
+            s.live_snapshot_only = false;
+            s.live_limit = LIVE_PAGE_SIZE;
+            cur
+        };
         let st2 = st.clone();
-        std::thread::spawn(move || save_playlists(&st2));
+        std::thread::spawn(move || {
+            save_playlists(&st2);
+            // The removed playlist's metadata snapshot goes too.
+            let _ = std::fs::remove_file(live_snapshot_path(&removed));
+        });
         refresh_live(ui, st);
+    });
+    // Pagination: grow the published window by one page. Filter and
+    // labels are cached, so this costs O(window), not O(playlist).
+    // Coordinator: app.slint forwards live-more from LiveScreen.
+    cb!(on_live_more, |ui: &PlayerWindow, st: &Shared| {
+        {
+            let mut s = st.lock().unwrap();
+            s.live_limit = s.live_limit.saturating_add(LIVE_PAGE_SIZE);
+        }
+        publish_live(ui, st);
     });
     {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_live_add(move |kind| {
             if let Some(ui) = weak.upgrade() {
-                state.lock().unwrap().pending_playlist_kind = kind.to_string();
-                request_text_edit(&ui, "iptv-url");
+                {
+                    let mut s = state.lock().unwrap();
+                    s.pending_playlist_kind = kind.to_string();
+                    s.pending_playlist_url.clear();
+                    s.pending_playlist_user.clear();
+                }
+                request_iptv_url_edit(&kind);
             }
         });
     }
@@ -5395,7 +6090,13 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_live_group_selected(move |id| {
             if let Some(ui) = weak.upgrade() {
-                state.lock().unwrap().live_group = id.to_string();
+                {
+                    let mut s = state.lock().unwrap();
+                    if s.live_group != id.as_str() {
+                        s.live_group = id.to_string();
+                        s.live_limit = LIVE_PAGE_SIZE;
+                    }
+                }
                 publish_live(&ui, &state);
             }
         });
@@ -5404,7 +6105,7 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_live_playlist_selected(move |id| {
             if let Some(ui) = weak.upgrade() {
-                { let mut s = state.lock().unwrap(); s.live_current = id.to_string(); s.live_group.clear(); }
+                { let mut s = state.lock().unwrap(); s.live_current = id.to_string(); s.live_group.clear(); s.live_limit = LIVE_PAGE_SIZE; }
                 refresh_live(&ui, &state);
             }
         });
@@ -5421,6 +6122,7 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
                     let mut s = state.lock().unwrap();
                     let pl = s.live_current.clone();
                     s.live_favorites.toggle(&pl, &id);
+                    s.live_fav_version += 1;
                 }
                 let st2 = state.clone();
                 std::thread::spawn(move || save_playlists(&st2));
@@ -5432,7 +6134,11 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_live_favorites_toggled(move |on| {
             if let Some(ui) = weak.upgrade() {
-                state.lock().unwrap().live_favorites_only = on;
+                {
+                    let mut s = state.lock().unwrap();
+                    s.live_favorites_only = on;
+                    s.live_limit = LIVE_PAGE_SIZE;
+                }
                 publish_live(&ui, &state);
             }
         });
@@ -5656,7 +6362,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             }
             if email.trim().is_empty() || password.is_empty() {
                 state.lock().unwrap().login_in_flight = false;
-                ui.set_login_error("أدخل البريد الإلكتروني وكلمة المرور".into());
+                ui.set_login_error("يلزم إدخال البريد الإلكتروني وكلمة المرور".into());
                 return;
             }
             let Some(config) = ensure_config_from_ui(&ui, &state) else {

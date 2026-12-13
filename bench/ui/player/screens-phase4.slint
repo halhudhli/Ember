@@ -32,7 +32,7 @@ component SmallButton inherits Rectangle {
     callback clicked();
     height: 48px;
     width: min(max(label-text.preferred-width
-        + (root.icon == "" ? 40px : 68px), 104px), 340px);
+        + (root.icon == "" ? 40px : 68px), 104px), 480px);
     border-radius: 14px;
     background: root.active ? Theme.accent : Theme.smoke-soft;
     border-color: root.active ? transparent : Theme.hairline;
@@ -257,6 +257,13 @@ export component LiveScreen inherits Rectangle {
     in property <string> query;
     in property <bool> live-enabled: false;
     in property <bool> health-enabled: false;
+    // Pagination: Rust publishes only a window of channels (first
+    // 200, +200 per tap) so a 20k-channel playlist never becomes a
+    // 20k-row model. live-more-label carries the counts, e.g.
+    // "عرض المزيد من القنوات (200 من 20464)".
+    in property <bool> live-has-more: false;
+    in property <string> live-more-label: Strings.live-more;
+    callback live-more();
     callback refresh();
     callback add(string);
     callback group-selected(string);
@@ -468,6 +475,19 @@ export component LiveScreen inherits Rectangle {
                     selected => { root.channel-selected(channel.id); }
                     favorite-toggle => { root.favorite-toggle(channel.id); }
                 }
+            }
+        }
+        // Load-more row stays pinned under the list (not scrolled
+        // away at the end of 200 rows) while more channels exist
+        // beyond the published window.
+        if root.live-enabled && root.state == LoadState.ready
+                && root.live-has-more: HorizontalLayout {
+            alignment: center;
+            SmallButton {
+                label: root.live-more-label;
+                icon: "tv";
+                active: true;
+                clicked => { root.live-more(); }
             }
         }
     }

@@ -14,9 +14,12 @@
 //! a private pooled `ureq` agent mirroring core's configuration.
 //! Caps: M3U 32 MiB, Xtream live-streams JSON 32 MiB, XMLTV
 //! 64 MiB, other JSON 4 MiB, AniList 4 MiB, health probe body
-//! discarded after 1 KiB. A `.gz` XMLTV *file* body is not decoded
-//! (no flate2 dependency); `Content-Encoding: gzip` is handled by
-//! ureq. M3U/XMLTV text is decoded lossy UTF-8 (legacy cp1256
+//! discarded after 1 KiB. [`fetch_playlist_fast`] returns channels
+//! without waiting for the guide (parallel thread, pruned/capped);
+//! [`fetch_playlist`] is the waiting compatibility wrapper.
+//! A `.gz` XMLTV *file* body is inflated by `iptv::gunzip_capped`
+//! (output-capped, no flate2 dependency); `Content-Encoding: gzip`
+//! is handled by ureq. M3U/XMLTV text is decoded lossy UTF-8 (legacy cp1256
 //! playlists will show replacement characters in names).
 //!
 //! The caller owns persistence: [`PlaylistConfig`] is serde for
@@ -26,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +43,7 @@ use crate::upcoming::{
 
 /// EPG guide keyed by guide channel id (`tvg-id` /
 /// `epg_channel_id` / XMLTV channel id). Each list is sorted by
-/// start and pruned to roughly [now-6h, now+8d] at fetch time.
+/// start and pruned to the rolling [now-6h, now+48h] window.
 pub type EpgGuide = HashMap<String, Vec<EpgProgram>>;
 
 /// One library entry for [`fetch_upcoming`]:
@@ -131,26 +134,82 @@ impl PlaylistConfig {
         }
     }
 
+    /// Smart-paste normalization: whatever was pasted into `url`
+    /// (Xtream `get.php` link in the M3U field, portal+MAC in one
+    /// string, bare `host:port`, `user:pass@host`, scheme-less
+    /// link) is split into kind/url/username/password/mac, filling
+    /// only fields that are empty. Call before saving so the stored
+    /// config is canonical; fetching normalizes again regardless.
+    pub fn normalized(&self) -> PlaylistConfig {
+        let mut out = self.clone();
+        let Some(parsed) = iptv::parse_pasted_source(&self.url) else {
+            return out;
+        };
+        // Adopt a detected kind only on positive evidence, so a
+        // bare host typed into the Stalker field stays Stalker.
+        let adopt = match parsed.kind {
+            PlaylistKind::Xtream => {
+                self.kind == PlaylistKind::Xtream || parsed.has_credentials()
+            }
+            PlaylistKind::Stalker => {
+                self.kind == PlaylistKind::Stalker || parsed.mac.is_some()
+            }
+            PlaylistKind::M3u => self.kind == PlaylistKind::M3u,
+        };
+        if !adopt && parsed.endpoint.is_none() && parsed.path_prefix.is_empty() {
+            // Bare host typed into another kind's field: keep the
+            // chosen kind, still canonicalize the URL.
+            out.url = parsed.base_url.clone();
+        }
+        if adopt {
+            out.kind = parsed.kind;
+            out.url = match parsed.kind {
+                PlaylistKind::Xtream => parsed.base_url.clone(),
+                PlaylistKind::Stalker | PlaylistKind::M3u => {
+                    parsed.url.clone().unwrap_or_else(|| parsed.base_url.clone())
+                }
+            };
+            if out.username.trim().is_empty() {
+                if let Some(u) = parsed.username {
+                    out.username = u;
+                }
+            }
+            if out.password.is_empty() {
+                if let Some(pw) = parsed.password {
+                    out.password = pw;
+                }
+            }
+            if out.mac.trim().is_empty() {
+                if let Some(mac) = parsed.mac {
+                    out.mac = mac;
+                }
+            }
+        }
+        out
+    }
+
     /// Validate shape before saving/fetching. Arabic error, no
-    /// secret echoed. Xtream credentials may be recoverable from a
-    /// pasted `get.php?username=…` link, so empty fields are only
-    /// an error when the link does not carry them either.
+    /// secret echoed. Runs on the smart-paste-normalized config,
+    /// so scheme-less hosts and credential-bearing links validate.
     pub fn validate(&self) -> Result<(), String> {
         if self.url.trim().is_empty() {
             return Err("أدخل رابط الخادم أولًا".into());
         }
-        match self.kind {
+        let cfg = self.normalized();
+        match cfg.kind {
             PlaylistKind::M3u => {
-                if is_http_url(self.url.trim()) {
+                if iptv::parse_pasted_source(&cfg.url)
+                    .is_some_and(|p| p.kind == PlaylistKind::M3u)
+                {
                     Ok(())
                 } else {
                     Err(iptv::IptvError::InvalidUrl.arabic())
                 }
             }
-            PlaylistKind::Xtream => iptv::XtreamConfig::new(&self.url, &self.username, &self.password)
+            PlaylistKind::Xtream => iptv::XtreamConfig::new(&cfg.url, &cfg.username, &cfg.password)
                 .map(|_| ())
                 .map_err(|e| e.arabic()),
-            PlaylistKind::Stalker => iptv::StalkerConfig::new(&self.url, &self.mac)
+            PlaylistKind::Stalker => iptv::StalkerConfig::new(&cfg.url, &cfg.mac)
                 .map(|_| ())
                 .map_err(|e| e.arabic()),
         }
@@ -237,7 +296,16 @@ fn agent() -> ureq::Agent {
 }
 
 fn read_capped(resp: ureq::http::Response<ureq::Body>, cap: usize) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
+    // Pre-size from Content-Length: a 10 MiB streams body otherwise
+    // doubles through several full copies while reading.
+    let hint = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(cap);
+    let mut body = Vec::with_capacity(hint);
     resp.into_body()
         .into_reader()
         .take((cap + 1) as u64)
@@ -249,13 +317,16 @@ fn read_capped(resp: ureq::http::Response<ureq::Body>, cap: usize) -> Result<Vec
     Ok(body)
 }
 
-/// GET raw bytes with cap + explicit timeout. URL never logged.
-fn get_bytes_capped(
+/// GET raw bytes with cap + explicit timeout, returning the HTTP
+/// status instead of collapsing it into an error, so callers can
+/// decide (retry categories, account-vs-streams precedence).
+/// `Err` is network/invalid-URL only, Arabic, URL never logged.
+fn get_bytes_status(
     url: &str,
     cap: usize,
     headers: &[(&str, &str)],
     timeout_secs: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<(u16, Vec<u8>), String> {
     if !is_http_url(url) {
         return Err(iptv::IptvError::InvalidUrl.arabic());
     }
@@ -270,10 +341,31 @@ fn get_bytes_capped(
         .call()
         .map_err(|_| arabic_network_error())?;
     let status = resp.status().as_u16();
+    Ok((status, read_capped(resp, cap)?))
+}
+
+/// GET raw bytes with cap + explicit timeout. URL never logged.
+fn get_bytes_capped(
+    url: &str,
+    cap: usize,
+    headers: &[(&str, &str)],
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let (status, body) = get_bytes_status(url, cap, headers, timeout_secs)?;
     if !(200..=299).contains(&status) {
         return Err(arabic_http_error(status));
     }
-    read_capped(resp, cap)
+    Ok(body)
+}
+
+/// JSON GET as raw bytes (typed parse downstream, no `Value`
+/// tree for the big streams answer). Status preserved.
+fn get_json_bytes_status(
+    url: &str,
+    cap: usize,
+    timeout_secs: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    get_bytes_status(url, cap, &[("Accept", "application/json")], timeout_secs)
 }
 
 /// GET text (lossy UTF-8) with cap + explicit timeout.
@@ -346,34 +438,66 @@ fn resolve_relative(base: &str, rel: &str) -> String {
 
 // ---------------------------------------------------------------- EPG
 
-/// Group programmes into a guide: pruned to [now-6h, now+8d],
-/// deduped, each channel sorted by start.
+/// Retained programmes per guide channel after pruning/dedupe.
+/// The [now-6h, now+48h] window at half-hour granularity is ~108;
+/// 192 is generous and stops a broken guide eating the tablet.
+pub const MAX_PROGRAMMES_PER_CHANNEL: usize = 192;
+
+/// Group programmes into a guide: pruned to [now-6h, now+48h],
+/// deduped, each channel sorted by start. Dedupe is sort+adjacent
+/// per channel — the old `HashSet` cloned every channel id and
+/// title of every programme (the memory peak on big panels).
 fn guide_from_programmes(programmes: Vec<EpgProgram>, now: i64) -> EpgGuide {
     let mut guide: EpgGuide = HashMap::new();
-    let mut seen: HashSet<(String, i64, i64, String)> = HashSet::new();
+    let mut kept = 0usize;
     for p in programmes {
-        if p.end_unix <= now - 6 * 3600 || p.start_unix >= now + 8 * 86_400 {
+        if kept >= iptv::MAX_EPG_PROGRAMMES {
+            break;
+        }
+        if p.end_unix <= now - iptv::EPG_WINDOW_PAST_SECS
+            || p.start_unix >= now + iptv::EPG_WINDOW_FUTURE_SECS
+        {
             continue;
         }
-        if !seen.insert((
-            p.channel_id.clone(),
-            p.start_unix,
-            p.end_unix,
-            p.title.clone(),
-        )) {
-            continue;
-        }
+        kept += 1;
         guide.entry(p.channel_id.clone()).or_default().push(p);
     }
     for list in guide.values_mut() {
-        list.sort_by_key(|p| p.start_unix);
+        list.sort_by(|a, b| {
+            a.start_unix
+                .cmp(&b.start_unix)
+                .then_with(|| a.end_unix.cmp(&b.end_unix))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        list.dedup_by(|a, b| {
+            a.start_unix == b.start_unix && a.end_unix == b.end_unix && a.title == b.title
+        });
+        list.truncate(MAX_PROGRAMMES_PER_CHANNEL);
     }
+    guide.retain(|_, list| !list.is_empty());
     guide
+}
+
+/// Drop guide entries no channel in `playlist` can match (by
+/// epg id, channel id, or name, case-insensitive). A 20k-channel
+/// panel's guide covers far more than one playlist shows; handing
+/// the UI only the matchable slice cuts retained memory hard.
+pub fn prune_guide_to_playlist(guide: &mut EpgGuide, playlist: &Playlist) {
+    let mut keys: HashSet<String> = HashSet::with_capacity(playlist.channels.len() * 2);
+    for c in &playlist.channels {
+        if let Some(epg_id) = c.epg_id.as_deref().filter(|s| !s.is_empty()) {
+            keys.insert(epg_id.to_ascii_lowercase());
+        }
+        keys.insert(c.id.to_ascii_lowercase());
+        keys.insert(c.name.to_ascii_lowercase());
+    }
+    guide.retain(|k, _| keys.contains(&k.to_ascii_lowercase()));
 }
 
 /// Best-effort XMLTV download+parse. Any failure (network, cap,
 /// gzip file body, empty guide) yields an empty guide — a broken
-/// EPG must never block the channel list itself.
+/// EPG must never block the channel list itself. Pruning happens
+/// inside the parse, before titles/descriptions allocate.
 fn fetch_xmltv_guide(url: &str) -> EpgGuide {
     let Ok(bytes) = get_bytes_capped(
         url,
@@ -383,31 +507,134 @@ fn fetch_xmltv_guide(url: &str) -> EpgGuide {
     ) else {
         return EpgGuide::new();
     };
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return EpgGuide::new(); // .gz file body; see module docs
+    // `.gz` file body (Content-Encoding is already decoded by
+    // ureq): inflate with a hard output cap, no extra dependency.
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        match iptv::gunzip_capped(&bytes, XMLTV_CAP) {
+            Some(inflated) => inflated,
+            None => return EpgGuide::new(),
+        }
+    } else {
+        bytes
+    };
+    let programmes = {
+        let text = String::from_utf8_lossy(&bytes);
+        iptv::parse_xmltv_pruned(&text, now_unix()).programmes
+    };
+    drop(bytes);
+    guide_from_programmes(programmes, now_unix())
+}
+
+/// A guide download running on its own thread. The channel list
+/// never waits for it: poll with [`GuideFetch::try_take`], or
+/// block with [`GuideFetch::wait`] when the caller really wants
+/// the guide before painting.
+pub struct GuideFetch {
+    rx: mpsc::Receiver<EpgGuide>,
+}
+
+impl GuideFetch {
+    /// The guide if it has landed, else `None` (still fetching,
+    /// or already taken). A failed guide lands as an empty map.
+    pub fn try_take(&mut self) -> Option<EpgGuide> {
+        self.rx.try_recv().ok()
     }
-    let text = String::from_utf8_lossy(&bytes);
-    guide_from_programmes(iptv::parse_xmltv(&text).programmes, now_unix())
+    /// Block until the guide lands (empty on any failure).
+    pub fn wait(self) -> EpgGuide {
+        self.rx.recv().unwrap_or_default()
+    }
+    /// Block at most `timeout`; `None` when still fetching (the
+    /// thread keeps running and its result is discarded).
+    pub fn wait_timeout(self, timeout: Duration) -> Option<EpgGuide> {
+        self.rx.recv_timeout(timeout).ok()
+    }
+}
+
+impl fmt::Debug for GuideFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuideFetch").finish_non_exhaustive()
+    }
+}
+
+fn spawn_guide(url: String) -> GuideFetch {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_xmltv_guide(&url));
+    });
+    GuideFetch { rx }
+}
+
+/// Result of [`fetch_playlist_fast`]: channels ready to paint,
+/// guide still in flight, plus honest Arabic warnings for
+/// degraded-but-usable outcomes (category names missing, account
+/// check failed while streams worked, …).
+pub struct FastFetch {
+    pub playlist: Playlist,
+    pub guide: Option<GuideFetch>,
+    pub warnings: Vec<String>,
+    /// Xtream account block when it was fetched successfully
+    /// (expiry / connection limits for the UI and health policy).
+    pub account: Option<iptv::XtreamAccount>,
+    /// Wall time until channels were ready (guide excluded).
+    pub elapsed_ms: u128,
+}
+
+impl fmt::Debug for FastFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastFetch")
+            .field("playlist", &self.playlist)
+            .field("guide_pending", &self.guide.is_some())
+            .field("warnings", &self.warnings.len())
+            .field("elapsed_ms", &self.elapsed_ms)
+            .finish()
+    }
 }
 
 // ------------------------------------------------------- fetch playlist
 
-/// Fetch one playlist plus its EPG guide (empty when the source
-/// has none or the guide failed — channels still load).
-/// Arabic error string on failure; never contains secrets.
+/// Fetch one playlist, returning as soon as the **channels** are
+/// ready. The EPG guide downloads in parallel on its own thread
+/// ([`FastFetch::guide`]) and never gates the channel list — on
+/// the owner's 20k-channel Xtream account the old sequential
+/// account→categories/streams→XMLTV chain took ~47s, most of it
+/// waiting on things the first paint does not need.
 ///
-/// * M3U: download + parse; XMLTV from the `#EXTM3U` EPG hint.
-/// * Xtream: account (auth/expiry checked) → categories + live
-///   streams in parallel → XMLTV guide, best effort.
-/// * Stalker: handshake → profile → genres + all-channels
-///   (ordered-list paging fallback). No guide (portals expose no
-///   XMLTV endpoint in this protocol path).
+/// * M3U: download + parse; guide (from the `#EXTM3U` hint) spawns
+///   right after parsing.
+/// * Xtream: account + categories + live streams + XMLTV all in
+///   parallel; the account check no longer gates the streams.
+///   Categories that fail or come back nameless are retried once
+///   (panels with a 1-connection account often refuse one of the
+///   parallel calls); if they still fail, channels keep their
+///   numeric group ids and `warnings` says so.
+/// * Stalker: handshake, then profile + genres + all-channels in
+///   parallel (ordered-list paging fallback). No guide.
+///
+/// The config is smart-paste-normalized first, so an Xtream
+/// `get.php` link stored as M3U, a portal+MAC string, or a bare
+/// `host:port` all fetch correctly. Arabic error on failure;
+/// never contains secrets.
+pub fn fetch_playlist_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
+    let config = config.normalized();
+    let t0 = Instant::now();
+    let mut fetched = match config.kind {
+        PlaylistKind::M3u => fetch_m3u_fast(&config),
+        PlaylistKind::Xtream => fetch_xtream_fast(&config),
+        PlaylistKind::Stalker => fetch_stalker_fast(&config),
+    }?;
+    fetched.elapsed_ms = t0.elapsed().as_millis();
+    Ok(fetched)
+}
+
+/// Compatibility wrapper: channels **and** guide, waiting for the
+/// guide like the old fetch did. Prefer [`fetch_playlist_fast`]
+/// and paint channels first; this stays for callers that have not
+/// split the two yet. The guide is pruned to the playlist.
 pub fn fetch_playlist(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
-    match config.kind {
-        PlaylistKind::M3u => fetch_m3u(config),
-        PlaylistKind::Xtream => fetch_xtream(config),
-        PlaylistKind::Stalker => fetch_stalker(config),
-    }
+    let fetched = fetch_playlist_fast(config)?;
+    let mut guide = fetched.guide.map(|g| g.wait()).unwrap_or_default();
+    prune_guide_to_playlist(&mut guide, &fetched.playlist);
+    Ok((fetched.playlist, guide))
 }
 
 fn finish_playlist(
@@ -424,64 +651,213 @@ fn finish_playlist(
     Ok(playlist)
 }
 
-fn fetch_m3u(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
+fn fetch_m3u_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
+    let url = config.url.trim();
     let bytes = get_bytes_capped(
-        config.url.trim(),
+        url,
         M3U_CAP,
         &[("Accept", "application/x-mpegurl,text/plain,*/*")],
         30,
     )?;
     let mut playlist = iptv::parse_m3u_bytes(&bytes);
+    drop(bytes);
     if let Some(epg) = playlist.epg_url.take() {
-        playlist.epg_url = Some(resolve_relative(config.url.trim(), &epg));
+        playlist.epg_url = Some(resolve_relative(url, &epg));
     }
-    let guide = match &playlist.epg_url {
-        Some(url) => fetch_xmltv_guide(url),
-        None => EpgGuide::new(),
-    };
-    Ok((finish_playlist(config, playlist)?, guide))
+    let guide = playlist.epg_url.clone().map(spawn_guide);
+    Ok(FastFetch {
+        playlist: finish_playlist(config, playlist)?,
+        guide,
+        warnings: Vec::new(),
+        account: None,
+        elapsed_ms: 0,
+    })
 }
 
-fn fetch_xtream(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
+/// One categories attempt: parsed detail on a 2xx JSON answer,
+/// `None` on any failure (network, status, shape).
+fn fetch_xtream_categories_once(
+    xc: &iptv::XtreamConfig,
+    timeout_secs: u64,
+) -> Option<iptv::CategoryParse> {
+    let (status, bytes) =
+        get_json_bytes_status(&xc.live_categories_url(), JSON_CAP, timeout_secs).ok()?;
+    if !(200..=299).contains(&status) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(iptv::parse_xtream_categories_detailed(&value))
+}
+
+fn fetch_xtream_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
     let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
         .map_err(|e| e.arabic())?;
-    let account_json = get_json_timeout(&xc.account_url(), JSON_CAP, &[], 15)
-        .map_err(map_core_error)?;
-    let account = iptv::parse_xtream_account(&account_json).map_err(|e| e.arabic())?;
-    if !account.is_active() {
-        return Err(match account.status.to_ascii_lowercase().as_str() {
-            "expired" => "انتهى اشتراكك لدى هذا المزود".into(),
-            "banned" | "disabled" => iptv::IptvError::Blocked.arabic(),
-            _ => "حسابك لدى هذا المزود غير مفعّل حاليًا".into(),
+    // Guide first: it is the slowest leg and nothing waits on it.
+    let guide = spawn_guide(xc.xmltv_url());
+    // Account, categories and streams in parallel — the account
+    // answer (auth/expiry/ext) is checked when it lands, it does
+    // not gate the payload. Raw bytes throughout: streams parse
+    // typed, no Value tree.
+    // No join-all barrier (skill ref 08): streams are the payload
+    // and are awaited; categories/account get a short grace window
+    // after streams land, then channels paint without them (names
+    // numeric + warning, ext defaults to ts) instead of a hung
+    // side-call holding 20k channels hostage. Late threads finish
+    // into a dropped channel and are discarded.
+    let (account_tx, account_rx) = mpsc::channel();
+    let (categories_tx, categories_rx) = mpsc::channel();
+    let (streams_tx, streams_rx) = mpsc::channel();
+    {
+        let xc = xc.clone();
+        std::thread::spawn(move || {
+            let _ = account_tx.send(get_json_bytes_status(&xc.account_url(), JSON_CAP, 15));
         });
     }
-    // Categories are decoration (group names/order); streams are
-    // the payload. Fetch both at once, keep streams mandatory.
-    let (categories_json, streams_json) = std::thread::scope(|scope| {
-        let cat = scope.spawn(|| get_json_timeout(&xc.live_categories_url(), JSON_CAP, &[], 20));
-        let streams =
-            scope.spawn(|| get_json_timeout(&xc.live_streams_url(None), XTREAM_STREAMS_CAP, &[], 30));
-        (
-            cat.join().unwrap_or(Err(CoreError::Network)),
-            streams.join().unwrap_or(Err(CoreError::Network)),
-        )
+    {
+        let xc = xc.clone();
+        std::thread::spawn(move || {
+            let _ = categories_tx.send(fetch_xtream_categories_once(&xc, 20));
+        });
+    }
+    {
+        let xc = xc.clone();
+        std::thread::spawn(move || {
+            let _ = streams_tx.send(get_json_bytes_status(
+                &xc.live_streams_url(None),
+                XTREAM_STREAMS_CAP,
+                30,
+            ));
+        });
+    }
+    let streams_res = streams_rx
+        .recv()
+        .unwrap_or_else(|_| Err(arabic_network_error()));
+    // A failed attempt (Ok(None)) still earns the retry below;
+    // only a merely-late attempt (timeout) skips it.
+    let (categories_res, categories_timed_out) =
+        match categories_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => (result, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => (None, true),
+            Err(mpsc::RecvTimeoutError::Disconnected) => (None, false),
+        };
+    let account_res = account_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|_| Err(arabic_network_error()));
+
+    // Account interpretation (never fatal while streams work).
+    let mut warnings: Vec<String> = Vec::new();
+    let mut account: Option<iptv::XtreamAccount> = None;
+    let mut account_error: Option<String> = None;
+    match account_res {
+        Ok((status, bytes)) if (200..=299).contains(&status) => {
+            match serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| iptv::parse_xtream_account(&v).ok())
+            {
+                Some(parsed) => {
+                    if parsed.is_active() {
+                        account = Some(parsed);
+                    } else {
+                        account_error = Some(match parsed.status.to_ascii_lowercase().as_str() {
+                            "expired" => "انتهى اشتراكك لدى هذا المزود".into(),
+                            "banned" | "disabled" => iptv::IptvError::Blocked.arabic(),
+                            _ => "حسابك لدى هذا المزود غير مفعّل حاليًا".into(),
+                        });
+                        account = Some(parsed);
+                    }
+                }
+                None => {
+                    account_error =
+                        Some(iptv::IptvError::AuthRejected.arabic());
+                }
+            }
+        }
+        Ok((status, _)) => account_error = Some(arabic_http_error(status)),
+        Err(e) => account_error = Some(e),
+    }
+    let ext = account
+        .as_ref()
+        .map(|a| a.preferred_ext())
+        .unwrap_or("ts");
+
+    // Streams are the payload: their failure is the fetch failure,
+    // unless the account answer explains it better (auth/expiry).
+    let streams_bytes = match streams_res {
+        Ok((status, bytes)) if (200..=299).contains(&status) => bytes,
+        Ok((status, _)) => {
+            return Err(account_error.unwrap_or_else(|| arabic_http_error(status)));
+        }
+        Err(e) => return Err(account_error.unwrap_or(e)),
+    };
+
+    // Categories: retry once when the parallel attempt failed or
+    // came back nameless. By now the streams leg is done, so a
+    // 1-connection panel has a free slot again. Short timeout —
+    // names are decoration, channels must not wait long for them.
+    let mut categories = categories_res.unwrap_or(iptv::CategoryParse {
+        groups: Vec::new(),
+        named_count: 0,
+        unnamed_count: 0,
     });
-    let streams_json = streams_json.map_err(map_core_error)?;
-    let categories_json = categories_json.unwrap_or(serde_json::Value::Array(Vec::new()));
-    let playlist = iptv::xtream_playlist(
+    if categories.needs_retry() && !categories_timed_out {
+        if let Some(retry) = fetch_xtream_categories_once(&xc, 10) {
+            if retry.named_count > categories.named_count
+                || (categories.groups.is_empty() && !retry.groups.is_empty())
+            {
+                categories = retry;
+            }
+        }
+    }
+    if categories.groups.is_empty() {
+        warnings.push(
+            "تعذّر جلب أسماء المجموعات من المزود؛ تظهر المجموعات بأرقامها مؤقتًا".into(),
+        );
+    } else if categories.unnamed_count > 0 {
+        warnings.push(format!(
+            "بعض المجموعات بلا اسم لدى المزود ({})؛ تظهر بأرقامها",
+            categories.unnamed_count
+        ));
+    }
+    if let Some(error) = &account_error {
+        warnings.push(format!("تنبيه الحساب: {error}"));
+    }
+
+    // Typed parse; exotic shapes fall back to the Value parser.
+    // Either way the raw bytes / Value tree drop before return —
+    // only channels + the parallel guide remain.
+    let channels = match iptv::parse_xtream_live_streams_bytes(
+        &streams_bytes,
+        Some(&xc),
+        ext,
+        &categories.groups,
+    ) {
+        Some(channels) => channels,
+        None => {
+            let value: serde_json::Value = serde_json::from_slice(&streams_bytes)
+                .map_err(|_| "رد غير متوقع من مزود القنوات. حاول مجددًا".to_string())?;
+            iptv::parse_xtream_live_streams(&value, Some(&xc), ext, &categories.groups)
+        }
+    };
+    drop(streams_bytes);
+    if channels.is_empty() {
+        if let Some(error) = account_error {
+            return Err(error);
+        }
+    }
+    let playlist = iptv::xtream_playlist_from_channels(
         &config.id,
         &config.name,
         &xc,
-        account.preferred_ext(),
-        &categories_json,
-        &streams_json,
+        categories.groups,
+        channels,
     );
-    let playlist = finish_playlist(config, playlist)?;
-    let guide = match &playlist.epg_url {
-        Some(url) => fetch_xmltv_guide(url),
-        None => EpgGuide::new(),
-    };
-    Ok((playlist, guide))
+    Ok(FastFetch {
+        playlist: finish_playlist(config, playlist)?,
+        guide: Some(guide),
+        warnings,
+        account,
+        elapsed_ms: 0,
+    })
 }
 
 /// `(total_items, max_page_items)` from an ordered-list answer.
@@ -499,20 +875,77 @@ fn stalker_get(req: &iptv::StalkerRequest, cap: usize) -> Result<serde_json::Val
     get_json_timeout(&req.url, cap, &req.header_refs(), 20).map_err(map_core_error)
 }
 
-fn fetch_stalker(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
+fn fetch_stalker_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
     let sc = iptv::StalkerConfig::new(&config.url, &config.mac).map_err(|e| e.arabic())?;
     let handshake = stalker_get(&sc.handshake_request(), JSON_CAP)?;
     let session = iptv::parse_stalker_handshake(&handshake).map_err(|e| e.arabic())?;
-    let profile = stalker_get(&sc.profile_request(&session), JSON_CAP)?;
-    iptv::parse_stalker_profile(&profile).map_err(|e| e.arabic())?;
 
-    let genres = stalker_get(&sc.genres_request(&session), JSON_CAP)
-        .map(|v| iptv::parse_stalker_genres(&v))
+    // Profile, genres and all-channels in parallel once the token
+    // exists; the profile verdict only decides the error message
+    // when no channels arrive.
+    // No join-all barrier: all-channels is awaited, genres get a
+    // grace window, profile a shorter one (its verdict only picks
+    // the error message when no channels arrive).
+    let (profile_tx, profile_rx) = mpsc::channel();
+    let (genres_tx, genres_rx) = mpsc::channel();
+    let (all_tx, all_rx) = mpsc::channel();
+    {
+        let (sc, session) = (sc.clone(), session.clone());
+        std::thread::spawn(move || {
+            let _ = profile_tx.send(stalker_get(&sc.profile_request(&session), JSON_CAP));
+        });
+    }
+    {
+        let (sc, session) = (sc.clone(), session.clone());
+        std::thread::spawn(move || {
+            let _ = genres_tx.send(stalker_get(&sc.genres_request(&session), JSON_CAP));
+        });
+    }
+    {
+        let (sc, session) = (sc.clone(), session.clone());
+        std::thread::spawn(move || {
+            let _ = all_tx.send(stalker_get(
+                &sc.all_channels_request(&session),
+                XTREAM_STREAMS_CAP,
+            ));
+        });
+    }
+    let all_res = all_rx.recv().unwrap_or_else(|_| Err(arabic_network_error()));
+    let genres_res = genres_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| Err(arabic_network_error()));
+    let profile_res = profile_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_else(|_| Err(arabic_network_error()));
+    let mut warnings: Vec<String> = Vec::new();
+    let profile_error = match &profile_res {
+        Ok(v) => iptv::parse_stalker_profile(v).err().map(|e| e.arabic()),
+        Err(e) => Some(e.clone()),
+    };
+    let mut genres = genres_res
+        .as_ref()
+        .map(|v| iptv::parse_stalker_genres(v))
         .unwrap_or_default();
+    if genres.is_empty() || genres.iter().all(|g| g.name == g.id) {
+        // One retry, same rationale as Xtream categories.
+        if let Ok(v) = stalker_get(&sc.genres_request(&session), JSON_CAP) {
+            let retry = iptv::parse_stalker_genres(&v);
+            if retry.iter().filter(|g| g.name != g.id).count()
+                > genres.iter().filter(|g| g.name != g.id).count()
+                || (genres.is_empty() && !retry.is_empty())
+            {
+                genres = retry;
+            }
+        }
+    }
+    if genres.is_empty() {
+        warnings.push(
+            "تعذّر جلب أسماء المجموعات من البوابة؛ تظهر المجموعات بأرقامها مؤقتًا".into(),
+        );
+    }
 
     let mut channels: Vec<Channel> = Vec::new();
-    let all = stalker_get(&sc.all_channels_request(&session), XTREAM_STREAMS_CAP);
-    if let Ok(v) = &all {
+    if let Ok(v) = &all_res {
         channels = iptv::parse_stalker_channels(v, Some(&sc), &genres);
     }
     if channels.is_empty() {
@@ -527,10 +960,10 @@ fn fetch_stalker(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String
                 Ok(v) => v,
                 Err(e) => {
                     if channels.is_empty() {
-                        return Err(match all {
+                        return Err(profile_error.unwrap_or(match all_res {
                             Err(first) => first,
                             Ok(_) => e,
-                        });
+                        }));
                     }
                     break;
                 }
@@ -553,13 +986,26 @@ fn fetch_stalker(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String
             }
         }
     }
+    if channels.is_empty() {
+        if let Some(error) = profile_error {
+            return Err(error);
+        }
+    } else if let Some(error) = profile_error {
+        warnings.push(format!("تنبيه الحساب: {error}"));
+    }
 
     let mut playlist = Playlist::new(&config.id, &config.name, PlaylistKind::Stalker, channels);
     if !genres.is_empty() {
         playlist.groups = genres;
         playlist.refresh_groups();
     }
-    Ok((finish_playlist(config, playlist)?, EpgGuide::new()))
+    Ok(FastFetch {
+        playlist: finish_playlist(config, playlist)?,
+        guide: None,
+        warnings,
+        account: None,
+        elapsed_ms: 0,
+    })
 }
 
 // ---------------------------------------------------- resolve + health
@@ -580,6 +1026,8 @@ pub fn resolve_channel_url(
     if let Some(url) = channel.url.as_deref().filter(|u| !u.is_empty()) {
         return Ok((url.to_string(), channel.headers.clone()));
     }
+    let normalized = config.normalized();
+    let config = &normalized;
     match config.kind {
         PlaylistKind::Xtream => {
             let stream_id = channel
@@ -683,14 +1131,55 @@ fn hhmm_sa(unix: i64) -> String {
     format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
-/// Arabic now/next line for a channel row, e.g.
-/// `"الآن: نشرة الأخبار • التالي: فيلم السهرة 21:00"` (Saudi
-/// time). Empty string when the guide has nothing for this
-/// channel — the UI hides the line instead of showing a stub.
-pub fn now_next_label(guide: &EpgGuide, channel: &Channel, now_unix: i64) -> String {
-    let Some(programs) = guide_lookup(guide, channel) else {
-        return String::new();
-    };
+/// Case-insensitive guide index built once per guide: lowercase
+/// key -> guide key. `now_next_label`'s fallback scan is
+/// O(guide) per row — with a 20k-entry guide and a page of rows
+/// that is the kind of quadratic that froze the live screen.
+/// Build this when a guide lands, then label rows in O(1).
+pub struct EpgGuideIndex {
+    lower_to_key: HashMap<String, String>,
+}
+
+impl EpgGuideIndex {
+    pub fn new(guide: &EpgGuide) -> Self {
+        EpgGuideIndex {
+            lower_to_key: guide
+                .keys()
+                .map(|k| (k.to_ascii_lowercase(), k.clone()))
+                .collect(),
+        }
+    }
+    fn lookup<'a>(&self, guide: &'a EpgGuide, channel: &Channel) -> Option<&'a [EpgProgram]> {
+        let mut keys: Vec<&str> = Vec::new();
+        if let Some(epg_id) = channel.epg_id.as_deref().filter(|s| !s.is_empty()) {
+            keys.push(epg_id);
+        }
+        keys.push(channel.id.as_str());
+        keys.push(channel.name.as_str());
+        for key in &keys {
+            if let Some(list) = guide.get(*key) {
+                return Some(list);
+            }
+        }
+        for key in &keys {
+            if let Some(real) = self.lower_to_key.get(&key.to_ascii_lowercase()) {
+                if let Some(list) = guide.get(real) {
+                    return Some(list);
+                }
+            }
+        }
+        None
+    }
+    /// [`now_next_label`] through the index.
+    pub fn now_next_label(&self, guide: &EpgGuide, channel: &Channel, now_unix: i64) -> String {
+        match self.lookup(guide, channel) {
+            Some(programs) => now_next_label_for(programs, now_unix),
+            None => String::new(),
+        }
+    }
+}
+
+fn now_next_label_for(programs: &[EpgProgram], now_unix: i64) -> String {
     let (now, next) = iptv::now_next(programs, now_unix);
     let mut parts: Vec<String> = Vec::new();
     if let Some(p) = now.filter(|p| !p.title.is_empty()) {
@@ -700,6 +1189,20 @@ pub fn now_next_label(guide: &EpgGuide, channel: &Channel, now_unix: i64) -> Str
         parts.push(format!("التالي: {} {}", p.title, hhmm_sa(p.start_unix)));
     }
     parts.join(" • ")
+}
+
+/// Arabic now/next line for a channel row, e.g.
+/// `"الآن: نشرة الأخبار • التالي: فيلم السهرة 21:00"` (Saudi
+/// time). Empty string when the guide has nothing for this
+/// channel — the UI hides the line instead of showing a stub.
+pub fn now_next_label(guide: &EpgGuide, channel: &Channel, now_unix: i64) -> String {
+    // Exact-key fast path; the case-insensitive fallback inside
+    // guide_lookup scans the guide, so row-heavy callers should
+    // prefer EpgGuideIndex::now_next_label.
+    match guide_lookup(guide, channel) {
+        Some(programs) => now_next_label_for(programs, now_unix),
+        None => String::new(),
+    }
 }
 
 // ------------------------------------------------------------ upcoming
@@ -1153,4 +1656,97 @@ mod tests {
             (AnimeSeason::Winter, 2027)
         );
     }
+    #[test]
+    fn normalized_config_smart_paste() {
+        // Xtream get.php link stored as M3U becomes Xtream.
+        let cfg = PlaylistConfig::new_m3u(
+            "p",
+            "x",
+            "h.example:8080/panel/get.php?password=pw&username=alice&type=m3u_plus",
+        )
+        .normalized();
+        assert_eq!(cfg.kind, PlaylistKind::Xtream);
+        assert_eq!(cfg.url, "http://h.example:8080/panel");
+        assert_eq!(cfg.username, "alice");
+        assert_eq!(cfg.password, "pw");
+        assert!(cfg.validate().is_ok());
+
+        // Portal+MAC in one string, stored as Stalker.
+        let cfg = PlaylistConfig::new_stalker(
+            "p",
+            "x",
+            "p.example:8080/portal.php?mac=00:1A:79:AA:BB:CC",
+            "",
+        )
+        .normalized();
+        assert_eq!(cfg.kind, PlaylistKind::Stalker);
+        assert_eq!(cfg.url, "http://p.example:8080/portal.php");
+        assert_eq!(cfg.mac, "00:1A:79:AA:BB:CC");
+        assert!(cfg.validate().is_ok());
+
+        // Bare host in the Stalker field stays Stalker (no MAC yet).
+        let cfg = PlaylistConfig::new_stalker("p", "x", "p.example:8080", "").normalized();
+        assert_eq!(cfg.kind, PlaylistKind::Stalker);
+        assert_eq!(cfg.url, "http://p.example:8080");
+
+        // Scheme-less M3U validates and gains a scheme.
+        let cfg = PlaylistConfig::new_m3u("p", "x", "h.example/list.m3u8?token=t").normalized();
+        assert_eq!(cfg.kind, PlaylistKind::M3u);
+        assert_eq!(cfg.url, "http://h.example/list.m3u8?token=t");
+        assert!(cfg.validate().is_ok());
+
+        // Explicit fields are never overwritten by the paste.
+        let cfg = PlaylistConfig::new_xtream(
+            "p",
+            "x",
+            "http://h.example/get.php?username=old&password=old",
+            "kept",
+            "keptpw",
+        )
+        .normalized();
+        assert_eq!(cfg.username, "kept");
+        assert_eq!(cfg.password, "keptpw");
+        assert_eq!(cfg.url, "http://h.example");
+    }
+
+    #[test]
+    fn guide_caps_and_prunes_to_playlist() {
+        let now = 1_800_000_000;
+        // 600 programmes on one channel, all in-window, with dups.
+        let mut programmes: Vec<EpgProgram> = (0..600)
+            .map(|i| program("a", "برنامج", now + i * 600, now + i * 600 + 300))
+            .collect();
+        programmes.push(program("a", "برنامج", now, now + 300)); // dup of first
+        programmes.push(program("other", "غريب", now, now + 300));
+        let mut guide = guide_from_programmes(programmes, now);
+        assert_eq!(guide["a"].len(), MAX_PROGRAMMES_PER_CHANNEL);
+
+        let mut ch = channel("xtream:1", Some("a"));
+        ch.name = "قناة".into();
+        let playlist = Playlist::new("p", "x", PlaylistKind::Xtream, vec![ch]);
+        prune_guide_to_playlist(&mut guide, &playlist);
+        assert!(guide.contains_key("a"));
+        assert!(!guide.contains_key("other"));
+    }
+
+    #[test]
+    fn guide_index_labels_like_scan() {
+        let now = 1_797_120_000 + 18 * 3600;
+        let mut guide: EpgGuide = HashMap::new();
+        guide.insert(
+            "News.TV".into(),
+            vec![
+                program("News.TV", "نشرة الأخبار", now - 1800, now + 1800),
+                program("News.TV", "فيلم السهرة", now + 1800, now + 7200),
+            ],
+        );
+        let index = EpgGuideIndex::new(&guide);
+        let ch = channel("m3u:1", Some("news.tv"));
+        assert_eq!(
+            index.now_next_label(&guide, &ch, now),
+            now_next_label(&guide, &ch, now)
+        );
+        assert_eq!(index.now_next_label(&guide, &channel("m3u:2", None), now), "");
+    }
+
 }
