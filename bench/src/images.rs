@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
@@ -14,6 +15,54 @@ pub const DISK_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+// Poster pipeline diagnostics (readable in Settings, exportable via
+// breadcrumbs). Counts only; last pattern is host + size segment +
+// extension, never a full URL.
+pub static STAT_OK: AtomicU64 = AtomicU64::new(0);
+pub static STAT_CACHE_HIT: AtomicU64 = AtomicU64::new(0);
+pub static STAT_NETWORK: AtomicU64 = AtomicU64::new(0);
+pub static STAT_HTTP_FAIL: AtomicU64 = AtomicU64::new(0);
+pub static STAT_DECODE_FAIL: AtomicU64 = AtomicU64::new(0);
+pub static STAT_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static STAT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PATTERN: Mutex<String> = Mutex::new(String::new());
+
+pub fn url_pattern(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("?");
+    let size = ["/w92/","/w154/","/w185/","/w300/","/w342/","/w500/","/w780/","/w1280/","/original/"]
+        .iter().find(|seg| rest.contains(**seg)).map(|seg| seg.trim_matches('/')).unwrap_or("-");
+    let ext = rest.rsplit('.').next().unwrap_or("-");
+    let ext = if ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) { ext } else { "-" };
+    format!("{host}/{size}.{ext}")
+}
+
+fn record(pattern: String) {
+    if let Ok(mut last) = LAST_PATTERN.lock() { *last = pattern; }
+}
+
+pub fn stats_line() -> String {
+    let ok = STAT_OK.load(Ordering::SeqCst);
+    let ms = STAT_MS.load(Ordering::SeqCst);
+    let avg = if ok > 0 { ms / ok } else { 0 };
+    format!(
+        "بوسترات: ناجح {} • كاش {} • شبكة {} • فشل {} • فك {} • متوسط {}ms • آخر {}",
+        ok,
+        STAT_CACHE_HIT.load(Ordering::SeqCst),
+        STAT_NETWORK.load(Ordering::SeqCst),
+        STAT_HTTP_FAIL.load(Ordering::SeqCst),
+        STAT_DECODE_FAIL.load(Ordering::SeqCst),
+        avg,
+        LAST_PATTERN.lock().map(|l| l.clone()).unwrap_or_default(),
+    )
+}
+
+fn magic_ok(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8])
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
 
 /// Bump on focus change; stale decode completions are dropped.
 pub fn next_generation() -> u64 {
@@ -70,18 +119,34 @@ pub fn fetch_encoded(cache_dir: &Path, url: &str) -> Option<Vec<u8>> {
             .unwrap_or(false);
         if fresh {
             if let Ok(bytes) = std::fs::read(&file) {
-                if !bytes.is_empty() {
+                if magic_ok(&bytes) {
+                    STAT_CACHE_HIT.fetch_add(1, Ordering::SeqCst);
+                    record(format!("{} cache", url_pattern(url)));
                     return Some(bytes);
                 }
+                // Poisoned cache entry (error page etc.): drop it.
+                let _ = std::fs::remove_file(&file);
             }
         }
     }
     let bytes = match core::get_bytes(url, MAX_IMAGE_BYTES) {
-        Ok(bytes) => bytes,
-        Err(_) => {
+        Ok(bytes) if magic_ok(&bytes) => {
+            STAT_NETWORK.fetch_add(1, Ordering::SeqCst);
+            STAT_BYTES.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+            record(format!("{} 200", url_pattern(url)));
+            bytes
+        }
+        Ok(_) => {
+            STAT_DECODE_FAIL.fetch_add(1, Ordering::SeqCst);
+            record(format!("{} bad-magic", url_pattern(url)));
+            return None;
+        }
+        Err(tag) => {
+            STAT_HTTP_FAIL.fetch_add(1, Ordering::SeqCst);
+            record(format!("{} {tag}", url_pattern(url)));
             // Offline: serve the stale copy rather than a placeholder.
             if let Ok(bytes) = std::fs::read(&file) {
-                if !bytes.is_empty() {
+                if magic_ok(&bytes) {
                     return Some(bytes);
                 }
             }
@@ -165,8 +230,9 @@ fn decode_any(bytes: &[u8]) -> Option<DecodedImage> {
         decode_jpeg(bytes)
     } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         decode_png(bytes)
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        decode_webp(bytes)
     } else {
-        // WebP/other: placeholder (catalog-spec §9.3 decision point).
         None
     }
 }
@@ -202,6 +268,28 @@ fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
     }
     if rgba.len() != npix * 4 {
         return None;
+    }
+    Some(DecodedImage { width: w, height: h, rgba })
+}
+
+fn decode_webp(bytes: &[u8]) -> Option<DecodedImage> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    if !dimensions_ok(w, h) {
+        return None;
+    }
+    let mut buf = vec![0u8; decoder.output_buffer_size()?];
+    decoder.read_image(&mut buf).ok()?;
+    let npix = (w as usize).checked_mul(h as usize)?;
+    let mut rgba = Vec::with_capacity(npix * 4);
+    if decoder.has_alpha() {
+        if buf.len() != npix * 4 { return None; }
+        rgba.extend_from_slice(&buf);
+    } else {
+        if buf.len() != npix * 3 { return None; }
+        for px in buf.chunks_exact(3) {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
     }
     Some(DecodedImage { width: w, height: h, rgba })
 }
@@ -302,8 +390,21 @@ fn downscale(img: DecodedImage, max_w: u32, max_h: u32) -> DecodedImage {
 
 /// Fetch + decode one artwork URL at a bucket. Worker-thread only.
 pub fn load_artwork(cache_dir: &Path, url: &str, max_w: u32, max_h: u32) -> Option<DecodedImage> {
+    let started = std::time::Instant::now();
     let bytes = fetch_encoded(cache_dir, url)?;
-    decode_bucket(&bytes, max_w, max_h)
+    match decode_bucket(&bytes, max_w, max_h) {
+        Some(img) => {
+            STAT_OK.fetch_add(1, Ordering::SeqCst);
+            STAT_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+            Some(img)
+        }
+        None => {
+            STAT_DECODE_FAIL.fetch_add(1, Ordering::SeqCst);
+            record(format!("{} decode-fail", url_pattern(url)));
+            let _ = std::fs::remove_file(cache_file(cache_dir, url));
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +432,15 @@ mod tests {
 
     #[test]
     fn unknown_format_is_placeholder() {
-        assert!(decode_bucket(b"RIFF....WEBP", 100, 100).is_none());
+        assert!(decode_bucket(b"not-an-image", 100, 100).is_none());
+        assert!(!magic_ok(b"<html>error</html>"));
+    }
+
+    #[test]
+    fn url_pattern_hides_path() {
+        assert_eq!(
+            url_pattern("https://image.tmdb.org/t/p/w342/secretfile.jpg"),
+            "image.tmdb.org/w342.jpg"
+        );
     }
 }
