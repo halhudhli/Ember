@@ -902,9 +902,9 @@ fn spawn_poster_loading(state: Shared, generation: u64) {
     }
     let next = Arc::new(AtomicU64::new(0));
     let done = Arc::new(AtomicU64::new(0));
-    // 32 workers (mawj OkHttp allows 64 requests; measured optimum
-    // well above 8): a dead host stalls one slot, never the grid.
-    for _ in 0..32 {
+    // 16 workers: live benchmark optimum for HTTP/1.1 pooled
+    // (32 was slower: handshake contention; mawj caps 5/host on h2).
+    for _ in 0..16.min(queue.len()) {
         let state = state.clone();
         let queue = queue.clone();
         let next = next.clone();

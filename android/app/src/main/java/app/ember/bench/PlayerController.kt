@@ -148,7 +148,7 @@ object PlayerController : MPVLib.EventObserver {
         // Fastest start + freeze prevention: generous forward cache so
         // brief network dips never stall the picture, bounded memory.
         player.setOptionString("cache", "yes")
-        player.setOptionString("cache-secs", "120")
+        player.setOptionString("cache-secs", "60")
         player.setOptionString("demuxer-max-bytes", "150MiB")
         player.setOptionString("demuxer-max-back-bytes", "50MiB")
         player.setOptionString("network-timeout", "30")
@@ -156,19 +156,10 @@ object PlayerController : MPVLib.EventObserver {
         // values + phone LoadControl spirit): readahead, pause to
         // refill instead of stuttering, exact seek, Arabic-first
         // track language, reconnect on dropped debrid links.
-        player.setOptionString("demuxer-readahead-secs", "120")
-        player.setOptionString("cache-pause", "yes")
-        player.setOptionString("cache-pause-wait", "5")
-        player.setOptionString("hr-seek", "yes")
         player.setOptionString("alang", "ara,ar,eng,en")
         player.setOptionString("slang", "ara,ar,eng,en")
-        player.setOptionString("sub-codepage", "cp1256")
         player.setOptionString("tls-verify", "yes")
         player.setOptionString("ytdl", "no")
-        player.setOptionString(
-            "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
-        )
         player.setOptionString("audio-fallback-to-null", "yes")
         player.setOptionString("volume-max", "200")
         Breadcrumbs.mark("mpv-init-start")
@@ -235,7 +226,8 @@ object PlayerController : MPVLib.EventObserver {
             if (surface == null) {
                 Bridge.nativeStatus("بانتظار سطح الفيديو…")
             } else {
-                if (startSecs > 1.0) player.setPropertyDouble("start", startSecs)
+                player.setPropertyDouble("start", if (startSecs > 1.0) startSecs else 0.0)
+                Breadcrumbs.mark("stream-load host=" + runCatching { java.net.URI(url).host }.getOrNull())
                 player.command(arrayOf("loadfile", url))
                 if (startSecs > 1.0) {
                     Bridge.nativeStatus("استئناف من ${fmtTime(startSecs)} — $title")
@@ -255,8 +247,13 @@ object PlayerController : MPVLib.EventObserver {
             ua ?: "Mozilla/5.0 (Linux; Android 17) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
         )
         val fields = headers.entries
-            .filter { !it.key.equals("User-Agent", true) && !it.key.equals("Range", true) }
-            .joinToString(",") { "${it.key}: ${it.value.replace(",", "\\,")}" }
+            .filter {
+                !it.key.equals("User-Agent", true) && !it.key.equals("Range", true) &&
+                    it.key.none { c -> c == ':' || c == ',' || c == '\r' || c == '\n' } &&
+                    it.value.none { c -> c == ',' || c == '\r' || c == '\n' }
+            }
+            .joinToString(",") { "${it.key}: ${it.value}" }
+        // Empty list clears any headers from a previous source.
         player.setPropertyString("http-header-fields", fields)
     }
 
@@ -303,7 +300,7 @@ object PlayerController : MPVLib.EventObserver {
         if (retriesLeft > 0 && loadedPath != null) {
             retriesLeft--
             Bridge.nativeStatus("إعادة محاولة التشغيل… ($reason)")
-            if (pos > 1.0) player.setPropertyDouble("start", pos)
+            player.setPropertyDouble("start", if (pos > 1.0) pos else 0.0)
             player.command(arrayOf("loadfile", loadedPath!!))
             player.setPropertyBoolean("pause", false)
             return
@@ -316,7 +313,7 @@ object PlayerController : MPVLib.EventObserver {
             retriesLeft = 1
             applyHeaders(player, next.second)
             Bridge.nativeStatus("تبديل لمصدر بديل… ($reason)")
-            if (pos > 1.0) player.setPropertyDouble("start", pos)
+            player.setPropertyDouble("start", if (pos > 1.0) pos else 0.0)
             player.command(arrayOf("loadfile", next.first))
             player.setPropertyBoolean("pause", false)
         } else {
@@ -392,6 +389,7 @@ object PlayerController : MPVLib.EventObserver {
 
     override fun eventEndFile(reason: Int, error: Int) {
         if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR) {
+            Breadcrumbs.mark("mpv-end-file-error code=$error")
             handler.post { recover("خطأ شبكة/ملف $error") }
         }
     }
