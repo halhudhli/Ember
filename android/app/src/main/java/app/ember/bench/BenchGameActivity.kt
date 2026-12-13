@@ -33,7 +33,10 @@ import java.nio.charset.CodingErrorAction
  *  - libmpv drives the video surface directly (mediacodec_embed);
  *    no frame ever passes through this process.
  */
-class BenchGameActivity : GameActivity() {
+open class BenchGameActivity : GameActivity() {
+
+    /** Bench pins the screen on; the player shell does not. */
+    protected open val keepScreenOn: Boolean = true
 
     private lateinit var videoSurface: SurfaceView
 
@@ -56,7 +59,9 @@ class BenchGameActivity : GameActivity() {
         // System.loadLibrary on the main thread hung past the ANR
         // timeout and took the diagnostics screen down with it).
         window.setFormat(PixelFormat.TRANSLUCENT)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         Breadcrumbs.mark("before-super-oncreate")
         super.onCreate(savedInstanceState)
         Breadcrumbs.mark("gameactivity-oncreate-done")
@@ -220,13 +225,13 @@ class BenchGameActivity : GameActivity() {
         }
         val uris = ArrayList(
             files.map {
-                FileProvider.getUriForFile(this, "app.ember.bench.fileprovider", it)
+                FileProvider.getUriForFile(this, "app.ember.player.fileprovider", it)
             },
         )
         val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/plain"
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            putExtra(Intent.EXTRA_SUBJECT, "EMBER Phase 0a watchdog log")
+            putExtra(Intent.EXTRA_SUBJECT, "EMBER watchdog log")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(intent, "تصدير سجل المراقب"))
