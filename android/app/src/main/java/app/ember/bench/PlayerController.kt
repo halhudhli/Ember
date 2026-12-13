@@ -34,6 +34,13 @@ object PlayerController : MPVLib.EventObserver {
     private var exitSummary: String = ""
     private var surfaceWidth: Int = 0
     private var surfaceHeight: Int = 0
+    private var fallbacks: List<Pair<String, Map<String, String>>> = emptyList()
+    private var currentHeaders: Map<String, String> = emptyMap()
+    private var streamTitle: String = "EMBER"
+    private var retriesLeft: Int = 0
+    private var lastPosition: Double = -1.0
+    private var stalledSinceMs: Long = 0L
+    private var speedIndex: Int = 2
     private val handler = Handler(Looper.getMainLooper())
     private var polling = false
 
@@ -145,6 +152,25 @@ object PlayerController : MPVLib.EventObserver {
         player.setOptionString("demuxer-max-bytes", "150MiB")
         player.setOptionString("demuxer-max-back-bytes", "50MiB")
         player.setOptionString("network-timeout", "30")
+        // mawj network method, translated to mpv (tvApp fast-start
+        // values + phone LoadControl spirit): readahead, pause to
+        // refill instead of stuttering, exact seek, Arabic-first
+        // track language, reconnect on dropped debrid links.
+        player.setOptionString("demuxer-readahead-secs", "120")
+        player.setOptionString("cache-pause", "yes")
+        player.setOptionString("cache-pause-wait", "5")
+        player.setOptionString("hr-seek", "yes")
+        player.setOptionString("alang", "ara,ar,eng,en")
+        player.setOptionString("slang", "ara,ar,eng,en")
+        player.setOptionString("sub-codepage", "cp1256")
+        player.setOptionString("tls-verify", "yes")
+        player.setOptionString("ytdl", "no")
+        player.setOptionString(
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+        )
+        player.setOptionString("audio-fallback-to-null", "yes")
+        player.setOptionString("volume-max", "200")
         Breadcrumbs.mark("mpv-init-start")
         player.init()
         Breadcrumbs.mark("mpv-init-done")
@@ -184,31 +210,136 @@ object PlayerController : MPVLib.EventObserver {
         Bridge.nativeStatus("يُشغَّل: $displayName")
     }
 
-    /** Phase 2 stream playback: direct URL (debrid/cloud) on the
-     *  same mediacodec_embed path; Arabic subtitle fetched and
-     *  handed to the Slint overlay renderer. */
-    fun loadUrl(context: Context, url: String, title: String, subtitleUrl: String) {
+    /** Phase 2 stream playback (mawj method): direct URL with
+     *  proxyHeaders, resume position, ranked fallbacks. Subtitle
+     *  arrives sidecar from Rust; legacy subtitleUrl still fetched
+     *  here with timeout + cp1256 fallback. */
+    fun loadUrl(
+        context: Context,
+        url: String,
+        title: String,
+        subtitleUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        fallbackList: List<Pair<String, Map<String, String>>> = emptyList(),
+        startSecs: Double = 0.0,
+    ) {
         Thread {
             val player = ensurePlayer(context) ?: return@Thread
             loadedPath = url
-            resumePositionSeconds = 0.0
+            currentHeaders = headers
+            fallbacks = fallbackList
+            streamTitle = title
+            retriesLeft = 1
+            resumePositionSeconds = startSecs
+            applyHeaders(player, headers)
             if (surface == null) {
                 Bridge.nativeStatus("بانتظار سطح الفيديو…")
             } else {
+                if (startSecs > 1.0) player.setPropertyDouble("start", startSecs)
                 player.command(arrayOf("loadfile", url))
-                player.setPropertyBoolean("pause", false)
-                Bridge.nativeStatus("يُشغَّل: $title")
-            }
-            if (subtitleUrl.isNotEmpty()) {
-                try {
-                    val text = java.net.URL(subtitleUrl).openStream()
-                        .bufferedReader(Charsets.UTF_8).readText()
-                    Bridge.nativeSubtitleText(text, "subtitle")
-                } catch (e: Exception) {
-                    Bridge.nativeStatus("تعذر جلب الترجمة")
+                if (startSecs > 1.0) {
+                    Bridge.nativeStatus("استئناف من ${fmtTime(startSecs)} — $title")
+                } else {
+                    Bridge.nativeStatus("يُشغَّل: $title")
                 }
+                player.setPropertyBoolean("pause", false)
             }
+            if (subtitleUrl.isNotEmpty()) fetchSubtitle(subtitleUrl)
         }.start()
+    }
+
+    private fun applyHeaders(player: MPVLib, headers: Map<String, String>) {
+        val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+        player.setPropertyString(
+            "user-agent",
+            ua ?: "Mozilla/5.0 (Linux; Android 17) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
+        )
+        val fields = headers.entries
+            .filter { !it.key.equals("User-Agent", true) && !it.key.equals("Range", true) }
+            .joinToString(",") { "${it.key}: ${it.value.replace(",", "\\,")}" }
+        player.setPropertyString("http-header-fields", fields)
+    }
+
+    private fun fetchSubtitle(subtitleUrl: String) {
+        try {
+            val conn = java.net.URL(subtitleUrl).openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 8000
+            conn.readTimeout = 12000
+            conn.setRequestProperty("Accept-Encoding", "gzip")
+            val raw = if (conn.contentEncoding?.contains("gzip") == true) {
+                java.util.zip.GZIPInputStream(conn.inputStream)
+            } else {
+                conn.inputStream
+            }
+            val bytes = raw.readBytes().take(8 * 1024 * 1024).toByteArray()
+            if (bytes.size > 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
+                Bridge.nativeStatus("ترجمة مضغوطة ZIP غير مدعومة")
+                return
+            }
+            val text = try {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+            } catch (e: Exception) {
+                String(bytes, charset("windows-1256"))
+            }
+            Bridge.nativeSubtitleText(text, "subtitle")
+        } catch (e: Exception) {
+            Bridge.nativeStatus("تعذر جلب الترجمة")
+        }
+    }
+
+    private fun fmtTime(secs: Double): String {
+        val s = secs.toInt()
+        return String.format(Locale.US, "%d:%02d", s / 60, s % 60)
+    }
+
+    /** Error/freeze recovery (mawj spirit + source fallback mawj
+     *  lacks): retry same link once at position, then next ranked
+     *  fallback at same position. */
+    private fun recover(reason: String) {
+        val player = mpv ?: return
+        val pos = resumePositionSeconds
+        if (retriesLeft > 0 && loadedPath != null) {
+            retriesLeft--
+            Bridge.nativeStatus("إعادة محاولة التشغيل… ($reason)")
+            if (pos > 1.0) player.setPropertyDouble("start", pos)
+            player.command(arrayOf("loadfile", loadedPath!!))
+            player.setPropertyBoolean("pause", false)
+            return
+        }
+        val next = fallbacks.firstOrNull()
+        if (next != null) {
+            fallbacks = fallbacks.drop(1)
+            loadedPath = next.first
+            currentHeaders = next.second
+            retriesLeft = 1
+            applyHeaders(player, next.second)
+            Bridge.nativeStatus("تبديل لمصدر بديل… ($reason)")
+            if (pos > 1.0) player.setPropertyDouble("start", pos)
+            player.command(arrayOf("loadfile", next.first))
+            player.setPropertyBoolean("pause", false)
+        } else {
+            Bridge.nativeStatus("تعذر التشغيل: $reason — جرّب مصدرًا آخر من القائمة")
+        }
+    }
+
+    fun cycleSpeed() {
+        val speeds = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+        speedIndex = (speedIndex + 1) % speeds.size
+        val speed = speeds[speedIndex]
+        mpv?.setPropertyDouble("speed", speed)
+        Bridge.nativeStatus("السرعة ${speed}×")
+    }
+
+    fun cycleAudio() {
+        mpv?.command(arrayOf("cycle", "audio"))
+        Bridge.nativeStatus("تبديل مسار الصوت")
+    }
+
+    fun cycleSubtitleTrack() {
+        mpv?.command(arrayOf("cycle", "sub"))
+        Bridge.nativeStatus("تبديل مسار الترجمة المضمّنة")
     }
 
     fun togglePlay() {
@@ -219,7 +350,7 @@ object PlayerController : MPVLib.EventObserver {
 
     fun seekBy(seconds: Double) {
         mpv?.command(
-            arrayOf("seek", String.format(Locale.US, "%.3f", seconds), "relative"),
+            arrayOf("seek", String.format(Locale.US, "%.3f", seconds), "relative+exact"),
         )
     }
 
@@ -229,7 +360,7 @@ object PlayerController : MPVLib.EventObserver {
         if (duration <= 0) return
         val target = (fraction.coerceIn(0.0, 1.0)) * duration
         player.command(
-            arrayOf("seek", String.format(Locale.US, "%.3f", target), "absolute"),
+            arrayOf("seek", String.format(Locale.US, "%.3f", target), "absolute+exact"),
         )
     }
 
@@ -261,7 +392,7 @@ object PlayerController : MPVLib.EventObserver {
 
     override fun eventEndFile(reason: Int, error: Int) {
         if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR) {
-            Bridge.nativeStatus("خطأ تشغيل libmpv: $error")
+            handler.post { recover("خطأ شبكة/ملف $error") }
         }
     }
 
@@ -285,6 +416,30 @@ object PlayerController : MPVLib.EventObserver {
         val duration = player.getPropertyDouble("duration") ?: 0.0
         val playing = player.getPropertyBoolean("pause") == false
         if (position > 0) resumePositionSeconds = position
+        val buffering = player.getPropertyBoolean("paused-for-cache") == true
+        val cachePct = player.getPropertyLong("cache-buffering-state") ?: -1
+        if (buffering) {
+            Bridge.nativeStatus(
+                if (cachePct >= 0) "جارٍ التحميل… $cachePct%" else "جارٍ التحميل…",
+            )
+        }
+        // Freeze guard (mawj): playing, not buffering, position
+        // stuck 12s -> recover (retry, then fallback source).
+        val now = System.currentTimeMillis()
+        if (playing && !buffering && duration > 0) {
+            if (kotlin.math.abs(position - lastPosition) < 0.05) {
+                if (stalledSinceMs == 0L) stalledSinceMs = now
+                if (now - stalledSinceMs > 12_000) {
+                    stalledSinceMs = 0L
+                    recover("تجمّد الصورة")
+                }
+            } else {
+                stalledSinceMs = 0L
+            }
+        } else {
+            stalledSinceMs = 0L
+        }
+        lastPosition = position
         val hud = buildString {
             append("current-vo: ").append(player.getPropertyString("current-vo") ?: "-")
             append("\nhwdec-current: ").append(player.getPropertyString("hwdec-current") ?: "-")

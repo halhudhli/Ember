@@ -1856,39 +1856,122 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
     });
 }
 
-/// Play one source: fetch Arabic-first subtitle in parallel, then
-/// hand URL + subtitle to the proven bench player surface.
+/// Play one source (mawj method): playback starts immediately;
+/// subtitle + intro segment fetch in parallel and arrive as
+/// sidecar data, never blocking start or reloading media.
+/// Fallbacks (next ranked debrid/cloud sources) ride along so a
+/// dead link auto-switches at the same position.
 fn play_source(state: &Shared, index: Option<usize>) {
-    let (source, kind, item_id) = {
+    let (source, fallbacks, kind, item_id, title_name, resume_secs) = {
         let s = state.lock().unwrap();
         let picked = match index {
             Some(i) => s.sources.get(i).cloned(),
-            // Play-best: debrid only, best score first.
             None => s
                 .sources
                 .iter()
                 .find(|x| x.class == SourceClass::Debrid)
                 .cloned(),
         };
+        let fallbacks: Vec<StreamSource> = s
+            .sources
+            .iter()
+            .filter(|x| x.class != SourceClass::P2p && x.url.is_some())
+            .filter(|x| {
+                picked
+                    .as_ref()
+                    .map(|p| x.url.as_ref().map(|u| u.expose()) != p.url.as_ref().map(|u| u.expose()))
+                    .unwrap_or(true)
+            })
+            .take(5)
+            .cloned()
+            .collect();
         let title = s
             .title_key
             .as_ref()
             .and_then(|k| s.titles.get(k))
             .cloned();
+        // Resume from Nuvio progress (ms) when mid-title.
+        let resume_secs = s
+            .progress
+            .iter()
+            .find(|r| {
+                r.video_id == s.sources_for
+                    || r.content_id == title.as_ref().map(|t| t.id.clone()).unwrap_or_default()
+            })
+            .filter(|r| r.duration > 0)
+            .map(|r| (r.position as f64 / 1000.0, r.fraction()))
+            .filter(|(_, f)| *f > 0.02 && *f < 0.95)
+            .map(|(pos, _)| pos)
+            .unwrap_or(0.0);
         (
             picked,
+            fallbacks,
             title.as_ref().map(|t| t.kind.clone()).unwrap_or_default(),
             s.sources_for.clone(),
+            title.map(|t| t.name).unwrap_or_else(|| "EMBER".into()),
+            resume_secs,
         )
     };
     let Some(source) = source else { return };
     let Some(url) = source.url.clone() else { return };
+    let headers_json = serde_json::Value::Object(
+        source
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect(),
+    )
+    .to_string();
+    let fallbacks_json = serde_json::Value::Array(
+        fallbacks
+            .iter()
+            .filter_map(|f| {
+                f.url.as_ref().map(|u| {
+                    serde_json::json!({
+                        "url": u.expose(),
+                        "headers": f.headers.iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect::<std::collections::HashMap<_, _>>(),
+                    })
+                })
+            })
+            .collect(),
+    )
+    .to_string();
+    bridge::set_intro_segment(None);
+    bridge::play_stream(
+        url.expose(),
+        &title_name,
+        "",
+        &headers_json,
+        &fallbacks_json,
+        resume_secs,
+    );
+    // Parallel sidecar: Arabic-first subtitle, delivered to the
+    // Slint overlay when ready; playback already running.
     let state = state.clone();
     std::thread::spawn(move || {
         let addons = state.lock().unwrap().addons.clone();
         let subs = core::fetch_subtitles(&addons, &kind, &item_id);
-        let sub_url = subs.first().map(|s| s.url.expose().to_string()).unwrap_or_default();
-        bridge::play_stream(url.expose(), &source.addon_name, &sub_url);
+        // Try candidates in order until one downloads and parses.
+        for sub in subs.iter().take(4) {
+            if let Some(text) = core::download_subtitle_text(sub.url.expose()) {
+                bridge::set_subtitle_text(&text, &sub.lang);
+                bridge::set_status("ترجمة عربية محملة".into());
+                break;
+            }
+        }
+        // Intro segment (IntroDB) for the skip button.
+        let parts: Vec<&str> = item_id.split(':').collect();
+        if parts.len() == 3 {
+            if let (Ok(season), Ok(episode)) =
+                (parts[1].parse::<u32>(), parts[2].parse::<u32>())
+            {
+                if let Some(seg) = core::fetch_intro_segment(parts[0], season, episode) {
+                    bridge::set_intro_segment(Some(seg));
+                }
+            }
+        }
     });
 }
 

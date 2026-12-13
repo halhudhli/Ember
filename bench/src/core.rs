@@ -1706,6 +1706,10 @@ pub struct StreamSource {
     pub codec: String,
     pub audio: String,
     pub filename: String,
+    /// behaviorHints.proxyHeaders.request (mawj passes these to
+    /// the player; some sources 403 without them). Secrets: never
+    /// logged or shown.
+    pub headers: Vec<(String, String)>,
 }
 
 impl fmt::Debug for StreamSource {
@@ -1915,6 +1919,19 @@ fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
             if let Some(sd) = seeders {
                 score += (sd as i64).min(100);
             }
+            let headers: Vec<(String, String)> = hints
+                .and_then(|h| h.get("proxyHeaders"))
+                .and_then(|p| p.get("request"))
+                .and_then(|r| r.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| {
+                            v.as_str().map(|s| (k.clone(), s.to_string()))
+                        })
+                        .filter(|(k, _)| !k.eq_ignore_ascii_case("range"))
+                        .collect()
+                })
+                .unwrap_or_default();
             out.push(StreamSource {
                 addon_name: addon_name.to_string(),
                 name,
@@ -1929,6 +1946,7 @@ fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
                 codec: parse_codec(&text),
                 audio: parse_audio(&text),
                 filename,
+                headers,
             });
         }
     }
@@ -2128,6 +2146,35 @@ pub fn fetch_subtitles(addons: &[Addon], kind: &str, item_id: &str) -> Vec<Subti
         _ => 2,
     });
     all
+}
+
+/// Download subtitle text (mawj sidecar rules): 8MiB cap, gzip via
+/// ureq, valid UTF-8 never re-decoded, otherwise Windows-1256
+/// (legacy Arabic). ZIP rejected. URL never logged.
+pub fn download_subtitle_text(url: &str) -> Option<String> {
+    let resp = agent(15).get(url).call().ok()?;
+    let resp = read_capped(resp, 8 * 1024 * 1024).ok()?;
+    if !(200..=299).contains(&resp.status) || resp.body.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    Some(decode_subtitle_bytes(&resp.body))
+}
+
+fn decode_subtitle_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    const CP1256: [u32; 128] = [8364,1662,8218,402,8222,8230,8224,8225,710,8240,1657,8249,338,1670,1688,1672,1711,8216,8217,8220,8221,8226,8211,8212,1705,8482,1681,8250,339,8204,8205,1722,160,1548,162,163,164,165,166,167,168,169,1726,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,1563,187,188,189,190,1567,1729,1569,1570,1571,1572,1573,1574,1575,1576,1577,1578,1579,1580,1581,1582,1583,1584,1585,1586,1587,1588,1589,1590,215,1591,1592,1593,1594,1600,1601,1602,1603,224,1604,226,1605,1606,1607,1608,231,232,233,234,235,1609,1610,238,239,1611,1612,1613,1614,244,1615,1616,247,1617,249,1618,251,252,8206,8207,1746];
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 128 {
+                b as char
+            } else {
+                char::from_u32(CP1256[(b - 128) as usize]).unwrap_or('\u{fffd}')
+            }
+        })
+        .collect()
 }
 
 /// Intro segment (seconds) from IntroDB when available; manual
@@ -2355,7 +2402,7 @@ mod tests {
     #[test]
     fn stream_parse_details_and_dedupe() {
         let v = serde_json::json!({"streams":[
-            {"name":"Comet ⚡","title":"2160p DV HDR Atmos HEVC 💾 18.5 GB 👤 42","url":"https://example.invalid/a","behaviorHints":{"filename":"Movie.2160p.mkv","videoSize":18500000000u64}},
+            {"name":"Comet ⚡","title":"2160p DV HDR Atmos HEVC 💾 18.5 GB 👤 42","url":"https://example.invalid/a","behaviorHints":{"filename":"Movie.2160p.mkv","videoSize":18500000000u64,"proxyHeaders":{"request":{"User-Agent":"TestAgent","Range":"bytes=0-1"}}}},
             {"name":"Dup","title":"1080p","url":"https://example.invalid/a"},
             {"name":"CAM","title":"1080p HDCAM","url":"https://example.invalid/c"}
         ]});
@@ -2364,6 +2411,7 @@ mod tests {
         assert_eq!(parsed[0].seeders, Some(42));
         assert_eq!(parsed[0].codec, "HEVC");
         assert_eq!(parsed[0].audio, "Atmos");
+        assert_eq!(parsed[0].headers, vec![("User-Agent".to_string(), "TestAgent".to_string())]);
         let deduped = dedupe_streams(parsed);
         assert_eq!(deduped.len(), 2);
         assert!(deduped[0].score > deduped[1].score);

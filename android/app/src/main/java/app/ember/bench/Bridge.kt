@@ -78,17 +78,31 @@ object Bridge {
     /** Phase 2: play stream URL in bench player. URLs are secrets,
      *  passed via intent extras only, never logged. */
     @JvmStatic
-    fun playStream(url: String, title: String, subtitleUrl: String) {
+    fun playStream(
+        url: String,
+        title: String,
+        subtitleUrl: String,
+        headersJson: String,
+        fallbacksJson: String,
+        startSecs: Double,
+    ) {
         activity()?.runOnUiThread {
             activity()?.startActivity(
                 Intent(activity(), BenchActivity::class.java).apply {
                     putExtra("stream_url", url)
                     putExtra("stream_title", title)
                     putExtra("subtitle_url", subtitleUrl)
+                    putExtra("headers_json", headersJson)
+                    putExtra("fallbacks_json", fallbacksJson)
+                    putExtra("start_secs", startSecs)
                 },
             )
         }
     }
+
+    @JvmStatic fun cycleSpeed() { PlayerController.cycleSpeed() }
+    @JvmStatic fun cycleAudio() { PlayerController.cycleAudio() }
+    @JvmStatic fun cycleSubtitleTrack() { PlayerController.cycleSubtitleTrack() }
 
     @JvmStatic
     fun openDiagnostics() {

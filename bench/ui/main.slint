@@ -32,6 +32,11 @@ export component MainWindow inherits Window {
     callback seek-by(float);
     callback seek-fraction(float);
     callback export-log();
+    callback cycle-speed();
+    callback cycle-audio();
+    callback cycle-subtitle-track();
+    callback skip-intro();
+    in property <bool> skip-intro-visible: false;
 
     // Double-tap seek zones (left third = -10s, right third = +10s).
     // In RTL the "forward" side is the left visually for media timelines
@@ -169,9 +174,24 @@ export component MainWindow inherits Window {
                 TouchArea { clicked => { root.hud-visible = !root.hud-visible; } }
             }
             Rectangle {
-                width: 170px; background: #ffffff1f; border-radius: 12px;
-                Text { text: "تصدير السجل"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
-                TouchArea { clicked => { root.export-log(); } }
+                width: 110px; background: #ffffff1f; border-radius: 12px;
+                Text { text: "السرعة"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.cycle-speed(); } }
+            }
+            Rectangle {
+                width: 110px; background: #ffffff1f; border-radius: 12px;
+                Text { text: "الصوت"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.cycle-audio(); } }
+            }
+            Rectangle {
+                width: 130px; background: #ffffff1f; border-radius: 12px;
+                Text { text: "مسار الترجمة"; color: #f3ead8; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.cycle-subtitle-track(); } }
+            }
+            if root.skip-intro-visible: Rectangle {
+                width: 150px; background: #f5a623; border-radius: 12px;
+                Text { text: "تخطي المقدمة"; color: #1a1206; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.skip-intro(); } }
             }
             Text {
                 text: root.time-text;

@@ -85,6 +85,16 @@ fn run_bench_ui() {
         bridge::seek_by(seconds as f64);
     });
     ui.on_seek_fraction(|fraction| bridge::seek_fraction(fraction as f64));
+    ui.on_cycle_speed(bridge::cycle_speed);
+    ui.on_cycle_audio(bridge::cycle_audio);
+    ui.on_cycle_subtitle_track(bridge::cycle_subtitle_track);
+    ui.on_skip_intro(|| {
+        if let Some((_, end)) = bridge::intro_segment() {
+            let pos = bridge::player_state().position_s;
+            bridge::seek_by((end - pos).max(0.0));
+            bridge::set_status("تخطي المقدمة".into());
+        }
+    });
 
     // Frame-time measurement around Slint rendering.
     let _ = ui.window().set_rendering_notifier(|state, _api| match state {
@@ -143,6 +153,13 @@ fn run_bench_ui() {
                     0.0
                 });
                 ui.set_subtitle_text(bridge::subtitle_at(state.position_s).into());
+                ui.set_skip_intro_visible(
+                    bridge::intro_segment()
+                        .map(|(start, end)| {
+                            state.position_s >= start - 2.0 && state.position_s < end
+                        })
+                        .unwrap_or(false),
+                );
                 let status = bridge::status();
                 if !status.is_empty() {
                     ui.set_status_text(status.into());

@@ -28,6 +28,21 @@ static CUES: Mutex<Vec<Cue>> = Mutex::new(Vec::new());
 static SUBTITLE_NAME: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static MODE: Mutex<String> = Mutex::new(String::new());
+static INTRO: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+
+/// Sidecar subtitle delivery (mawj method): text arrives parallel
+/// to playback, never blocks start, never reloads media.
+pub fn set_subtitle_text(text: &str, name: &str) {
+    let cues = srt::parse_srt(text);
+    *SUBTITLE_NAME.lock().unwrap() = name.to_string();
+    *CUES.lock().unwrap() = cues;
+}
+pub fn set_intro_segment(seg: Option<(f64, f64)>) {
+    *INTRO.lock().unwrap() = seg;
+}
+pub fn intro_segment() -> Option<(f64, f64)> {
+    *INTRO.lock().unwrap()
+}
 
 /// Native text-entry result handler, registered by the player UI.
 /// Kotlin's EditText sheet (see TextEntryOverlay.kt) delivers
@@ -291,22 +306,42 @@ mod android {
     }
     /// Play a stream URL in the bench player surface (Phase 2).
     /// URL/subtitle are secrets: passed to Kotlin only, never logged.
-    pub fn play_stream(url: &str, title: &str, subtitle_url: &str) {
+    pub fn play_stream(
+        url: &str,
+        title: &str,
+        subtitle_url: &str,
+        headers_json: &str,
+        fallbacks_json: &str,
+        start_secs: f64,
+    ) {
         let Some(vm) = VM.get() else { return };
         let Ok(mut env) = vm.attach_current_thread() else { return };
         let Some(class) = bridge_class(&mut env) else { return };
-        let Ok(a) = env.new_string(url) else { return };
-        let Ok(b) = env.new_string(title) else { return };
-        let Ok(c) = env.new_string(subtitle_url) else { return };
+        let strs: Vec<_> = [url, title, subtitle_url, headers_json, fallbacks_json]
+            .iter()
+            .map(|s| env.new_string(s))
+            .collect();
+        if strs.iter().any(|s| s.is_err()) {
+            return;
+        }
+        let objs: Vec<_> = strs.into_iter().map(|s| s.unwrap()).collect();
+        let args: Vec<JValue> = objs
+            .iter()
+            .map(|o| JValue::Object(o))
+            .chain([JValue::Double(start_secs)])
+            .collect();
         if env.call_static_method(
             &class, "playStream",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-            &[JValue::Object(&a), JValue::Object(&b), JValue::Object(&c)],
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;D)V",
+            &args,
         ).is_err() {
             let _ = env.exception_clear();
             stage("play-stream-failed");
         }
     }
+    pub fn cycle_speed() { call_bridge("cycleSpeed", "()V", &[]); }
+    pub fn cycle_audio() { call_bridge("cycleAudio", "()V", &[]); }
+    pub fn cycle_subtitle_track() { call_bridge("cycleSubtitleTrack", "()V", &[]); }
     /// Open the native EditText entry sheet for one field.
     pub fn show_text_entry(
         field_id: &str,
@@ -505,10 +540,10 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{
-    cache_dir_path, export_log, files_dir_path, init, open_bench, open_diagnostics, play_stream,
-    pick_subtitle, pick_video, secure_store_delete, secure_store_get, secure_store_put,
-    seek_by, seek_fraction, set_files_dir, set_secure_window, show_text_entry, stage,
-    toggle_play, version_name,
+    cache_dir_path, cycle_audio, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
+    init, open_bench, open_diagnostics, play_stream, pick_subtitle, pick_video,
+    secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
+    set_files_dir, set_secure_window, show_text_entry, stage, toggle_play, version_name,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -542,7 +577,13 @@ pub fn open_bench() {}
 #[cfg(not(target_os = "android"))]
 pub fn open_diagnostics() {}
 #[cfg(not(target_os = "android"))]
-pub fn play_stream(_url: &str, _title: &str, _subtitle_url: &str) {}
+pub fn play_stream(_u: &str, _t: &str, _s: &str, _h: &str, _f: &str, _start: f64) {}
+#[cfg(not(target_os = "android"))]
+pub fn cycle_speed() {}
+#[cfg(not(target_os = "android"))]
+pub fn cycle_audio() {}
+#[cfg(not(target_os = "android"))]
+pub fn cycle_subtitle_track() {}
 #[cfg(not(target_os = "android"))]
 pub fn set_secure_window(_on: bool) {}
 #[cfg(not(target_os = "android"))]

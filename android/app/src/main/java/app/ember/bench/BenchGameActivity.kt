@@ -74,13 +74,41 @@ open class BenchGameActivity : GameActivity() {
         if (useVideoSurface) installVideoSurfaceBelowSlint()
         Breadcrumbs.mark("video-surface-installed")
         Breadcrumbs.mark("bench-oncreate-done")
-        intent.getStringExtra("stream_url")?.let { url ->
-            PlayerController.loadUrl(
-                this, url,
-                intent.getStringExtra("stream_title") ?: "EMBER",
-                intent.getStringExtra("subtitle_url") ?: "",
-            )
+        handleStreamIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleStreamIntent(intent)
+    }
+
+    private fun handleStreamIntent(intent: Intent) {
+        val url = intent.getStringExtra("stream_url") ?: return
+        fun parseHeaders(json: String?): Map<String, String> {
+            if (json.isNullOrEmpty()) return emptyMap()
+            return try {
+                val obj = org.json.JSONObject(json)
+                obj.keys().asSequence().associateWith { obj.optString(it) }
+            } catch (e: Exception) { emptyMap() }
         }
+        val fallbacks = try {
+            val arr = org.json.JSONArray(intent.getStringExtra("fallbacks_json") ?: "[]")
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val u = o.optString("url")
+                if (u.isEmpty()) null
+                else u to parseHeaders(o.optJSONObject("headers")?.toString())
+            }
+        } catch (e: Exception) { emptyList() }
+        PlayerController.loadUrl(
+            this, url,
+            intent.getStringExtra("stream_title") ?: "EMBER",
+            intent.getStringExtra("subtitle_url") ?: "",
+            parseHeaders(intent.getStringExtra("headers_json")),
+            fallbacks,
+            intent.getDoubleExtra("start_secs", 0.0),
+        )
     }
 
     override fun onStart() {
