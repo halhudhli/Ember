@@ -8,20 +8,38 @@ android {
     // Rust cdylib is built by cargo-ndk in CI (scripts/build-rust.sh)
     // and copied into src/main/jniLibs/arm64-v8a before Gradle runs.
     defaultConfig {
-        applicationId = "app.ember.bench"
+        applicationId = "app.ember.player"
         minSdk = 35
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.1.0-phase0a-v5"
+        versionCode = 100
+        versionName = "0.2.0-phase1"
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
+    // Persistent release signing when CI provides the keystore via
+    // secrets (EMBER_KEYSTORE_PATH/PASSWORD/ALIAS/KEY_PASSWORD, see
+    // PHASE-1-ACCEPTANCE.md). Without it this test build falls back
+    // to debug signing: installable, but each CI build then has a
+    // different certificate, so updating requires uninstall first
+    // (which wipes the encrypted session). Do not ship beyond
+    // owner testing in that state.
+    val keystorePath = System.getenv("EMBER_KEYSTORE_PATH")
+    if (!keystorePath.isNullOrBlank()) {
+        signingConfigs.create("release") {
+            storeFile = file(keystorePath)
+            storePassword = System.getenv("EMBER_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("EMBER_KEY_ALIAS") ?: "ember"
+            keyPassword = System.getenv("EMBER_KEY_PASSWORD")
+        }
+    }
     buildTypes {
         release {
-            // Bench APK must be installable straight from the GitHub
-            // release; debug signing is deliberate for Phase 0a only.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (!keystorePath.isNullOrBlank()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
         }
     }
