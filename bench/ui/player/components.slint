@@ -167,13 +167,16 @@ export component EmberButton inherits Rectangle {
 export component Chip inherits Rectangle {
     in property <string> label;
     in property <color> tint: Theme.text;
-    height: 30px;
-    width: label-text.preferred-width + 24px;
+    height: 32px;
+    width: min(label-text.preferred-width + 24px, 420px);
     border-radius: Theme.radius-chip;
     background: Theme.smoke-soft;
     border-color: Theme.hairline;
     border-width: 1px;
     label-text := Text {
+        width: parent.width - 24px;
+        x: 12px;
+        overflow: elide;
         text: root.label;
         color: root.tint;
         font-size: 14px;
@@ -182,19 +185,24 @@ export component Chip inherits Rectangle {
     }
 }
 
-// Smoke text field. Password masking is native; the show/hide affordance is
-// a text button so it reads correctly in Arabic.
+// Smoke text field — DISPLAY ONLY. Slint TextInput never receives IME
+// letters through GameActivity on the owner's tablet (keyboard shows,
+// nothing types), so tapping a field opens the native Android EditText
+// sheet (TextEntryOverlay.kt) via Rust; the returned value lands in
+// `value`. Password masking is display-side; reveal is a text button
+// so it reads correctly in Arabic.
 export component EmberField inherits Rectangle {
+    in property <string> field-id;
     in property <string> label;
     in property <string> placeholder;
     in property <bool> password: false;
     in property <bool> invalid: false;
     in property <bool> ltr: false;
+    in property <bool> enabled: true;
     in-out property <string> value;
     in-out property <bool> revealed: false;
-    callback accepted();
-    callback edited(string);
-    height: 72px;
+    callback edit-requested(string);
+    height: 78px;
     VerticalLayout {
         spacing: 6px;
         Text {
@@ -204,36 +212,32 @@ export component EmberField inherits Rectangle {
             horizontal-alignment: right;
         }
         Rectangle {
-            height: 48px;
+            height: 54px;
             border-radius: 14px;
             background: Theme.smoke-soft;
             border-width: 1.5px;
-            border-color: root.invalid ? Theme.danger
-                : input.has-focus ? Theme.accent : Theme.hairline;
-            animate border-color { duration: Theme.fade-fast; }
-            if root.value == "": Text {
-                x: 16px; width: parent.width - 32px; height: parent.height;
-                text: root.placeholder;
-                color: Theme.text-faint;
-                font-size: 17px;
-                horizontal-alignment: root.ltr ? left : right;
-                vertical-alignment: center;
-            }
-            input := TextInput {
-                x: 16px; width: parent.width - (root.password ? 92px : 32px);
+            border-color: root.invalid ? Theme.danger : Theme.hairline;
+            Text {
+                x: root.password ? 92px : 16px;
+                width: parent.width - (root.password ? 108px : 32px);
                 height: parent.height;
-                text <=> root.value;
-                color: Theme.text;
+                text: root.value == "" ? root.placeholder
+                    : root.password && !root.revealed ? "••••••••••"
+                    : root.value;
+                color: root.value == "" ? Theme.text-faint : Theme.text;
                 font-size: 18px;
-                horizontal-alignment: root.ltr ? left : right;
+                horizontal-alignment: root.value == "" ? right
+                    : root.ltr ? left : right;
                 vertical-alignment: center;
-                input-type: root.password && !root.revealed
-                    ? InputType.password : InputType.text;
-                accepted => { root.accepted(); }
-                edited => { root.edited(self.text); }
+                overflow: elide;
+                opacity: root.enabled ? 1 : 0.5;
+            }
+            TouchArea {
+                enabled: root.enabled;
+                clicked => { root.edit-requested(root.field-id); }
             }
             if root.password: Rectangle {
-                x: 8px; y: 6px; width: 68px; height: parent.height - 12px;
+                x: 8px; y: 4px; width: 76px; height: parent.height - 8px;
                 border-radius: 10px;
                 background: #ffffff14;
                 Text {
@@ -346,7 +350,6 @@ export component PosterCard inherits Rectangle {
                 background: Theme.accent;
             }
         }
-        TouchArea { clicked => { root.tapped(); } }
     }
 
     VerticalLayout {
@@ -372,6 +375,7 @@ export component PosterCard inherits Rectangle {
             overflow: elide;
         }
     }
+    TouchArea { clicked => { root.tapped(); } }
 }
 
 // A horizontal catalog row. Slint 1.19 has no layout-direction, so RTL is
@@ -411,9 +415,10 @@ export component RowView inherits VerticalLayout {
     }
     flick := Flickable {
         height: (root.wide ? Theme.backdrop-card-h : Theme.poster-h) + 64px;
-        content-width: root.content-w;
+        content-width: max(self.width, root.content-w);
         content-height: self.height;
         interactive: true;
+        property <length> offset: self.content-width - root.content-w;
         // Rows are instantiated only once data is ready (loading state
         // shows skeletons), so init sees the final content width.
         init => {
@@ -421,7 +426,7 @@ export component RowView inherits VerticalLayout {
         }
         changed content-x => { root.scrolled(root.row-data.id); }
         for item[idx] in root.row-data.items: PosterCard {
-            x: root.content-w - Theme.page-pad - (idx + 1) * root.item-w - idx * 16px;
+            x: flick.offset + root.content-w - Theme.page-pad - (idx + 1) * root.item-w - idx * 16px;
             y: 0;
             item: item;
             wide: root.wide;
@@ -450,7 +455,7 @@ export component SkeletonRow inherits VerticalLayout {
         padding-right: Theme.page-pad;
         spacing: 16px;
         alignment: end; // RTL: skeleton cards hug the right edge
-        for i in 8: Rectangle {
+        for i in 6: Rectangle {
             width: Theme.poster-w; height: Theme.poster-h;
             border-radius: Theme.radius-card;
             background: #ffffff14;
@@ -506,7 +511,7 @@ export component StateView inherits Rectangle {
             horizontal-alignment: center;
             wrap: word-wrap;
         }
-        if root.state == LoadState.error: HorizontalLayout {
+        if root.state == LoadState.error || root.state == LoadState.empty: HorizontalLayout {
             alignment: center;
             EmberButton {
                 label: Strings.state-retry;
