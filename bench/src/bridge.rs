@@ -29,6 +29,24 @@ static SUBTITLE_NAME: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static MODE: Mutex<String> = Mutex::new(String::new());
 
+/// Native text-entry result handler, registered by the player UI.
+/// Kotlin's EditText sheet (see TextEntryOverlay.kt) delivers
+/// (field_id, value, accepted); the handler hops to the Slint event
+/// loop. Slint TextInput never receives IME letters through
+/// GameActivity on the owner's tablet, so this is the only text path.
+type TextResultHandler = Box<dyn Fn(String, String, bool) + Send + Sync>;
+static TEXT_HANDLER: Mutex<Option<TextResultHandler>> = Mutex::new(None);
+
+pub fn set_text_result_handler(handler: TextResultHandler) {
+    *TEXT_HANDLER.lock().unwrap() = Some(handler);
+}
+
+pub fn dispatch_text_result(field_id: String, value: String, accepted: bool) {
+    if let Some(handler) = TEXT_HANDLER.lock().unwrap().as_ref() {
+        handler(field_id, value, accepted);
+    }
+}
+
 pub fn mode() -> String {
     MODE.lock().unwrap().clone()
 }
@@ -36,7 +54,7 @@ pub fn set_mode(m: String) {
     *MODE.lock().unwrap() = m;
 }
 pub fn is_player_mode() -> bool {
-    mode() != "bench"
+    mode() == "player"
 }
 
 pub fn player_state() -> PlayerState {
@@ -106,7 +124,10 @@ mod android {
             }
         }
     }
-    static ACTIVITY: OnceLock<GlobalRef> = OnceLock::new();
+    // Updated on every android_main: activity recreation in the same
+    // process must not leave a destroyed activity pinned forever.
+    static ACTIVITY: Mutex<Option<GlobalRef>> = Mutex::new(None);
+    static WATCHDOG_ONCE: std::sync::Once = std::sync::Once::new();
 
     /// Called once from android_main before the UI starts.
     pub fn init(vm_ptr: *mut std::ffi::c_void, activity_ptr: *mut std::ffi::c_void) {
@@ -128,23 +149,25 @@ mod android {
                     if let Ok(name) = env.get_string(&JString::from(name_obj)) {
                         let name: String = name.into();
                         super::set_mode(
-                            if name.contains("Bench") { "bench" } else { "player" }
+                            if name.contains("Player") { "player" } else { "bench" }
                                 .to_string(),
                         );
                     }
                 }
             }
             if let Ok(global) = env.new_global_ref(&activity) {
-                let _ = ACTIVITY.set(global);
+                *ACTIVITY.lock().unwrap() = Some(global);
             }
             stage("bridge-activity-ref");
             // Hand the files dir to the watchdog + crash reader.
             if let Some(dir) = files_dir(&mut env) {
                 let _ = FILES_DIR.set(dir.clone());
                 stage("bridge-files-dir");
-                crate::watchdog::start(dir.clone());
+                WATCHDOG_ONCE.call_once(|| {
+                    crate::watchdog::start(dir.clone());
+                    crate::install_panic_hook(dir.clone());
+                });
                 stage("watchdog-started");
-                crate::install_panic_hook(dir);
                 stage("panic-hook-installed");
             }
         }
@@ -153,7 +176,7 @@ mod android {
     }
 
     fn files_dir(env: &mut JNIEnv) -> Option<PathBuf> {
-        let activity = ACTIVITY.get()?;
+        let activity = ACTIVITY.lock().unwrap().clone()?;
         let dir = env
             .call_method(activity.as_obj(), "getFilesDir", "()Ljava/io/File;", &[])
             .ok()?
@@ -168,8 +191,17 @@ mod android {
         Some(PathBuf::from(path))
     }
 
+    /// A pending Java exception makes further JNI calls undefined;
+    /// clear it at every bridge entry/exit.
+    fn clear_pending(env: &mut JNIEnv) {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+
     fn bridge_class<'a>(env: &mut JNIEnv<'a>) -> Option<JClass<'a>> {
-        let activity = ACTIVITY.get()?;
+        clear_pending(env);
+        let activity = ACTIVITY.lock().unwrap().clone()?;
         let loader = env
             .call_method(
                 activity.as_obj(),
@@ -249,7 +281,7 @@ mod android {
         call_bridge_string("cacheDirPath").map(PathBuf::from)
     }
     pub fn version_name() -> String {
-        call_bridge_string("versionName").unwrap_or_else(|| "0.2.0-phase1".into())
+        call_bridge_string("versionName").unwrap_or_else(|| "0.2.2-phase1".into())
     }
     pub fn open_bench() {
         call_bridge("openBench", "()V", &[]);
@@ -257,6 +289,49 @@ mod android {
     pub fn open_diagnostics() {
         call_bridge("openDiagnostics", "()V", &[]);
     }
+    /// Open the native EditText entry sheet for one field.
+    pub fn show_text_entry(
+        field_id: &str,
+        label: &str,
+        initial: &str,
+        kind: &str,
+        hint: &str,
+        action_label: &str,
+    ) {
+        let Some(vm) = VM.get() else { return };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        let Some(class) = bridge_class(&mut env) else {
+            return;
+        };
+        let Ok(a) = env.new_string(field_id) else { return };
+        let Ok(b) = env.new_string(label) else { return };
+        let Ok(c) = env.new_string(initial) else { return };
+        let Ok(d) = env.new_string(kind) else { return };
+        let Ok(e) = env.new_string(hint) else { return };
+        let Ok(f) = env.new_string(action_label) else { return };
+        if env
+            .call_static_method(
+                &class,
+                "showTextEntry",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(&a),
+                    JValue::Object(&b),
+                    JValue::Object(&c),
+                    JValue::Object(&d),
+                    JValue::Object(&e),
+                    JValue::Object(&f),
+                ],
+            )
+            .is_err()
+        {
+            let _ = env.exception_clear();
+            stage("text-entry-show-failed");
+        }
+    }
+
     pub fn set_secure_window(on: bool) {
         call_bridge(
             "setSecureWindow",
@@ -336,6 +411,7 @@ mod android {
                 "(Ljava/lang/String;)V",
                 &[JValue::Object(&slot_obj)],
             );
+            clear_pending(&mut env);
         }
     }
 
@@ -388,6 +464,22 @@ mod android {
         set_status(text);
     }
 
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeTextResult(
+        mut env: JNIEnv,
+        _class: JClass,
+        field_id: JString,
+        value: JString,
+        accepted: jboolean,
+    ) {
+        let field_id: String = env
+            .get_string(&field_id)
+            .map(Into::into)
+            .unwrap_or_default();
+        let value: String = env.get_string(&value).map(Into::into).unwrap_or_default();
+        super::dispatch_text_result(field_id, value, accepted != 0);
+    }
+
     // Keep jobject import used across jni versions.
     #[allow(dead_code)]
     fn _unused(_: jobject) {}
@@ -397,7 +489,8 @@ mod android {
 pub use android::{
     cache_dir_path, export_log, files_dir_path, init, open_bench, open_diagnostics,
     pick_subtitle, pick_video, secure_store_delete, secure_store_get, secure_store_put,
-    seek_by, seek_fraction, set_files_dir, set_secure_window, stage, toggle_play, version_name,
+    seek_by, seek_fraction, set_files_dir, set_secure_window, show_text_entry, stage,
+    toggle_play, version_name,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -424,7 +517,7 @@ pub fn cache_dir_path() -> Option<std::path::PathBuf> {
 }
 #[cfg(not(target_os = "android"))]
 pub fn version_name() -> String {
-    "0.2.0-phase1".into()
+    "0.2.2-phase1".into()
 }
 #[cfg(not(target_os = "android"))]
 pub fn open_bench() {}
@@ -432,6 +525,16 @@ pub fn open_bench() {}
 pub fn open_diagnostics() {}
 #[cfg(not(target_os = "android"))]
 pub fn set_secure_window(_on: bool) {}
+#[cfg(not(target_os = "android"))]
+pub fn show_text_entry(
+    _field_id: &str,
+    _label: &str,
+    _initial: &str,
+    _kind: &str,
+    _hint: &str,
+    _action_label: &str,
+) {
+}
 #[cfg(not(target_os = "android"))]
 pub fn secure_store_get(_slot: &str) -> Option<Vec<u8>> {
     None
