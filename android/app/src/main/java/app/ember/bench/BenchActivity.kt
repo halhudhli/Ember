@@ -43,7 +43,12 @@ import android.widget.TextView
  * name) goes into the breadcrumb and on screen with copy/share, so
  * a screenshot is enough to diagnose the next failure.
  */
-class BenchActivity : Activity() {
+open class BenchActivity : Activity() {
+
+    /** GameActivity to start after the cdylib loads. */
+    protected open fun targetActivity(): Class<*> = BenchGameActivity::class.java
+
+    protected open val modeName: String = "bench"
 
     @Volatile
     private var loadFinished = false
@@ -51,7 +56,7 @@ class BenchActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Breadcrumbs.init(this)
-        Breadcrumbs.mark("bench-loader-oncreate")
+        Breadcrumbs.mark("$modeName-loader-oncreate")
 
         val label = TextView(this).apply {
             text = "جارٍ تحميل مكتبة EMBER الأصلية…"
@@ -84,7 +89,7 @@ class BenchActivity : Activity() {
                     if (!isFinishing && !isDestroyed) {
                         Breadcrumbs.mark("starting-game-activity")
                         startActivity(
-                            Intent(this@BenchActivity, BenchGameActivity::class.java),
+                            Intent(this@BenchActivity, targetActivity()),
                         )
                         finish()
                     }
