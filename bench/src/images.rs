@@ -76,8 +76,21 @@ pub fn fetch_encoded(cache_dir: &Path, url: &str) -> Option<Vec<u8>> {
             }
         }
     }
-    let bytes = core::get_bytes(url, MAX_IMAGE_BYTES).ok()?;
-    let tmp = file.with_extension("tmp");
+    let bytes = match core::get_bytes(url, MAX_IMAGE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // Offline: serve the stale copy rather than a placeholder.
+            if let Ok(bytes) = std::fs::read(&file) {
+                if !bytes.is_empty() {
+                    return Some(bytes);
+                }
+            }
+            return None;
+        }
+    };
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = file.with_extension(format!("tmp{}-{unique}", std::process::id()));
     if std::fs::write(&tmp, &bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
     }
@@ -141,6 +154,12 @@ pub fn decode_bucket(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImag
     Some(downscale(decoded, max_w, max_h))
 }
 
+/// Reject absurd dimensions before allocating: a small encoded file
+/// can claim e.g. 20000x20000 and OOM the process on decode.
+fn dimensions_ok(w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= 8192 && h <= 8192 && (w as u64) * (h as u64) <= 40_000_000
+}
+
 fn decode_any(bytes: &[u8]) -> Option<DecodedImage> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
         decode_jpeg(bytes)
@@ -154,14 +173,19 @@ fn decode_any(bytes: &[u8]) -> Option<DecodedImage> {
 
 fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
-    let pixels = decoder.decode().ok()?;
+    decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let (w, h) = (info.width as u32, info.height as u32);
-    if w == 0 || h == 0 {
+    if !dimensions_ok(w, h) {
         return None;
     }
-    let channels = pixels.len() / (w as usize * h as usize);
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let pixels = decoder.decode().ok()?;
+    let npix = (w as usize).checked_mul(h as usize)?;
+    if npix == 0 || pixels.len() % npix != 0 {
+        return None;
+    }
+    let channels = pixels.len() / npix;
+    let mut rgba = Vec::with_capacity(npix * 4);
     match channels {
         3 => {
             for px in pixels.chunks_exact(3) {
@@ -176,20 +200,37 @@ fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
         4 => rgba.extend_from_slice(&pixels),
         _ => return None,
     }
+    if rgba.len() != npix * 4 {
+        return None;
+    }
     Some(DecodedImage { width: w, height: h, rgba })
 }
 
 fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // Expand palette/gray<8/tRNS and strip 16-bit so logos decode.
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16,
+    );
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    {
+        let info = reader.info();
+        if !dimensions_ok(info.width, info.height) {
+            return None;
+        }
+    }
+    let out_size = reader.output_buffer_size()?;
+    if out_size > 160 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; out_size];
     let info = reader.next_frame(&mut buf).ok()?;
     buf.truncate(info.buffer_size());
     let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 {
+    if !dimensions_ok(w, h) {
         return None;
     }
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
     match info.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(&buf),
         png::ColorType::Rgb => {
@@ -209,7 +250,7 @@ fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
         }
         _ => return None,
     }
-    if rgba.len() != (w * h * 4) as usize {
+    if rgba.len() != (w as usize) * (h as usize) * 4 {
         return None;
     }
     Some(DecodedImage { width: w, height: h, rgba })
@@ -220,6 +261,9 @@ fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
 /// area-average pass is fast enough off-thread for poster buckets,
 /// and backdrops usually decode near screen size already).
 fn downscale(img: DecodedImage, max_w: u32, max_h: u32) -> DecodedImage {
+    if img.rgba.len() != (img.width as usize) * (img.height as usize) * 4 {
+        return DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 0] };
+    }
     if img.width <= max_w && img.height <= max_h {
         return img;
     }
