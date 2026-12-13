@@ -10,12 +10,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.2.1-phase1";
-pub const USER_AGENT: &str = "EMBER/0.2.1-phase1 (Android)";
+pub const VERSION: &str = "0.2.5-phase1";
+pub const USER_AGENT: &str = "EMBER/0.2.5-phase1 (Android)";
 
 // Default public client config for the hosted account service. The
 // publishable (anon) key is designed to ship in clients; row-level
@@ -126,21 +127,27 @@ pub type CoreResult<T> = Result<T, CoreError>;
 /// Shared agents: connection pooling + TLS session reuse across all
 /// requests. Creating an Agent per request (the old behaviour) forced
 /// a fresh TCP+TLS handshake for every poster.
-fn agent(timeout_secs: u64) -> &'static ureq::Agent {
+fn agent(timeout_secs: u64) -> ureq::Agent {
+    use std::collections::HashMap;
     use std::sync::OnceLock;
-    static JSON_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    static BYTES_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let cell = if timeout_secs == 20 { &JSON_AGENT } else { &BYTES_AGENT };
-    cell.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(timeout_secs)))
-            .max_idle_connections(16)
-            .user_agent(USER_AGENT)
-            .http_status_as_error(false)
-            .build()
-            .into()
-    })
+    // One pooled agent per timeout class (previous two-cell version
+    // let artwork inherit the 30s POST timeout). ureq Agent is a
+    // cheap Arc clone sharing the connection pool + TLS sessions.
+    static AGENTS: OnceLock<Mutex<HashMap<u64, ureq::Agent>>> = OnceLock::new();
+    let agents = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = agents.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(timeout_secs)
+        .or_insert_with(|| {
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(5)))
+                .timeout_global(Some(Duration::from_secs(timeout_secs)))
+                .max_idle_connections(64)
+                .user_agent(USER_AGENT)
+                .http_status_as_error(false)
+                .build()
+                .into()
+        })
+        .clone()
 }
 
 pub struct HttpResponse {
@@ -195,7 +202,7 @@ pub fn get_json(url: &str, cap: usize, headers: &[(&str, &str)]) -> CoreResult<s
 /// dead image host cannot stall the poster queue. Error is a short
 /// diagnostic tag (never the URL): "network", "http-404", ...
 pub fn get_bytes(url: &str, cap: usize) -> Result<Vec<u8>, String> {
-    let resp = agent(12)
+    let resp = agent(8)
         .get(url)
         .header("Accept", "image/jpeg,image/png,image/webp")
         .call()

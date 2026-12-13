@@ -27,6 +27,7 @@ pub static STAT_DECODE_FAIL: AtomicU64 = AtomicU64::new(0);
 pub static STAT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static STAT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PATTERN: Mutex<String> = Mutex::new(String::new());
+static MS_SAMPLES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 pub fn url_pattern(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
@@ -46,14 +47,20 @@ pub fn stats_line() -> String {
     let ok = STAT_OK.load(Ordering::SeqCst);
     let ms = STAT_MS.load(Ordering::SeqCst);
     let avg = if ok > 0 { ms / ok } else { 0 };
+    let p95 = {
+        let mut v = MS_SAMPLES.lock().map(|g| g.clone()).unwrap_or_default();
+        if v.is_empty() { 0 } else { v.sort_unstable(); v[(v.len() * 95 / 100).min(v.len() - 1)] }
+    };
     format!(
-        "بوسترات: ناجح {} • كاش {} • شبكة {} • فشل {} • فك {} • متوسط {}ms • آخر {}",
+        "بوسترات: ناجح {} • كاش {} • شبكة {} • فشل {} • فك {} • متوسط {}ms • p95 {}ms • {}MB • آخر {}",
         ok,
         STAT_CACHE_HIT.load(Ordering::SeqCst),
         STAT_NETWORK.load(Ordering::SeqCst),
         STAT_HTTP_FAIL.load(Ordering::SeqCst),
         STAT_DECODE_FAIL.load(Ordering::SeqCst),
         avg,
+        p95,
+        STAT_BYTES.load(Ordering::SeqCst) / (1024 * 1024),
         LAST_PATTERN.lock().map(|l| l.clone()).unwrap_or_default(),
     )
 }
@@ -395,7 +402,12 @@ pub fn load_artwork(cache_dir: &Path, url: &str, max_w: u32, max_h: u32) -> Opti
     match decode_bucket(&bytes, max_w, max_h) {
         Some(img) => {
             STAT_OK.fetch_add(1, Ordering::SeqCst);
-            STAT_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let elapsed = started.elapsed().as_millis() as u64;
+            STAT_MS.fetch_add(elapsed, Ordering::SeqCst);
+            if let Ok(mut v) = MS_SAMPLES.lock() {
+                if v.len() >= 1024 { v.remove(0); }
+                v.push(elapsed);
+            }
             Some(img)
         }
         None => {

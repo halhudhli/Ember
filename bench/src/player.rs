@@ -24,15 +24,14 @@ use crate::{
     RowKind, Screen, SeasonGroup, TitleMeta, TmdbState,
 };
 
-const MAX_ROWS: usize = 12;
-/// mawj cap: 18 items per home row (fetch + display), so a row can
-/// never grow unbounded work for scroll/decode.
-const MAX_ROW_ITEMS: usize = 18;
+const MAX_ROWS: usize = 32;
+/// No per-row item cap (owner directive): full catalog page streams
+/// in; rendering stays virtualized so display cost is viewport-bound.
 /// Resume poster work 220ms after scrolling stops (mawj value).
 const SCROLL_QUIET: Duration = Duration::from_millis(220);
 /// Focus backdrop/logo/cycle settle debounce (single load path).
-const FOCUS_DEBOUNCE: Duration = Duration::from_millis(230);
-const MAX_POSTERS: usize = 192;
+const FOCUS_DEBOUNCE: Duration = Duration::from_millis(80);
+const MAX_POSTERS: usize = 448;
 const MAX_LIBRARY_ITEMS: usize = 300;
 
 #[derive(Clone, Default)]
@@ -176,7 +175,7 @@ struct AppState {
     posters: HashMap<String, DecodedImage>,
     /// Storage keys ("key" or "key#wide") whose poster arrived and
     /// still needs its single card updated in the persistent model.
-    dirty_posters: HashSet<String>,
+    dirty_posters: VecDeque<String>,
     focus_generation: u64,
     pin_profile: Option<Profile>,
     pin_digits: String,
@@ -222,7 +221,7 @@ impl Default for AppState {
             cycle_index: 0,
             cycle_front_a: true,
             posters: HashMap::new(),
-            dirty_posters: HashSet::new(),
+            dirty_posters: VecDeque::new(),
             focus_generation: 0,
             pin_profile: None,
             pin_digits: String::new(),
@@ -251,6 +250,14 @@ impl Default for AppState {
 
 type Shared = Arc<Mutex<AppState>>;
 static SYNC_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// URLs currently queued/loading across incremental poster spawns,
+/// so streaming rows never double-download the same poster.
+static POSTER_INFLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static SYNC_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+static FIRST_POSTER_MS: AtomicU64 = AtomicU64::new(0);
+fn inflight() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
+    POSTER_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn artwork_dir() -> PathBuf {
     if let Some(dir) = bridge::cache_dir_path() {
@@ -446,7 +453,7 @@ fn cached_slint_image(key: &str, img: &DecodedImage) -> slint::Image {
             lru_touch(order, &cache_key);
             return hit;
         }
-        while map.len() >= 256 {
+        while map.len() >= 512 {
             match order.pop_front() {
                 Some(old) => {
                     map.remove(&old);
@@ -682,10 +689,9 @@ fn refresh_home_models(ui: &PlayerWindow, state: &Shared) {
 fn apply_dirty_posters(state: &Shared, budget: usize) -> usize {
     let keys: Vec<String> = {
         let mut s = state.lock().unwrap();
-        let taken: Vec<String> =
-            s.dirty_posters.iter().take(budget).cloned().collect();
+        let n = budget.min(s.dirty_posters.len());
+        let taken: Vec<String> = s.dirty_posters.drain(..n).collect();
         for key in &taken {
-            s.dirty_posters.remove(key);
             lru_touch(&mut s.poster_order, key);
         }
         taken
@@ -763,7 +769,7 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     ui.set_show_tmdb_prompt(
         s.tmdb_status == TmdbState::None && !s.prefs.tmdb_prompt_dismissed,
     );
-    ui.set_settings_cache_size(format!("{} • {}", s.cache_label, images::stats_line()).into());
+    ui.set_settings_cache_size(format!("{} • {} • أول بوستر {}ms", s.cache_label, images::stats_line(), FIRST_POSTER_MS.load(Ordering::SeqCst)).into());
     ui.set_settings_frame_stats(frame_stats_line().into());
     drop(s);
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -831,6 +837,9 @@ fn poster_queue(state: &Shared) -> Vec<(String, Vec<String>, bool)> {
         if s.posters.contains_key(&storage_key) {
             return;
         }
+        if inflight().as_ref().map(|set| set.contains(&format!("{url}|{wide}"))).unwrap_or(false) {
+            return;
+        }
         if let Some((_, keys, _)) =
             by_url.iter_mut().find(|(u, _, w)| *u == url && *w == wide)
         {
@@ -868,44 +877,24 @@ fn poster_queue(state: &Shared) -> Vec<(String, Vec<String>, bool)> {
     by_url
 }
 
-/// Poster decode pauses while the user is scrolling (resume 220ms
-/// after it stops, mawj value) and while home/library are not on
-/// screen, so fling frames never compete with decode. Returns
-/// false when this sync generation is stale.
-fn wait_for_poster_slot(state: &Shared, generation: u64) -> bool {
-    loop {
-        if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
-            return false;
-        }
-        let busy = {
-            let s = state.lock().unwrap();
-            let scrolling = s
-                .last_scroll
-                .map(|t| t.elapsed() < SCROLL_QUIET)
-                .unwrap_or(false);
-            let on_content_screen = matches!(
-                s.screen_stack.last(),
-                Some(Screen::Home) | Some(Screen::Library)
-            );
-            scrolling || !on_content_screen
-        };
-        if !busy {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    }
-}
-
 fn spawn_poster_loading(state: Shared, generation: u64) {
     let queue = Arc::new(poster_queue(&state));
     if queue.is_empty() {
         return;
     }
     bridge::stage(&format!("posters-queued-{}", queue.len()));
+    {
+        let mut set = inflight();
+        let set = set.get_or_insert_with(HashSet::new);
+        for (url, _, wide) in queue.iter() {
+            set.insert(format!("{url}|{wide}"));
+        }
+    }
     let next = Arc::new(AtomicU64::new(0));
     let done = Arc::new(AtomicU64::new(0));
-    // 8 bounded workers: a dead/slow host stalls one slot, not all.
-    for _ in 0..8 {
+    // 32 workers (mawj OkHttp allows 64 requests; measured optimum
+    // well above 8): a dead host stalls one slot, never the grid.
+    for _ in 0..32 {
         let state = state.clone();
         let queue = queue.clone();
         let next = next.clone();
@@ -918,19 +907,29 @@ fn spawn_poster_loading(state: Shared, generation: u64) {
                 }
                 let i = next.fetch_add(1, Ordering::SeqCst) as usize;
                 let Some((url, keys, wide)) = queue.get(i) else { break };
-                if !wait_for_poster_slot(&state, generation) {
-                    return;
-                }
+                // No scroll pause: posters display during fling,
+                // exactly like mawj/Coil. Virtualized cards keep
+                // frame cost viewport-bound.
                 // Decode at card size (150x225 logical, ~2x on the
                 // tablet): portrait 300x450, wide backdrop 640x360.
                 let (bucket_w, bucket_h) =
-                    if *wide { (640, 360) } else { (300, 450) };
+                    if *wide { (640, 360) } else { (280, 420) };
                 if let Some(img) = images::load_artwork(&dir, url, bucket_w, bucket_h) {
                     let mut s = state.lock().unwrap();
                     for key in keys {
                         s.posters.insert(key.clone(), img.clone());
                         lru_touch(&mut s.poster_order, key);
-                        s.dirty_posters.insert(key.clone());
+                        if !s.dirty_posters.contains(key) {
+                            s.dirty_posters.push_back(key.clone());
+                        }
+                    }
+                    if FIRST_POSTER_MS.load(Ordering::SeqCst) == 0 {
+                        if let Some(t0) = *SYNC_STARTED.lock().unwrap_or_else(|e| e.into_inner()) {
+                            let ms = t0.elapsed().as_millis() as u64;
+                            if FIRST_POSTER_MS.compare_exchange(0, ms, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                                bridge::stage(&format!("first-poster-ms-{ms}"));
+                            }
+                        }
                     }
                     // LRU eviction protecting visible/focused keys.
                     while s.posters.len() > MAX_POSTERS {
@@ -938,12 +937,15 @@ fn spawn_poster_loading(state: Shared, generation: u64) {
                         match lru_victim(&s.poster_order, &protected).cloned() {
                             Some(old) => {
                                 s.posters.remove(&old);
-                                s.dirty_posters.remove(&old);
+                                s.dirty_posters.retain(|k| k != &old);
                                 s.poster_order.retain(|k| k != &old);
                             }
                             None => break,
                         }
                     }
+                }
+                if let Some(set) = inflight().as_mut() {
+                    set.remove(&format!("{url}|{wide}"));
                 }
                 if done.fetch_add(1, Ordering::SeqCst) + 1 == queue.len() as u64 {
                     bridge::stage(&format!("posters-done {}", images::stats_line()));
@@ -966,9 +968,6 @@ fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>)
     // Continue watching: progress joined with library metadata.
     let mut continue_items: Vec<Title> = Vec::new();
     for record in s.progress.iter() {
-        if continue_items.len() >= MAX_ROW_ITEMS {
-            break;
-        }
         if record.duration > 0 && record.fraction() >= 0.97 {
             continue;
         }
@@ -1013,7 +1012,7 @@ fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>)
             "library".into(),
             "مكتبتي".into(),
             RowKind::Library,
-            s.library_titles.iter().take(MAX_ROW_ITEMS).cloned().collect(),
+            s.library_titles.clone(),
         ));
     }
     for (id, label, items) in catalog_rows {
@@ -1042,6 +1041,8 @@ fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>)
 /// Runs on a worker thread; UI updates via invoke_from_event_loop.
 fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
     let generation = SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    *SYNC_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    FIRST_POSTER_MS.store(0, Ordering::SeqCst);
     std::thread::spawn(move || {
         if !ensure_fresh_session(&state) {
             let state2 = state.clone();
@@ -1080,7 +1081,20 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             SYNC_GENERATION.load(Ordering::SeqCst) != generation
         };
 
-        let addon_rows = match client.pull_addons(&session, effective) {
+        // Addons + library + progress in parallel (mawj launches
+        // concurrently; sequential pulls delayed first poster by
+        // the sum of all three round trips).
+        let (addons_res, library_res, progress_res) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| client.pull_addons(&session, effective));
+            let l = scope.spawn(|| client.pull_library(&session, idx));
+            let p = scope.spawn(|| client.pull_progress(&session, idx));
+            (
+                a.join().unwrap_or(Err(CoreError::Network)),
+                l.join().unwrap_or(Err(CoreError::Network)),
+                p.join().unwrap_or(Err(CoreError::Network)),
+            )
+        });
+        let addon_rows = match addons_res {
             Ok(rows) => rows,
             Err(e) => {
                 network_failed |= e == CoreError::Network;
@@ -1089,23 +1103,16 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 Vec::new()
             }
         };
-        if stale(generation) {
-            return;
-        }
-        match client.pull_library(&session, idx) {
+        match library_res {
             Ok(library) => state.lock().unwrap().library = library,
             Err(e) => {
                 network_failed |= e == CoreError::Network;
                 session_invalid |= e == CoreError::SessionInvalid;
                 failures.push("المكتبة");
-                // Never retain another profile's library on failure.
                 state.lock().unwrap().library.clear();
             }
         }
-        if stale(generation) {
-            return;
-        }
-        match client.pull_progress(&session, idx) {
+        match progress_res {
             Ok(progress) => state.lock().unwrap().progress = progress,
             Err(e) => {
                 network_failed |= e == CoreError::Network;
@@ -1113,6 +1120,9 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 failures.push("تقدم المشاهدة");
                 state.lock().unwrap().progress.clear();
             }
+        }
+        if stale(generation) {
+            return;
         }
         if session_invalid {
             // One refresh-and-retry, else back to login (no retry loop
@@ -1136,21 +1146,51 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             });
             return;
         }
-        // Watched + provider presence: read for status, values of
-        // credentials are never retained (presence names only).
-        let watched_count = client.pull_watched(&session, idx).map(|w| w.len()).unwrap_or(0);
-        let providers = client
-            .pull_provider_presence(&session, idx)
-            .unwrap_or_default();
+        // Watched + provider presence: status-only counts, fetched
+        // in background; they must never delay catalogs/posters.
+        {
+            let state_bg = state.clone();
+            let client_bg = NuvioClient::new(
+                state.lock().unwrap().config.clone().unwrap_or_else(|| ServerConfig {
+                    base_url: String::new(),
+                    publishable_key: Secret::new(String::new()),
+                    fallback_url: None,
+                }),
+            );
+            let session_bg = session.clone();
+            std::thread::spawn(move || {
+                let watched = client_bg.pull_watched(&session_bg, idx).map(|w| w.len()).unwrap_or(0);
+                let prov = client_bg.pull_provider_presence(&session_bg, idx).unwrap_or_default();
+                if SYNC_GENERATION.load(Ordering::SeqCst) == generation {
+                    let mut s = state_bg.lock().unwrap();
+                    if !s.sync_status.is_empty() && !s.sync_status.contains("شوهد") {
+                        s.sync_status = format!(
+                            "{} • شوهد {watched} • مزودون متصلون: {}",
+                            s.sync_status,
+                            prov.len()
+                        );
+                    }
+                }
+            });
+        }
 
-        // Manifests for enabled addons (configured URLs stay secret).
+        // Manifests for enabled addons, all in parallel, order
+        // preserved (configured URLs stay secret).
+        let enabled: Vec<_> = addon_rows.iter().filter(|r| r.enabled).take(48).collect();
+        let manifest_results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = enabled
+                .iter()
+                .map(|row| scope.spawn(move || core::fetch_addon(row)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(Err(CoreError::Network)))
+                .collect()
+        });
         let mut addons: Vec<Addon> = Vec::new();
         let mut manifest_failed = false;
-        for row in addon_rows.iter().filter(|r| r.enabled).take(24) {
-            if stale(generation) {
-                return;
-            }
-            match core::fetch_addon(row) {
+        for result in manifest_results {
+            match result {
                 Ok(addon) => addons.push(addon),
                 Err(e) => {
                     network_failed |= e == CoreError::Network;
@@ -1181,26 +1221,27 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
         }
         // Only MAX_ROWS rows are kept; cap fetched catalogs so sync
         // stays bounded with many addons.
-        jobs.truncate(24);
+        jobs.truncate(48);
         let job_count = jobs.len();
         let catalog_failures = Arc::new(AtomicU64::new(0));
         let catalog_network = Arc::new(AtomicU64::new(0));
         let next = Arc::new(AtomicU64::new(0));
-        let results: Arc<Mutex<Vec<(usize, String, String, Vec<Title>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
         let jobs = Arc::new(jobs);
         let addons = Arc::new(addons);
         let library_ids = Arc::new(library_ids);
-        let mut handles = Vec::new();
-        for _ in 0..6.min(job_count.max(1)) {
+        // Streaming: each catalog row publishes + starts its
+        // posters the moment it arrives (mawj Channel.UNLIMITED
+        // pattern); a slow catalog never blocks the others.
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, String, String, Vec<Title>)>();
+        for _ in 0..16.min(job_count.max(1)) {
             let next = next.clone();
-            let results = results.clone();
             let jobs = jobs.clone();
             let addons = addons.clone();
             let library_ids = library_ids.clone();
             let catalog_failures = catalog_failures.clone();
             let catalog_network = catalog_network.clone();
-            handles.push(std::thread::spawn(move || loop {
+            let tx = tx.clone();
+            std::thread::spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst) as usize;
                 if i >= jobs.len() {
                     break;
@@ -1210,17 +1251,16 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 let decl = &addon.manifest.catalogs[ci];
                 match core::fetch_catalog(addon, decl, 0, None) {
                     Ok(items) => {
-                    let titles: Vec<Title> = items
-                        .iter()
-                        .take(MAX_ROW_ITEMS)
-                        .map(|p| Title::from_preview(p, &library_ids))
-                        .collect();
-                    results.lock().unwrap().push((
-                        i,
-                        format!("{}/{}/{}", addon.manifest.id, decl.kind, decl.id),
-                        decl.arabic_label(),
-                        titles,
-                    ));
+                        let titles: Vec<Title> = items
+                            .iter()
+                            .map(|p| Title::from_preview(p, &library_ids))
+                            .collect();
+                        let _ = tx.send((
+                            i,
+                            format!("{}/{}/{}", addon.manifest.id, decl.kind, decl.id),
+                            decl.arabic_label(),
+                            titles,
+                        ));
                     }
                     Err(e) => {
                         catalog_failures.fetch_add(1, Ordering::SeqCst);
@@ -1229,10 +1269,42 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                         }
                     }
                 }
-            }));
+            });
         }
-        for h in handles {
-            let _ = h.join();
+        drop(tx);
+        // Publish continue/library rows immediately, before any
+        // catalog returns.
+        compose_rows(&state, Vec::new());
+        {
+            let state2 = state.clone();
+            let weak2 = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak2.upgrade() {
+                    refresh_home_models(&ui, &state2);
+                }
+            });
+        }
+        spawn_poster_loading(state.clone(), generation);
+        let mut catalog_rows: Vec<(usize, String, String, Vec<Title>)> = Vec::new();
+        for row in rx {
+            if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            catalog_rows.push(row);
+            catalog_rows.sort_by_key(|(i, _, _, _)| *i);
+            let snapshot: Vec<(String, String, Vec<Title>)> = catalog_rows
+                .iter()
+                .map(|(_, id, label, titles)| (id.clone(), label.clone(), titles.clone()))
+                .collect();
+            compose_rows(&state, snapshot);
+            let state2 = state.clone();
+            let weak2 = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak2.upgrade() {
+                    refresh_home_models(&ui, &state2);
+                }
+            });
+            spawn_poster_loading(state.clone(), generation);
         }
         if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
             return;
@@ -1243,8 +1315,6 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 network_failed = true;
             }
         }
-        let mut catalog_rows = results.lock().unwrap().clone();
-        catalog_rows.sort_by_key(|(i, _, _, _)| *i);
         let catalog_rows: Vec<(String, String, Vec<Title>)> = catalog_rows
             .into_iter()
             .map(|(_, id, label, titles)| (id, label, titles))
@@ -1255,14 +1325,9 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             s.offline = network_failed;
             s.sync_status = if failures.is_empty() {
                 format!(
-                    "آخر مزامنة: الآن • {} إضافة • {} في المكتبة • شوهد {watched_count}{}",
+                    "آخر مزامنة: الآن • {} إضافة • {} في المكتبة",
                     s.addons.len(),
-                    s.library.len(),
-                    if providers.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" • مزودون متصلون: {}", providers.len())
-                    }
+                    s.library.len()
                 )
             } else {
                 format!("مزامنة جزئية — تعذّر جلب: {}", failures.join("، "))
@@ -1931,7 +1996,7 @@ pub fn run_player() {
         let state = state.clone();
         let mut ticks = 0u64;
         let mut last_breadcrumb_samples = 0usize;
-        tick_timer.start(slint::TimerMode::Repeated, Duration::from_millis(120), move || {
+        tick_timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
             ticks += 1;
             let Some(ui) = weak.upgrade() else { return };
             let scrolling = state
@@ -1940,18 +2005,16 @@ pub fn run_player() {
                 .last_scroll
                 .map(|t| t.elapsed() < SCROLL_QUIET)
                 .unwrap_or(false);
-            if !scrolling
-                && matches!(ui.get_screen(), Screen::Home | Screen::Library)
-            {
-                // At most 24 single-card updates per tick.
-                apply_dirty_posters(&state, 24);
+            if matches!(ui.get_screen(), Screen::Home | Screen::Library) {
+                // Ordered arrivals applied immediately, even mid-fling.
+                apply_dirty_posters(&state, 128);
             }
             // Frame stats: live in Settings, breadcrumb every ~10s
             // when new scroll samples arrived (exportable log).
-            if ticks % 42 == 0 && ui.get_screen() == Screen::Settings {
+            if ticks % 100 == 0 && ui.get_screen() == Screen::Settings {
                 ui.set_settings_frame_stats(frame_stats_line().into());
             }
-            if ticks % 84 == 0 {
+            if ticks % 200 == 0 {
                 let (count, _, _) = frame_stats();
                 if count > 0 && count != last_breadcrumb_samples {
                     last_breadcrumb_samples = count;
@@ -1960,7 +2023,7 @@ pub fn run_player() {
             }
             // Cycle every ~4s, paused while scrolling (resume
             // 220ms after stop) / title open.
-            if ticks % 33 == 0 && ui.get_screen() == Screen::Home {
+            if ticks % 80 == 0 && ui.get_screen() == Screen::Home {
                 let next = {
                     let mut s = state.lock().unwrap();
                     if scrolling || s.cycle_posters.len() < 2 {
@@ -2971,8 +3034,8 @@ mod smoothness_tests {
     use super::*;
 
     #[test]
-    fn home_rows_capped_at_18_like_mawj() {
-        assert_eq!(MAX_ROW_ITEMS, 18);
+    fn home_rows_uncapped() {
+        assert!(MAX_ROWS >= 32);
         assert_eq!(SCROLL_QUIET, Duration::from_millis(220));
     }
 
