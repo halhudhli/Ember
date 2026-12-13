@@ -101,7 +101,7 @@ AAPT2="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS#build-tools;}/aapt2"
 "$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk \
   | grep "package: name='app.ember.player'" >/dev/null
 "$AAPT2" dump badging android/app/build/outputs/apk/release/app-release.apk \
-  | grep "versionName='0.2.0-phase1'" >/dev/null
+  | grep "versionName='0.2.1-phase1'" >/dev/null
 unzip -l android/app/build/outputs/apk/release/app-release.apk | grep -E 'lib/|\.dex' || true
 # Native-load forensics: what the Rust cdylib needs at dlopen time.
 READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
