@@ -19,6 +19,12 @@ SECRET_PATTERNS = [
     ("GitHub token", re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}")),
     ("generic api key assignment", re.compile(
         r"(?i)(api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*['\"][^'\"]{8,}['\"]")),
+    # Supabase secret/service-role keys must never ship. The publishable
+    # anon key (sb_publishable_...) is public client config protected by
+    # RLS and is explicitly allowed; anything secret-shaped still fails.
+    ("supabase secret key", re.compile(r"sb_secret_[A-Za-z0-9_-]+")),
+    ("service role key assignment", re.compile(
+        r"(?i)service[_-]?role[^\n]{0,40}[:=]\s*['\"][^'\"]{8,}['\"]")),
     ("bearer token", re.compile(r"(?i)authorization\s*[:=]\s*['\"]?bearer\s+[A-Za-z0-9._-]{16,}")),
 ]
 
