@@ -36,7 +36,9 @@
             android:name=".PlayerGameActivity"
             android:exported="false"
             android:process=":player"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale|locale|layoutDirection|keyboard|navigation|colorMode"
+            android:launchMode="singleTop"
+            android:enableOnBackInvokedCallback="false"
             android:windowSoftInputMode="adjustResize">
             <meta-data
                 android:name="android.app.lib_name"
@@ -53,7 +55,9 @@
             android:name=".BenchGameActivity"
             android:exported="false"
             android:process=":bench"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale|locale|layoutDirection|keyboard|navigation|colorMode"
+            android:launchMode="singleTop"
+            android:enableOnBackInvokedCallback="false"
             android:windowSoftInputMode="adjustResize">
             <meta-data
                 android:name="android.app.lib_name"
