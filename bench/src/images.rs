@@ -1,0 +1,292 @@
+//! Artwork pipeline: disk cache (SHA-256 names, LRU budget), off-thread
+//! JPEG/PNG decode, downscale to bucket. Backdrop discipline (max two
+//! full-res) is enforced by the caller holding only current+next
+//! `slint::Image`s; this module never retains decoded backdrops.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha2::{Digest, Sha256};
+
+use crate::core;
+
+pub const DISK_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Bump on focus change; stale decode completions are dropped.
+pub fn next_generation() -> u64 {
+    GENERATION.fetch_add(1, Ordering::SeqCst)
+}
+pub fn generation_current(g: u64) -> bool {
+    GENERATION.load(Ordering::SeqCst) == g
+}
+
+#[derive(Clone)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8, width*height*4.
+    pub rgba: Vec<u8>,
+}
+
+impl DecodedImage {
+    pub fn to_slint(&self) -> slint::Image {
+        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+            &self.rgba,
+            self.width,
+            self.height,
+        );
+        slint::Image::from_rgba8(buffer)
+    }
+}
+
+fn cache_key(url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn cache_file(dir: &Path, url: &str) -> PathBuf {
+    dir.join(cache_key(url))
+}
+
+/// Fetch encoded bytes: disk cache first (7-day TTL), then network,
+/// atomic write. URLs are never used as filenames or logged.
+pub fn fetch_encoded(cache_dir: &Path, url: &str) -> Option<Vec<u8>> {
+    let _ = std::fs::create_dir_all(cache_dir);
+    let file = cache_file(cache_dir, url);
+    if let Ok(meta) = std::fs::metadata(&file) {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age.as_secs() < 7 * 24 * 3600)
+            .unwrap_or(false);
+        if fresh {
+            if let Ok(bytes) = std::fs::read(&file) {
+                if !bytes.is_empty() {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    let bytes = core::get_bytes(url, MAX_IMAGE_BYTES).ok()?;
+    let tmp = file.with_extension("tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &file);
+    }
+    Some(bytes)
+}
+
+pub fn cache_size_bytes(cache_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+pub fn clear_cache(cache_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Evict oldest files until under budget. Called on startup.
+pub fn evict_to_budget(cache_dir: &Path) {
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+                files.push((
+                    entry.path(),
+                    meta.len(),
+                    meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                ));
+            }
+        }
+    }
+    if total <= DISK_BUDGET_BYTES {
+        return;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    for (path, len, _) in files {
+        if total <= DISK_BUDGET_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// Decode JPEG/PNG and downscale so neither dimension exceeds the
+/// bucket (aspect preserved). Runs on worker threads only.
+pub fn decode_bucket(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImage> {
+    let decoded = decode_any(bytes)?;
+    Some(downscale(decoded, max_w, max_h))
+}
+
+fn decode_any(bytes: &[u8]) -> Option<DecodedImage> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        decode_jpeg(bytes)
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        decode_png(bytes)
+    } else {
+        // WebP/other: placeholder (catalog-spec §9.3 decision point).
+        None
+    }
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let channels = pixels.len() / (w as usize * h as usize);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    match channels {
+        3 => {
+            for px in pixels.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        1 => {
+            for &g in &pixels {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        4 => rgba.extend_from_slice(&pixels),
+        _ => return None,
+    }
+    Some(DecodedImage { width: w, height: h, rgba })
+}
+
+fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(&buf),
+        png::ColorType::Rgb => {
+            for px in buf.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in &buf {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in buf.chunks_exact(2) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        _ => return None,
+    }
+    if rgba.len() != (w * h * 4) as usize {
+        return None;
+    }
+    Some(DecodedImage { width: w, height: h, rgba })
+}
+
+/// Box-average downscale (integer factor steps then exact resize by
+/// nearest-neighbour sampling of box averages is overkill; a single
+/// area-average pass is fast enough off-thread for poster buckets,
+/// and backdrops usually decode near screen size already).
+fn downscale(img: DecodedImage, max_w: u32, max_h: u32) -> DecodedImage {
+    if img.width <= max_w && img.height <= max_h {
+        return img;
+    }
+    let scale = (max_w as f64 / img.width as f64).min(max_h as f64 / img.height as f64);
+    let out_w = ((img.width as f64 * scale).round() as u32).max(1);
+    let out_h = ((img.height as f64 * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+    let x_ratio = img.width as f64 / out_w as f64;
+    let y_ratio = img.height as f64 / out_h as f64;
+    for oy in 0..out_h {
+        let y0 = (oy as f64 * y_ratio) as u32;
+        let y1 = (((oy + 1) as f64 * y_ratio).ceil() as u32).min(img.height).max(y0 + 1);
+        for ox in 0..out_w {
+            let x0 = (ox as f64 * x_ratio) as u32;
+            let x1 = (((ox + 1) as f64 * x_ratio).ceil() as u32).min(img.width).max(x0 + 1);
+            let mut sums = [0u64; 4];
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let row = (y * img.width * 4) as usize;
+                for x in x0..x1 {
+                    let i = row + (x * 4) as usize;
+                    for c in 0..4 {
+                        sums[c] += img.rgba[i + c] as u64;
+                    }
+                    count += 1;
+                }
+            }
+            let o = ((oy * out_w + ox) * 4) as usize;
+            for c in 0..4 {
+                out[o + c] = (sums[c] / count.max(1)) as u8;
+            }
+        }
+    }
+    DecodedImage { width: out_w, height: out_h, rgba: out }
+}
+
+/// Fetch + decode one artwork URL at a bucket. Worker-thread only.
+pub fn load_artwork(cache_dir: &Path, url: &str, max_w: u32, max_h: u32) -> Option<DecodedImage> {
+    let bytes = fetch_encoded(cache_dir, url)?;
+    decode_bucket(&bytes, max_w, max_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_is_hex_and_url_free() {
+        let key = cache_key("https://example.invalid/secret-path/poster.jpg");
+        assert_eq!(key.len(), 64);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn downscale_preserves_aspect_and_alpha() {
+        let img = DecodedImage {
+            width: 4,
+            height: 2,
+            rgba: vec![255u8; 4 * 2 * 4],
+        };
+        let out = downscale(img, 2, 2);
+        assert_eq!((out.width, out.height), (2, 1));
+        assert!(out.rgba.iter().all(|&b| b == 255));
+    }
+
+    #[test]
+    fn unknown_format_is_placeholder() {
+        assert!(decode_bucket(b"RIFF....WEBP", 100, 100).is_none());
+    }
+}
