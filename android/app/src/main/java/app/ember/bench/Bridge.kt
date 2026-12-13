@@ -175,6 +175,22 @@ object Bridge {
         appContext?.let { SecureStore.delete(it, slot) }
     }
 
+    // OkHttp HTTP/2 engine (Net.kt): Rust logic, Kotlin bytes only.
+    @JvmStatic
+    fun httpRequest(
+        method: String,
+        url: String,
+        headersJson: String,
+        body: ByteArray?,
+        timeoutMs: Long,
+        cap: Long,
+    ): ByteArray? = Net.httpRequest(method, url, headersJson, body, timeoutMs, cap)
+
+    @JvmStatic
+    fun preconnect(hostsJson: String) {
+        Net.preconnect(hostsJson)
+    }
+
     // Implemented in Rust (bench/src/bridge.rs).
     @JvmStatic
     external fun nativePlayerState(

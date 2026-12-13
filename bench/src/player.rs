@@ -35,7 +35,7 @@ const FOCUS_DEBOUNCE: Duration = Duration::from_millis(80);
 const MAX_POSTERS: usize = 448;
 const MAX_LIBRARY_ITEMS: usize = 300;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Title {
     key: String,
     kind: String,
@@ -264,6 +264,19 @@ static SYNC_GENERATION: AtomicU64 = AtomicU64::new(1);
 static POSTER_INFLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static SYNC_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
 static FIRST_POSTER_MS: AtomicU64 = AtomicU64::new(0);
+static FIRST_ROW_MS: AtomicU64 = AtomicU64::new(0);
+static CATALOG_DONE_MS: AtomicU64 = AtomicU64::new(0);
+static SOURCE_FIRST_MS: AtomicU64 = AtomicU64::new(0);
+fn mark_timing(cell: &AtomicU64, label: &str) {
+    if cell.load(Ordering::SeqCst) == 0 {
+        if let Some(t0) = *SYNC_STARTED.lock().unwrap_or_else(|e| e.into_inner()) {
+            let ms = t0.elapsed().as_millis() as u64;
+            if cell.compare_exchange(0, ms, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                bridge::stage(&format!("{label}-ms-{ms}"));
+            }
+        }
+    }
+}
 fn inflight() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     POSTER_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -778,7 +791,7 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     ui.set_show_tmdb_prompt(
         s.tmdb_status == TmdbState::None && !s.prefs.tmdb_prompt_dismissed,
     );
-    ui.set_settings_cache_size(format!("{} • {} • أول بوستر {}ms", s.cache_label, images::stats_line(), FIRST_POSTER_MS.load(Ordering::SeqCst)).into());
+    ui.set_settings_cache_size(format!("{} • {} • أول صف {}ms • أول بوستر {}ms • كتالوجات {}ms • أول مصدر {}ms", s.cache_label, images::stats_line(), FIRST_ROW_MS.load(Ordering::SeqCst), FIRST_POSTER_MS.load(Ordering::SeqCst), CATALOG_DONE_MS.load(Ordering::SeqCst), SOURCE_FIRST_MS.load(Ordering::SeqCst)).into());
     ui.set_settings_frame_stats(frame_stats_line().into());
     ui.set_settings_sources_diag(s.sources_diag.clone().into());
     drop(s);
@@ -965,6 +978,91 @@ fn spawn_poster_loading(state: Shared, generation: u64) {
     }
 }
 
+// Persisted home snapshot: rows render instantly on cold start
+// (posters from disk cache), then streaming sync refreshes them.
+// Catalog metadata only — no addon URLs, tokens or source links.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct HomeSnapshot {
+    rows: Vec<(String, String, String, Vec<Title>)>,
+    library_titles: Vec<Title>,
+}
+fn snapshot_path(profile_index: u8) -> PathBuf {
+    artwork_dir()
+        .parent()
+        .map(|d| d.join(format!("home-snapshot-{profile_index}.json")))
+        .unwrap_or_else(|| PathBuf::from(format!("home-snapshot-{profile_index}.json")))
+}
+fn save_home_snapshot(state: &Shared) {
+    let (profile_index, snap) = {
+        let s = state.lock().unwrap();
+        let Some(profile) = &s.profile else { return };
+        let rows = s
+            .rows
+            .iter()
+            .map(|(id, label, kind, items)| {
+                let kind = match kind {
+                    RowKind::ContinueWatching => "continue",
+                    RowKind::Library => "library",
+                    RowKind::Catalog => "catalog",
+                };
+                (id.clone(), label.clone(), kind.to_string(), items.clone())
+            })
+            .collect();
+        (
+            profile.profile_index,
+            HomeSnapshot { rows, library_titles: s.library_titles.clone() },
+        )
+    };
+    if snap.rows.is_empty() {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(&snap) {
+        let path = snapshot_path(profile_index);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+fn load_home_snapshot(state: &Shared, profile_index: u8) -> bool {
+    let Ok(bytes) = std::fs::read(snapshot_path(profile_index)) else {
+        return false;
+    };
+    let Ok(snap) = serde_json::from_slice::<HomeSnapshot>(&bytes) else {
+        return false;
+    };
+    if snap.rows.is_empty() {
+        return false;
+    }
+    let mut s = state.lock().unwrap();
+    s.library_titles = snap.library_titles;
+    s.rows = snap
+        .rows
+        .into_iter()
+        .map(|(id, label, kind, items)| {
+            let kind = match kind.as_str() {
+                "continue" => RowKind::ContinueWatching,
+                "library" => RowKind::Library,
+                _ => RowKind::Catalog,
+            };
+            (id, label, kind, items)
+        })
+        .collect();
+    s.titles.clear();
+    let row_titles: Vec<Title> = s
+        .rows
+        .iter()
+        .flat_map(|(_, _, _, items)| items.iter().cloned())
+        .collect();
+    for t in row_titles {
+        s.titles.insert(t.key.clone(), t);
+    }
+    for t in s.library_titles.clone() {
+        s.titles.entry(t.key.clone()).or_insert(t);
+    }
+    true
+}
+
 fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>) {
     let mut s = state.lock().unwrap();
     let library_ids: Vec<String> =
@@ -1053,6 +1151,8 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
     let generation = SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     *SYNC_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     FIRST_POSTER_MS.store(0, Ordering::SeqCst);
+    FIRST_ROW_MS.store(0, Ordering::SeqCst);
+    CATALOG_DONE_MS.store(0, Ordering::SeqCst);
     std::thread::spawn(move || {
         if !ensure_fresh_session(&state) {
             let state2 = state.clone();
@@ -1091,73 +1191,50 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             SYNC_GENERATION.load(Ordering::SeqCst) != generation
         };
 
-        // Addons + library + progress in parallel (mawj launches
-        // concurrently; sequential pulls delayed first poster by
-        // the sum of all three round trips).
-        let (addons_res, library_res, progress_res) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| client.pull_addons(&session, effective));
-            let l = scope.spawn(|| client.pull_library(&session, idx));
-            let p = scope.spawn(|| client.pull_progress(&session, idx));
-            (
-                a.join().unwrap_or(Err(CoreError::Network)),
-                l.join().unwrap_or(Err(CoreError::Network)),
-                p.join().unwrap_or(Err(CoreError::Network)),
-            )
-        });
-        let addon_rows = match addons_res {
-            Ok(rows) => rows,
-            Err(e) => {
-                network_failed |= e == CoreError::Network;
-                session_invalid |= e == CoreError::SessionInvalid;
-                failures.push("الإضافات");
-                Vec::new()
-            }
-        };
-        match library_res {
-            Ok(library) => state.lock().unwrap().library = library,
-            Err(e) => {
-                network_failed |= e == CoreError::Network;
-                session_invalid |= e == CoreError::SessionInvalid;
-                failures.push("المكتبة");
-                state.lock().unwrap().library.clear();
-            }
+        // De-sequenced startup (speed overhaul): NOTHING join-alls.
+        // Addons -> each manifest -> its catalogs stream as events;
+        // library/progress publish whenever they land; a dead addon
+        // (20s timeout) delays only its own rows. Snapshot rows are
+        // already on screen from enter_profile.
+        enum SyncEvent {
+            Library(Result<Vec<LibraryItem>, CoreError>),
+            Progress(Result<Vec<ProgressRecord>, CoreError>),
+            AddonRows(Result<Vec<core::AddonRow>, CoreError>),
+            Manifest(Result<Addon, CoreError>),
+            CatalogsDone,
+            Row(usize, String, String, Vec<Title>),
+            CatalogFailed(bool),
         }
-        match progress_res {
-            Ok(progress) => state.lock().unwrap().progress = progress,
-            Err(e) => {
-                network_failed |= e == CoreError::Network;
-                session_invalid |= e == CoreError::SessionInvalid;
-                failures.push("تقدم المشاهدة");
-                state.lock().unwrap().progress.clear();
-            }
-        }
-        if stale(generation) {
-            return;
-        }
-        if session_invalid {
-            // One refresh-and-retry, else back to login (no retry loop
-            // against a dead session showing Empty forever).
-            if ensure_fresh_session(&state) && !stale(generation) {
-                // Session was refreshed or kept; if it is still the
-                // same token, treat as expired.
-                let same = client_and_session(&state)
-                    .map(|(_, s2)| s2.access_token.expose() == session.access_token.expose())
-                    .unwrap_or(true);
-                if !same {
-                    spawn_sync(state, weak);
-                    return;
-                }
-            }
-            let state2 = state.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade() {
-                    force_login(&ui, &state2, "انتهت الجلسة. سجّل الدخول مجددًا");
-                }
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<SyncEvent>();
+        // Preconnect account + image hosts while pulls run.
+        core::preconnect_urls(
+            [
+                state.lock().unwrap().config.as_ref().map(|c| c.base_url.clone()).unwrap_or_default(),
+                "https://image.tmdb.org".to_string(),
+            ]
+            .iter()
+            .map(|s| s.as_str()),
+        );
+        {
+            let tx = ev_tx.clone();
+            let client2 = NuvioClient::new(client.config.clone());
+            let session2 = session.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(SyncEvent::Library(client2.pull_library(&session2, idx)));
             });
-            return;
+            let tx = ev_tx.clone();
+            let client2 = NuvioClient::new(client.config.clone());
+            let session2 = session.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(SyncEvent::Progress(client2.pull_progress(&session2, idx)));
+            });
+            let tx = ev_tx.clone();
+            let session2 = session.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(SyncEvent::AddonRows(client.pull_addons(&session2, effective)));
+            });
         }
-        // Watched + provider presence: status-only counts, fetched
-        // in background; they must never delay catalogs/posters.
+        // Watched + provider presence: status-only, background.
         {
             let state_bg = state.clone();
             let client_bg = NuvioClient::new(
@@ -1183,130 +1260,65 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 }
             });
         }
-
-        // Manifests for enabled addons, all in parallel, order
-        // preserved (configured URLs stay secret).
-        let enabled: Vec<_> = addon_rows.iter().filter(|r| r.enabled).take(48).collect();
-        let manifest_results: Vec<_> = std::thread::scope(|scope| {
-            let handles: Vec<_> = enabled
-                .iter()
-                .map(|row| scope.spawn(move || core::fetch_addon(row)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or(Err(CoreError::Network)))
-                .collect()
-        });
-        let mut addons: Vec<Addon> = Vec::new();
-        let mut manifest_failed = false;
-        for result in manifest_results {
-            match result {
-                Ok(addon) => addons.push(addon),
-                Err(e) => {
-                    network_failed |= e == CoreError::Network;
-                    manifest_failed = true;
-                }
-            }
-        }
-        if manifest_failed {
-            failures.push("بيانات بعض الإضافات");
-        }
-        state.lock().unwrap().addons = addons.clone();
-
-        // Catalog first pages, bounded parallelism (6 workers).
-        let library_ids: Vec<String> = state
-            .lock()
-            .unwrap()
-            .library
-            .iter()
-            .map(|i| i.content_id.clone())
-            .collect();
-        let mut jobs: Vec<(usize, usize)> = Vec::new(); // (addon, catalog)
-        for (ai, addon) in addons.iter().enumerate() {
-            for (ci, decl) in addon.manifest.catalogs.iter().enumerate() {
-                if decl.browsable() {
-                    jobs.push((ai, ci));
-                }
-            }
-        }
-        // Only MAX_ROWS rows are kept; cap fetched catalogs so sync
-        // stays bounded with many addons.
-        jobs.truncate(48);
-        let job_count = jobs.len();
-        let catalog_failures = Arc::new(AtomicU64::new(0));
-        let catalog_network = Arc::new(AtomicU64::new(0));
-        let next = Arc::new(AtomicU64::new(0));
-        let jobs = Arc::new(jobs);
-        let addons = Arc::new(addons);
-        let library_ids = Arc::new(library_ids);
-        // Streaming: each catalog row publishes + starts its
-        // posters the moment it arrives (mawj Channel.UNLIMITED
-        // pattern); a slow catalog never blocks the others.
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, String, String, Vec<Title>)>();
-        for _ in 0..16.min(job_count.max(1)) {
-            let next = next.clone();
-            let jobs = jobs.clone();
-            let addons = addons.clone();
-            let library_ids = library_ids.clone();
-            let catalog_failures = catalog_failures.clone();
-            let catalog_network = catalog_network.clone();
-            let tx = tx.clone();
+        // Catalog worker pool fed per-manifest as they arrive.
+        let (job_tx_raw, job_rx) =
+            std::sync::mpsc::channel::<(usize, Addon, core::CatalogDecl)>();
+        let mut job_tx = Some(job_tx_raw);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        for _ in 0..16 {
+            let job_rx = job_rx.clone();
+            let ev_tx = ev_tx.clone();
+            let state_w = state.clone();
             std::thread::spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::SeqCst) as usize;
-                if i >= jobs.len() {
-                    break;
-                }
-                let (ai, ci) = jobs[i];
-                let addon = &addons[ai];
-                let decl = &addon.manifest.catalogs[ci];
-                match core::fetch_catalog(addon, decl, 0, None) {
+                let job = {
+                    let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    rx.recv()
+                };
+                let Ok((order, addon, decl)) = job else { break };
+                match core::fetch_catalog(&addon, &decl, 0, None) {
                     Ok(items) => {
+                        let library_ids: Vec<String> = state_w
+                            .lock()
+                            .unwrap()
+                            .library
+                            .iter()
+                            .map(|i| i.content_id.clone())
+                            .collect();
                         let titles: Vec<Title> = items
                             .iter()
                             .map(|p| Title::from_preview(p, &library_ids))
                             .collect();
-                        let _ = tx.send((
-                            i,
+                        let _ = ev_tx.send(SyncEvent::Row(
+                            order,
                             format!("{}/{}/{}", addon.manifest.id, decl.kind, decl.id),
                             decl.arabic_label(),
                             titles,
                         ));
                     }
                     Err(e) => {
-                        catalog_failures.fetch_add(1, Ordering::SeqCst);
-                        if e == CoreError::Network {
-                            catalog_network.fetch_add(1, Ordering::SeqCst);
-                        }
+                        let _ = ev_tx.send(SyncEvent::CatalogFailed(e == CoreError::Network));
                     }
                 }
             });
         }
-        drop(tx);
-        // Publish continue/library rows immediately, before any
-        // catalog returns.
-        compose_rows(&state, Vec::new());
-        {
-            let state2 = state.clone();
-            let weak2 = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak2.upgrade() {
-                    refresh_home_models(&ui, &state2);
-                }
-            });
-        }
-        spawn_poster_loading(state.clone(), generation);
         let mut catalog_rows: Vec<(usize, String, String, Vec<Title>)> = Vec::new();
-        for row in rx {
-            if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            catalog_rows.push(row);
-            catalog_rows.sort_by_key(|(i, _, _, _)| *i);
-            let snapshot: Vec<(String, String, Vec<Title>)> = catalog_rows
-                .iter()
-                .map(|(_, id, label, titles)| (id.clone(), label.clone(), titles.clone()))
+        let mut addons: Vec<Addon> = Vec::new();
+        let mut pending = 3usize; // library + progress + addon rows
+        let mut manifests_pending = 0usize;
+        let mut catalogs_pending = 0usize;
+        let mut catalog_order = 0usize;
+        let mut manifest_failed = false;
+        let mut catalog_failed = false;
+        let publish = |state: &Shared, weak: &slint::Weak<PlayerWindow>,
+                       catalog_rows: &Vec<(usize, String, String, Vec<Title>)>| {
+            let mut sorted = catalog_rows.clone();
+            sorted.sort_by_key(|(i, _, _, _)| *i);
+            let snapshot: Vec<(String, String, Vec<Title>)> = sorted
+                .into_iter()
+                .map(|(_, id, label, titles)| (id, label, titles))
                 .collect();
-            compose_rows(&state, snapshot);
+            compose_rows(state, snapshot);
+            mark_timing(&FIRST_ROW_MS, "first-row");
             let state2 = state.clone();
             let weak2 = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -1315,21 +1327,136 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
                 }
             });
             spawn_poster_loading(state.clone(), generation);
-        }
-        if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
-            return;
-        }
-        if catalog_failures.load(Ordering::SeqCst) > 0 {
-            failures.push("بعض الكتالوجات");
-            if catalog_network.load(Ordering::SeqCst) > 0 {
-                network_failed = true;
+        };
+        while pending > 0 || manifests_pending > 0 || catalogs_pending > 0 {
+            let Ok(event) = ev_rx.recv() else { break };
+            if stale(generation) {
+                return;
+            }
+            match event {
+                SyncEvent::Library(res) => {
+                    pending -= 1;
+                    match res {
+                        Ok(library) => state.lock().unwrap().library = library,
+                        Err(e) => {
+                            network_failed |= e == CoreError::Network;
+                            session_invalid |= e == CoreError::SessionInvalid;
+                            failures.push("المكتبة");
+                        }
+                    }
+                    publish(&state, &weak, &catalog_rows);
+                }
+                SyncEvent::Progress(res) => {
+                    pending -= 1;
+                    match res {
+                        Ok(progress) => state.lock().unwrap().progress = progress,
+                        Err(e) => {
+                            network_failed |= e == CoreError::Network;
+                            session_invalid |= e == CoreError::SessionInvalid;
+                            failures.push("تقدم المشاهدة");
+                        }
+                    }
+                    publish(&state, &weak, &catalog_rows);
+                }
+                SyncEvent::AddonRows(res) => {
+                    pending -= 1;
+                    match res {
+                        Ok(rows) => {
+                            let enabled: Vec<_> =
+                                rows.into_iter().filter(|r| r.enabled).take(48).collect();
+                            core::preconnect_urls(
+                                enabled.iter().map(|r| r.manifest_url.expose()),
+                            );
+                            manifests_pending = enabled.len();
+                            if manifests_pending == 0 {
+                                job_tx = None;
+                            }
+                            for row in enabled {
+                                let tx = ev_tx.clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(SyncEvent::Manifest(core::fetch_addon(&row)));
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            network_failed |= e == CoreError::Network;
+                            session_invalid |= e == CoreError::SessionInvalid;
+                            failures.push("الإضافات");
+                        }
+                    }
+                }
+                SyncEvent::Manifest(res) => {
+                    manifests_pending -= 1;
+                    match res {
+                        Ok(addon) => {
+                            addons.push(addon.clone());
+                            state.lock().unwrap().addons = addons.clone();
+                            for decl in addon.manifest.catalogs.iter().filter(|d| d.browsable()) {
+                                if catalog_order >= 48 {
+                                    break;
+                                }
+                                catalogs_pending += 1;
+                                if let Some(tx) = &job_tx {
+                                    let _ = tx.send((catalog_order, addon.clone(), decl.clone()));
+                                }
+                                catalog_order += 1;
+                            }
+                        }
+                        Err(e) => {
+                            network_failed |= e == CoreError::Network;
+                            manifest_failed = true;
+                        }
+                    }
+                    if manifests_pending == 0 {
+                        job_tx = None; // close catalog pool
+                    }
+                }
+                SyncEvent::CatalogsDone => {}
+                SyncEvent::Row(order, id, label, titles) => {
+                    catalogs_pending -= 1;
+                    catalog_rows.push((order, id, label, titles));
+                    publish(&state, &weak, &catalog_rows);
+                }
+                SyncEvent::CatalogFailed(is_network) => {
+                    catalogs_pending -= 1;
+                    catalog_failed = true;
+                    network_failed |= is_network;
+                }
             }
         }
+        if stale(generation) {
+            return;
+        }
+        if session_invalid && catalog_rows.is_empty() {
+            if ensure_fresh_session(&state) && !stale(generation) {
+                let same = client_and_session(&state)
+                    .map(|(_, s2)| s2.access_token.expose() == session.access_token.expose())
+                    .unwrap_or(true);
+                if !same {
+                    spawn_sync(state, weak);
+                    return;
+                }
+            }
+            let state2 = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    force_login(&ui, &state2, "انتهت الجلسة. سجّل الدخول مجددًا");
+                }
+            });
+            return;
+        }
+        if manifest_failed {
+            failures.push("بيانات بعض الإضافات");
+        }
+        if catalog_failed {
+            failures.push("بعض الكتالوجات");
+        }
+        mark_timing(&CATALOG_DONE_MS, "catalogs-done");
+        catalog_rows.sort_by_key(|(i, _, _, _)| *i);
         let catalog_rows: Vec<(String, String, Vec<Title>)> = catalog_rows
             .into_iter()
             .map(|(_, id, label, titles)| (id, label, titles))
             .collect();
-
         {
             let mut s = state.lock().unwrap();
             s.offline = network_failed;
@@ -1344,6 +1471,7 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
             };
         }
         compose_rows(&state, catalog_rows);
+        save_home_snapshot(&state);
         bridge::stage("player-sync-done");
         let state2 = state.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -1457,8 +1585,10 @@ fn enter_profile(ui: &PlayerWindow, state: &Shared, profile: Profile) {
         s.profile = Some(profile.clone());
         s.prefs.profile_index = Some(profile.profile_index);
     }
-    SYNC_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let generation = SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     clear_content_ui(ui);
+    // Instant home from persisted snapshot; sync refreshes streaming.
+    let snapshot_loaded = load_home_snapshot(state, profile.profile_index);
     // Prefs save off the UI thread (Keystore JNI).
     {
         let state = state.clone();
@@ -1466,9 +1596,13 @@ fn enter_profile(ui: &PlayerWindow, state: &Shared, profile: Profile) {
     }
     ui.set_pin_visible(false);
     ui.set_pin_busy(false);
-    ui.set_home_state(LoadState::Loading);
-    ui.set_library_state(LoadState::Loading);
+    ui.set_home_state(if snapshot_loaded { LoadState::Ready } else { LoadState::Loading });
+    ui.set_library_state(if snapshot_loaded { LoadState::Ready } else { LoadState::Loading });
     set_screen(ui, state, Screen::Home);
+    if snapshot_loaded {
+        refresh_home_models(ui, state);
+        spawn_poster_loading(state.clone(), generation);
+    }
     refresh_settings(ui, state);
     spawn_sync(state.clone(), ui.as_weak());
 }
@@ -1725,6 +1859,23 @@ fn source_label(src: &StreamSource) -> String {
     parts.join(" • ")
 }
 
+/// Stable source identity: hash of addon + url/info-hash + title,
+/// unchanged when streaming addons reorder rows. Row index was
+/// volatile: a tap during loading could play a different source.
+fn stable_source_id(src: &StreamSource) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    src.addon_name.hash(&mut h);
+    match (&src.url, &src.info_hash) {
+        (Some(u), _) => u.expose().hash(&mut h),
+        (None, Some(ih)) => ih.hash(&mut h),
+        (None, None) => src.title.hash(&mut h),
+    }
+    src.filename.hash(&mut h);
+    format!("src-{:016x}", h.finish())
+}
+
 fn publish_sources(ui: &PlayerWindow, state: &Shared, done: bool, pending: usize) {
     let (items, debrid, cloud, diag) = {
         let s = state.lock().unwrap();
@@ -1733,9 +1884,8 @@ fn publish_sources(ui: &PlayerWindow, state: &Shared, done: bool, pending: usize
         let items: Vec<SourceItem> = s
             .sources
             .iter()
-            .enumerate()
-            .map(|(i, src)| SourceItem {
-                id: i.to_string().into(),
+            .map(|src| SourceItem {
+                id: stable_source_id(src).into(),
                 label: source_label(src).into(),
                 detail: format!(
                     "الدقة: {}\nالصورة: {}{}\nالصوت: {}\nالحجم: {}",
@@ -1785,6 +1935,7 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
         s.sources.clear();
         s.sources_for = item_id.clone();
         s.sources_diag.clear();
+        SOURCE_FIRST_MS.store(0, Ordering::SeqCst);
         s.sources_generation
     };
     std::thread::spawn(move || {
@@ -1798,6 +1949,9 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
         let started = Instant::now();
         core::fetch_streams_streaming(&addons, &kind, &item_id, |diag, sources| {
             arrived += 1;
+            if !sources.is_empty() && SOURCE_FIRST_MS.load(Ordering::SeqCst) == 0 {
+                SOURCE_FIRST_MS.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+            }
             diag_lines.push(match &diag.error {
                 Some(e) => format!("{}: {e} ({}ms)", diag.addon_name, diag.ms),
                 None => format!("{}: {} مصدر ({}ms)", diag.addon_name, diag.count, diag.ms),
@@ -1861,11 +2015,15 @@ fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, i
 /// sidecar data, never blocking start or reloading media.
 /// Fallbacks (next ranked debrid/cloud sources) ride along so a
 /// dead link auto-switches at the same position.
-fn play_source(state: &Shared, index: Option<usize>) {
+fn play_source(state: &Shared, source_id: Option<&str>) {
     let (source, fallbacks, kind, item_id, title_name, resume_secs) = {
         let s = state.lock().unwrap();
-        let picked = match index {
-            Some(i) => s.sources.get(i).cloned(),
+        let picked = match source_id {
+            Some(id) => s
+                .sources
+                .iter()
+                .find(|x| stable_source_id(x) == id)
+                .cloned(),
             None => s
                 .sources
                 .iter()
@@ -1938,7 +2096,7 @@ fn play_source(state: &Shared, index: Option<usize>) {
             .collect(),
     )
     .to_string();
-    bridge::set_intro_segment(None);
+    bridge::clear_sidecar();
     bridge::play_stream(
         url.expose(),
         &title_name,
@@ -2367,14 +2525,34 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
     let state = state.clone();
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        images::evict_to_budget(&artwork_dir());
-        state.lock().unwrap().cache_label = cache_size_label();
-        let config: Option<ServerConfig> = Some(load_slot_json("server").unwrap_or_else(ServerConfig::default_config));
-        let session: Option<Session> = load_slot_json("session");
-        let prefs: Prefs = load_slot_json("prefs").unwrap_or_default();
-        let tmdb_key = bridge::secure_store_get("tmdb")
-            .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
-            .filter(|k| !k.is_empty());
+        // Cache scan/evict in background: it used to block session
+        // restore (and therefore first row) on a full directory walk.
+        {
+            let state_bg = state.clone();
+            std::thread::spawn(move || {
+                images::evict_to_budget(&artwork_dir());
+                state_bg.lock().unwrap().cache_label = cache_size_label();
+            });
+        }
+        // Secure-store slots in parallel (Keystore JNI each).
+        let (config, session, prefs, tmdb_key) = std::thread::scope(|scope| {
+            let c = scope.spawn(|| {
+                Some(load_slot_json("server").unwrap_or_else(ServerConfig::default_config))
+            });
+            let se = scope.spawn(|| load_slot_json::<Session>("session"));
+            let pr = scope.spawn(|| load_slot_json::<Prefs>("prefs").unwrap_or_default());
+            let tk = scope.spawn(|| {
+                bridge::secure_store_get("tmdb")
+                    .map(|b| Secret::new(String::from_utf8_lossy(&b).to_string()))
+                    .filter(|k| !k.is_empty())
+            });
+            (
+                c.join().unwrap_or_else(|_| Some(ServerConfig::default_config())),
+                se.join().unwrap_or(None),
+                pr.join().unwrap_or_default(),
+                tk.join().unwrap_or(None),
+            )
+        });
         {
             let mut s = state.lock().unwrap();
             s.config = config.clone();
@@ -2428,22 +2606,8 @@ fn restore_session(ui: &PlayerWindow, state: &Shared) {
             });
             return;
         }
-        // Validate once; network failure keeps the stored session.
-        if let Some((client, session)) = client_and_session(&state) {
-            match client.validate_session(&session) {
-                Ok(()) => {}
-                Err(CoreError::SessionInvalid) => {
-                    let state2 = state.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak.upgrade() {
-                            force_login(&ui, &state2, "انتهت الجلسة. سجّل الدخول مجددًا");
-                        }
-                    });
-                    return;
-                }
-                Err(_) => {}
-            }
-        }
+        // No separate validate RTT: ensure_fresh_session above plus
+        // pull_profiles in after_login surface a dead session.
         after_login(state, weak);
     });
 }
@@ -3172,9 +3336,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
     {
         let state = state.clone();
         ui.on_source_selected(move |id| {
-            if let Ok(i) = id.parse::<usize>() {
-                play_source(&state, Some(i));
-            }
+            play_source(&state, Some(id.as_str()));
         });
     }
     {
@@ -3395,6 +3557,30 @@ mod smoothness_tests {
     fn wide_storage_key_is_separate_from_portrait() {
         assert_eq!(poster_storage_key("movie/tt1", false), "movie/tt1");
         assert_eq!(poster_storage_key("movie/tt1", true), "movie/tt1#wide");
+    }
+
+    #[test]
+    fn stable_source_id_survives_reorder() {
+        let mk = |addon: &str, url: &str| StreamSource {
+            addon_name: addon.into(),
+            name: String::new(),
+            title: "t".into(),
+            url: Some(Secret::new(url.to_string())),
+            info_hash: None,
+            class: SourceClass::Debrid,
+            quality: "2160p".into(),
+            score: 0,
+            size_bytes: None,
+            seeders: None,
+            codec: String::new(),
+            audio: String::new(),
+            filename: "f.mkv".into(),
+            headers: Vec::new(),
+        };
+        let a = mk("Comet", "https://example.invalid/a");
+        let b = mk("Comet", "https://example.invalid/b");
+        assert_eq!(stable_source_id(&a), stable_source_id(&a.clone()));
+        assert_ne!(stable_source_id(&a), stable_source_id(&b));
     }
 
     #[test]

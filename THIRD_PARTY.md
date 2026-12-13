@@ -8,7 +8,8 @@
 | AndroidX AppCompat `androidx.appcompat:appcompat:1.8.0` | Required superclass of GameActivity (its POM declares no dependencies); also provides FileProvider + activity-result APIs | Apache-2.0 |
 | IBM Plex Sans Arabic (bundled font) | Arabic UI/subtitle font | SIL Open Font License 1.1 (see `bench/assets/IBMPlexSansArabic-OFL.txt`) |
 | jni crate 0.21 | Rust↔Kotlin bridge | MIT OR Apache-2.0 |
-| ureq 3 (+ rustls, webpki-roots) | Rust HTTP/TLS client (Nuvio/addons/TMDB/artwork) | MIT OR Apache-2.0 (webpki-roots: MPL-2.0 CA bundle, unmodified) |
+| ureq 3 (+ rustls, webpki-roots) | Rust HTTP/TLS fallback client (host tests; Android uses OkHttp) | MIT OR Apache-2.0 (webpki-roots: MPL-2.0 CA bundle, unmodified) |
+| OkHttp 4.12.0 (+ Okio, Kotlin stdlib) | HTTP/2 network engine via thin Net.kt shim (catalog/posters/sources) | Apache-2.0 |
 | serde + serde_json 1 | JSON for sync/catalog/session | MIT OR Apache-2.0 |
 | zune-jpeg 0.5, png 0.18, image-webp 0.2 | Poster/backdrop/logo decode off UI thread | MIT OR Apache-2.0 |
 | sha2 0.10 | Artwork disk-cache keys | MIT OR Apache-2.0 |
@@ -61,5 +62,12 @@ Phase 1 additions are equally narrow: ureq is blocking (worker
 threads, no async runtime), image decoding is JPEG/PNG only (Slint
 decoders stay off; WebP is a placeholder until real rows need it),
 and secret storage is manual AES-GCM + Android Keystore — no
-deprecated androidx.security, no OkHttp/Coil/Glide, no new AndroidX.
+deprecated androidx.security, no Coil/Glide, no new AndroidX.
 Deliberately excluded: logging frameworks, analytics, any WebView.
+
+Speed overhaul (owner: TV app fetched ~50x faster): OkHttp earned
+its place by measurement — 64 w342 posters: HTTP/2 multiplexed
+2.2s vs HTTP/1.1 pooled 4.0s vs new-connection 5.9s vs sequential
+9.8s (live TMDB CDN, 2026-12-13). It is a thin byte-moving shim
+(Net.kt); every decision stays in Rust, configured-addon URLs are
+never logged or disk-cached, and ureq remains the host-test fallback.

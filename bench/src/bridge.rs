@@ -30,17 +30,97 @@ static STATUS: Mutex<String> = Mutex::new(String::new());
 static MODE: Mutex<String> = Mutex::new(String::new());
 static INTRO: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
+// ---- Cross-process sidecar store ----
+// UI runs in :player, playback UI in :bench: Rust statics do NOT
+// cross that boundary, so subtitle/intro fetched in :player never
+// reached the player. Shared files in filesDir (atomic tmp+rename)
+// are the IPC; the bench side polls mtimes at its 10 Hz refresh.
+static SHARED_SUB_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+static SHARED_INTRO_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+
+fn shared_write(name: &str, contents: &str) {
+    let Some(dir) = files_dir_path() else { return };
+    let tmp = dir.join(format!("{name}.tmp"));
+    if std::fs::write(&tmp, contents).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(name));
+    }
+}
+
+fn shared_remove(name: &str) {
+    if let Some(dir) = files_dir_path() {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+fn shared_mtime(name: &str) -> Option<std::time::SystemTime> {
+    files_dir_path()
+        .and_then(|d| std::fs::metadata(d.join(name)).ok())
+        .and_then(|m| m.modified().ok())
+}
+
+/// Pull subtitle/intro written by the other process, if newer.
+fn refresh_shared() {
+    let sub_mtime = shared_mtime("sidecar-subtitle.txt");
+    if sub_mtime != *SHARED_SUB_MTIME.lock().unwrap() {
+        *SHARED_SUB_MTIME.lock().unwrap() = sub_mtime;
+        match files_dir_path().and_then(|d| std::fs::read_to_string(d.join("sidecar-subtitle.txt")).ok()) {
+            Some(raw) => {
+                let (name, text) = raw.split_once('\n').unwrap_or(("subtitle", &raw));
+                *SUBTITLE_NAME.lock().unwrap() = name.to_string();
+                *CUES.lock().unwrap() = srt::parse_srt(text);
+            }
+            None => {
+                *CUES.lock().unwrap() = Vec::new();
+                *SUBTITLE_NAME.lock().unwrap() = String::new();
+            }
+        }
+    }
+    let intro_mtime = shared_mtime("sidecar-intro.txt");
+    if intro_mtime != *SHARED_INTRO_MTIME.lock().unwrap() {
+        *SHARED_INTRO_MTIME.lock().unwrap() = intro_mtime;
+        let seg = files_dir_path()
+            .and_then(|d| std::fs::read_to_string(d.join("sidecar-intro.txt")).ok())
+            .and_then(|raw| {
+                let mut it = raw.split_whitespace();
+                match (it.next()?.parse::<f64>(), it.next()?.parse::<f64>()) {
+                    (Ok(a), Ok(b)) if b > a => Some((a, b)),
+                    _ => None,
+                }
+            });
+        *INTRO.lock().unwrap() = seg;
+    }
+}
+
+/// Clear sidecar state for a new title (both processes).
+pub fn clear_sidecar() {
+    *CUES.lock().unwrap() = Vec::new();
+    *SUBTITLE_NAME.lock().unwrap() = String::new();
+    *INTRO.lock().unwrap() = None;
+    shared_remove("sidecar-subtitle.txt");
+    shared_remove("sidecar-intro.txt");
+    *SHARED_SUB_MTIME.lock().unwrap() = None;
+    *SHARED_INTRO_MTIME.lock().unwrap() = None;
+}
+
 /// Sidecar subtitle delivery (mawj method): text arrives parallel
 /// to playback, never blocks start, never reloads media.
 pub fn set_subtitle_text(text: &str, name: &str) {
     let cues = srt::parse_srt(text);
     *SUBTITLE_NAME.lock().unwrap() = name.to_string();
     *CUES.lock().unwrap() = cues;
+    shared_write("sidecar-subtitle.txt", &format!("{name}\n{text}"));
+    *SHARED_SUB_MTIME.lock().unwrap() = shared_mtime("sidecar-subtitle.txt");
 }
 pub fn set_intro_segment(seg: Option<(f64, f64)>) {
     *INTRO.lock().unwrap() = seg;
+    match seg {
+        Some((a, b)) => shared_write("sidecar-intro.txt", &format!("{a} {b}")),
+        None => shared_remove("sidecar-intro.txt"),
+    }
+    *SHARED_INTRO_MTIME.lock().unwrap() = shared_mtime("sidecar-intro.txt");
 }
 pub fn intro_segment() -> Option<(f64, f64)> {
+    refresh_shared();
     *INTRO.lock().unwrap()
 }
 
@@ -85,6 +165,7 @@ pub fn set_status(text: String) {
 }
 
 pub fn subtitle_at(position_s: f64) -> String {
+    refresh_shared();
     let cues = CUES.lock().unwrap();
     srt::cue_at(&cues, (position_s * 1000.0) as u64)
         .map(|c| c.text.clone())
@@ -92,10 +173,12 @@ pub fn subtitle_at(position_s: f64) -> String {
 }
 
 pub fn subtitle_name() -> String {
+    refresh_shared();
     SUBTITLE_NAME.lock().unwrap().clone()
 }
 
 pub fn cue_count() -> usize {
+    refresh_shared();
     CUES.lock().unwrap().len()
 }
 
@@ -468,6 +551,75 @@ mod android {
         }
     }
 
+    /// OkHttp HTTP/2 engine (Net.kt). Envelope:
+    /// [status:2 BE][retry-after:4 BE][body]; None = transport fail.
+    /// URL/headers may carry secrets: passed to Kotlin only.
+    pub fn http_request(
+        method: &str,
+        url: &str,
+        headers_json: &str,
+        body: Option<&[u8]>,
+        timeout_ms: i64,
+        cap: i64,
+    ) -> Option<Vec<u8>> {
+        let vm = VM.get()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let class = bridge_class(&mut env)?;
+        let m = env.new_string(method).ok()?;
+        let u = env.new_string(url).ok()?;
+        let h = env.new_string(headers_json).ok()?;
+        let body_obj = match body {
+            Some(bytes) => {
+                let array = env.new_byte_array(bytes.len() as i32).ok()?;
+                let signed: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
+                env.set_byte_array_region(&array, 0, &signed).ok()?;
+                JObject::from(array)
+            }
+            None => JObject::null(),
+        };
+        let value = env
+            .call_static_method(
+                &class,
+                "httpRequest",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[BJJ)[B",
+                &[
+                    JValue::Object(&m),
+                    JValue::Object(&u),
+                    JValue::Object(&h),
+                    JValue::Object(&body_obj),
+                    JValue::Long(timeout_ms),
+                    JValue::Long(cap),
+                ],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if value.is_null() {
+            clear_pending(&mut env);
+            return None;
+        }
+        let array = JByteArray::from(value);
+        let len = env.get_array_length(&array).ok()?;
+        let mut buf = vec![0i8; len as usize];
+        env.get_byte_array_region(&array, 0, &mut buf).ok()?;
+        Some(buf.into_iter().map(|b| b as u8).collect())
+    }
+
+    pub fn preconnect(hosts_json: &str) {
+        let Some(vm) = VM.get() else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let Some(class) = bridge_class(&mut env) else { return };
+        if let Ok(obj) = env.new_string(hosts_json) {
+            let _ = env.call_static_method(
+                &class,
+                "preconnect",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&obj)],
+            );
+            clear_pending(&mut env);
+        }
+    }
+
     // ---- Kotlin -> Rust (Bridge.native*) ----
 
     #[no_mangle]
@@ -500,10 +652,8 @@ mod android {
     ) {
         let text: String = env.get_string(&text).map(Into::into).unwrap_or_default();
         let name: String = env.get_string(&name).map(Into::into).unwrap_or_default();
-        let cues = srt::parse_srt(&text);
-        let count = cues.len();
-        *CUES.lock().unwrap() = cues;
-        *SUBTITLE_NAME.lock().unwrap() = name;
+        super::set_subtitle_text(&text, &name);
+        let count = super::cue_count();
         set_status(format!("ترجمة محملة: {count} سطر"));
     }
 
@@ -543,6 +693,7 @@ pub use android::{
     cache_dir_path, cycle_audio, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
     init, open_bench, open_diagnostics, play_stream, pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
+    http_request, preconnect,
     set_files_dir, set_secure_window, show_text_entry, stage, toggle_play, version_name,
 };
 
@@ -606,3 +757,16 @@ pub fn secure_store_put(_slot: &str, _bytes: &[u8]) -> bool {
 }
 #[cfg(not(target_os = "android"))]
 pub fn secure_store_delete(_slot: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn http_request(
+    _method: &str,
+    _url: &str,
+    _headers_json: &str,
+    _body: Option<&[u8]>,
+    _timeout_ms: i64,
+    _cap: i64,
+) -> Option<Vec<u8>> {
+    None
+}
+#[cfg(not(target_os = "android"))]
+pub fn preconnect(_hosts_json: &str) {}

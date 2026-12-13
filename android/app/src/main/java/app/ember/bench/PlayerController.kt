@@ -80,10 +80,15 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
 
     private var mpv: MPVLib? = null
     private var surface: Surface? = null
+    // True only after attachSurface + vo set on main thread. loadfile
+    // is gated on this: loading before attach burned retry/fallback
+    // attempts and could start paused (surface race).
+    @Volatile private var surfaceAttached: Boolean = false
+    @Volatile private var pendingPlay: Boolean = false
+    @Volatile private var wantPlaying: Boolean = true
     private var loadedPath: String? = null
     private var videoFd: ParcelFileDescriptor? = null
     private var resumePositionSeconds: Double = 0.0
-    private var wasPlayingBeforeSurfaceLoss: Boolean = false
     private var exitSummary: String = ""
     private var surfaceWidth: Int = 0
     private var surfaceHeight: Int = 0
@@ -121,21 +126,14 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
                 }
                 player.setPropertyString("force-window", "yes")
                 player.setPropertyString("vo", "mediacodec_embed")
+                surfaceAttached = true
                 Breadcrumbs.mark("mpv-attach-done")
-                val path = loadedPath
-                if (path != null) {
-                    // Surface regained (rotation/background): reopen at saved spot.
-                    player.command(arrayOf("loadfile", path))
-                    if (resumePositionSeconds > 0.5) {
-                        player.command(
-                            arrayOf(
-                                "seek",
-                                String.format(Locale.US, "%.3f", resumePositionSeconds),
-                                "absolute",
-                            ),
-                        )
-                    }
-                    player.setPropertyBoolean("pause", !wasPlayingBeforeSurfaceLoss)
+                if (pendingPlay || loadedPath != null) {
+                    // First play queued before attach, or surface
+                    // regained: (re)open at saved spot, playing state
+                    // preserved (queued first play wants playing).
+                    pendingPlay = false
+                    startLoad(player)
                 }
                 startPolling()
             }
@@ -144,13 +142,18 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
 
     fun onSurfaceDestroyed() {
         polling = false
+        surfaceAttached = false
         val player = mpv
         if (player == null) {
             surface = null
             return
         }
-        resumePositionSeconds = player.getPropertyDouble("time-pos") ?: resumePositionSeconds
-        wasPlayingBeforeSurfaceLoss = player.getPropertyBoolean("pause") == false
+        // Only a real playing file updates resume/wantPlaying: a
+        // queued first play must keep its startSecs + wantPlaying.
+        val pos = player.getPropertyDouble("time-pos") ?: 0.0
+        val dur = player.getPropertyDouble("duration") ?: 0.0
+        if (dur > 0 && pos > 0.5) resumePositionSeconds = pos
+        if (dur > 0) wantPlaying = player.getPropertyBoolean("pause") == false
         // Stop the VO before detaching so libmpv is done with the surface.
         player.setPropertyString("vo", "null")
         player.setPropertyString("force-window", "no")
@@ -231,6 +234,26 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         return player
     }
 
+    /** Single loadfile gate: only called with surface attached.
+     *  start position is set before loadfile (no seek race), pause
+     *  state applied after. Headers re-applied so a queued/recovered
+     *  load never inherits a previous source's headers. */
+    private fun startLoad(player: MPVLib) {
+        val path = loadedPath ?: return
+        applyHeaders(player, currentHeaders)
+        val start = if (resumePositionSeconds > 1.0) resumePositionSeconds else 0.0
+        player.setPropertyDouble("start", start)
+        Breadcrumbs.mark(
+            "stream-load host=" + runCatching { java.net.URI(path).host }.getOrNull(),
+        )
+        player.command(arrayOf("loadfile", path))
+        player.setPropertyBoolean("pause", !wantPlaying)
+        Bridge.nativeStatus(
+            if (start > 1.0) "استئناف من ${fmtTime(start)} — $streamTitle"
+            else "يُشغَّل: $streamTitle",
+        )
+    }
+
     /** Load a SAF-picked video via its file descriptor (no copy).
      * mpv create/init runs on a background thread, never main. */
     fun loadVideo(context: Context, pfd: ParcelFileDescriptor, displayName: String) {
@@ -251,13 +274,17 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         val path = "fd://${pfd.fd}"
         loadedPath = path
         resumePositionSeconds = 0.0
-        if (surface == null) {
+        streamTitle = displayName
+        currentHeaders = emptyMap()
+        fallbacks = emptyList()
+        retriesLeft = 0
+        wantPlaying = true
+        if (!surfaceAttached) {
+            pendingPlay = true
             Bridge.nativeStatus("بانتظار سطح الفيديو…")
             return
         }
-        player.command(arrayOf("loadfile", path))
-        player.setPropertyBoolean("pause", false)
-        Bridge.nativeStatus("يُشغَّل: $displayName")
+        startLoad(player)
     }
 
     /** Phase 2 stream playback (mawj method): direct URL with
@@ -281,19 +308,13 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             streamTitle = title
             retriesLeft = 1
             resumePositionSeconds = startSecs
-            applyHeaders(player, headers)
-            if (surface == null) {
+            wantPlaying = true
+            if (!surfaceAttached) {
+                // Queue, do not loadfile: attach will startLoad once.
+                pendingPlay = true
                 Bridge.nativeStatus("بانتظار سطح الفيديو…")
             } else {
-                player.setPropertyDouble("start", if (startSecs > 1.0) startSecs else 0.0)
-                Breadcrumbs.mark("stream-load host=" + runCatching { java.net.URI(url).host }.getOrNull())
-                player.command(arrayOf("loadfile", url))
-                if (startSecs > 1.0) {
-                    Bridge.nativeStatus("استئناف من ${fmtTime(startSecs)} — $title")
-                } else {
-                    Bridge.nativeStatus("يُشغَّل: $title")
-                }
-                player.setPropertyBoolean("pause", false)
+                startLoad(player)
             }
             if (subtitleUrl.isNotEmpty()) fetchSubtitle(subtitleUrl)
         }.start()
@@ -355,13 +376,18 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
      *  fallback at same position. */
     private fun recover(reason: String) {
         val player = mpv ?: return
-        val pos = resumePositionSeconds
+        if (!surfaceAttached) {
+            // Never burn retry/fallbacks on a surface race: queue
+            // the same load for when the surface attaches.
+            pendingPlay = true
+            Breadcrumbs.mark("recover-queued-no-surface")
+            return
+        }
         if (retriesLeft > 0 && loadedPath != null) {
             retriesLeft--
             Bridge.nativeStatus("إعادة محاولة التشغيل… ($reason)")
-            player.setPropertyDouble("start", if (pos > 1.0) pos else 0.0)
-            player.command(arrayOf("loadfile", loadedPath!!))
-            player.setPropertyBoolean("pause", false)
+            wantPlaying = true
+            startLoad(player)
             return
         }
         val next = fallbacks.firstOrNull()
@@ -370,11 +396,9 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             loadedPath = next.first
             currentHeaders = next.second
             retriesLeft = 1
-            applyHeaders(player, next.second)
             Bridge.nativeStatus("تبديل لمصدر بديل… ($reason)")
-            player.setPropertyDouble("start", if (pos > 1.0) pos else 0.0)
-            player.command(arrayOf("loadfile", next.first))
-            player.setPropertyBoolean("pause", false)
+            wantPlaying = true
+            startLoad(player)
         } else {
             val tail = logTailText().lines().takeLast(6).joinToString("\n")
             appContextRef?.let { ctx ->
@@ -411,6 +435,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     fun togglePlay() {
         val player = mpv ?: return
         val paused = player.getPropertyBoolean("pause") ?: true
+        wantPlaying = paused
         player.setPropertyBoolean("pause", !paused)
     }
 
@@ -441,7 +466,9 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         // Never reopen a stale fd:// path (fd number may be reused).
         loadedPath = null
         resumePositionSeconds = 0.0
-        wasPlayingBeforeSurfaceLoss = false
+        wantPlaying = true
+        pendingPlay = false
+        surfaceAttached = false
         surface = null
     }
 

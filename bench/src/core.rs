@@ -10,13 +10,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.3.3-phase2";
-pub const USER_AGENT: &str = "EMBER/0.3.3-phase2 (Android)";
+pub const VERSION: &str = "0.3.6-phase2";
+pub const USER_AGENT: &str = "EMBER/0.3.6-phase2 (Android)";
 
 // Default public client config for the hosted account service. The
 // publishable (anon) key is designed to ship in clients; row-level
@@ -185,6 +184,90 @@ fn map_status(resp: &HttpResponse) -> CoreResult<()> {
     }
 }
 
+/// One raw request through the fastest engine available: OkHttp
+/// HTTP/2 via the Kotlin shim on Android (measured 64 posters:
+/// h2 2.2s vs ureq HTTP/1.1 pooled 4.0s), ureq on host tests.
+/// URL/headers may carry secrets: never logged here or in Kotlin.
+fn http_raw(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout_secs: u64,
+    cap: usize,
+) -> CoreResult<HttpResponse> {
+    #[cfg(target_os = "android")]
+    {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "User-Agent".into(),
+            serde_json::Value::String(USER_AGENT.into()),
+        );
+        for (k, v) in headers {
+            map.insert((*k).into(), serde_json::Value::String((*v).into()));
+        }
+        let headers_json = serde_json::Value::Object(map).to_string();
+        let envelope = crate::bridge::http_request(
+            method,
+            url,
+            &headers_json,
+            body,
+            (timeout_secs * 1000) as i64,
+            cap as i64,
+        )
+        .ok_or(CoreError::Network)?;
+        if envelope.len() < 6 {
+            return Err(CoreError::Network);
+        }
+        let status = u16::from_be_bytes([envelope[0], envelope[1]]);
+        let retry = u32::from_be_bytes([envelope[2], envelope[3], envelope[4], envelope[5]]);
+        return Ok(HttpResponse {
+            status,
+            body: envelope[6..].to_vec(),
+            retry_after_secs: if retry > 0 { Some(retry as u64) } else { None },
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let resp = if method == "POST" {
+            let mut req = agent(timeout_secs).post(url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            req.send(body.unwrap_or(&[]).to_vec())
+        } else {
+            let mut req = agent(timeout_secs).get(url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            req.call()
+        }
+        .map_err(|_| CoreError::Network)?;
+        read_capped(resp, cap)
+    }
+}
+
+/// Warm DNS+TCP+TLS for the hosts behind these URLs (hostnames
+/// only cross to Kotlin; paths/queries/secrets never do).
+pub fn preconnect_urls<'a>(urls: impl Iterator<Item = &'a str>) {
+    let mut hosts: Vec<String> = Vec::new();
+    for url in urls {
+        if let Some(rest) = url.split("://").nth(1) {
+            let host = rest.split('/').next().unwrap_or("");
+            let host = host.rsplit('@').next().unwrap_or(host);
+            if !host.is_empty() && !hosts.iter().any(|h| h == host) {
+                hosts.push(host.to_string());
+            }
+        }
+        if hosts.len() >= 24 {
+            break;
+        }
+    }
+    if !hosts.is_empty() {
+        crate::bridge::preconnect(&serde_json::json!(hosts).to_string());
+    }
+}
+
 /// GET JSON with size cap. URL is never logged.
 pub fn get_json(url: &str, cap: usize, headers: &[(&str, &str)]) -> CoreResult<serde_json::Value> {
     get_json_timeout(url, cap, headers, 20)
@@ -198,12 +281,9 @@ pub fn get_json_timeout(
     headers: &[(&str, &str)],
     timeout_secs: u64,
 ) -> CoreResult<serde_json::Value> {
-    let mut req = agent(timeout_secs).get(url).header("Accept", "application/json");
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let resp = req.call().map_err(|_| CoreError::Network)?;
-    let resp = read_capped(resp, cap)?;
+    let mut all: Vec<(&str, &str)> = vec![("Accept", "application/json")];
+    all.extend_from_slice(headers);
+    let resp = http_raw("GET", url, &all, None, timeout_secs, cap)?;
     map_status(&resp)?;
     serde_json::from_slice(&resp.body).map_err(|_| CoreError::Contract("json"))
 }
@@ -212,16 +292,19 @@ pub fn get_json_timeout(
 /// dead image host cannot stall the poster queue. Error is a short
 /// diagnostic tag (never the URL): "network", "http-404", ...
 pub fn get_bytes(url: &str, cap: usize) -> Result<Vec<u8>, String> {
-    let resp = agent(8)
-        .get(url)
-        .header("Accept", "image/jpeg,image/png,image/webp")
-        .call()
-        .map_err(|_| "network".to_string())?;
-    let status = resp.status().as_u16();
-    let resp = read_capped(resp, cap).map_err(|e| match e {
+    let resp = http_raw(
+        "GET",
+        url,
+        &[("Accept", "image/jpeg,image/png,image/webp")],
+        None,
+        8,
+        cap,
+    )
+    .map_err(|e| match e {
         CoreError::Contract(_) => "too-large".to_string(),
         _ => "network".to_string(),
     })?;
+    let status = resp.status;
     if !(200..=299).contains(&status) {
         return Err(format!("http-{status}"));
     }
@@ -568,15 +651,20 @@ impl NuvioClient {
             "Bearer {}",
             bearer.unwrap_or_else(|| self.config.publishable_key.expose())
         );
-        let resp = agent(30)
-            .post(&url)
-            .header("apikey", self.config.publishable_key.expose())
-            .header("Authorization", &auth)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .send(serde_json::to_vec(body).unwrap_or_default())
-            .map_err(|_| CoreError::Network)?;
-        let resp = read_capped(resp, cap)?;
+        let payload = serde_json::to_vec(body).unwrap_or_default();
+        let resp = http_raw(
+            "POST",
+            &url,
+            &[
+                ("apikey", self.config.publishable_key.expose()),
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ],
+            Some(&payload),
+            30,
+            cap,
+        )?;
         map_status(&resp)?;
         if resp.body.is_empty() {
             return Ok(serde_json::Value::Null);
@@ -659,13 +747,17 @@ impl NuvioClient {
         }
         let url = format!("{}/auth/v1/user", self.config.base_url);
         let auth = format!("Bearer {}", session.access_token.expose());
-        let resp = agent(20)
-            .get(&url)
-            .header("apikey", self.config.publishable_key.expose())
-            .header("Authorization", &auth)
-            .call()
-            .map_err(|_| CoreError::Network)?;
-        let resp = read_capped(resp, 256 * 1024)?;
+        let resp = http_raw(
+            "GET",
+            &url,
+            &[
+                ("apikey", self.config.publishable_key.expose()),
+                ("Authorization", &auth),
+            ],
+            None,
+            20,
+            256 * 1024,
+        )?;
         map_status(&resp)?;
         Ok(())
     }
@@ -2147,12 +2239,11 @@ pub fn fetch_subtitles(addons: &[Addon], kind: &str, item_id: &str) -> Vec<Subti
     all
 }
 
-/// Download subtitle text (mawj sidecar rules): 8MiB cap, gzip via
-/// ureq, valid UTF-8 never re-decoded, otherwise Windows-1256
+/// Download subtitle text (mawj sidecar rules): 8MiB cap, gzip,
+/// valid UTF-8 never re-decoded, otherwise Windows-1256
 /// (legacy Arabic). ZIP rejected. URL never logged.
 pub fn download_subtitle_text(url: &str) -> Option<String> {
-    let resp = agent(15).get(url).call().ok()?;
-    let resp = read_capped(resp, 8 * 1024 * 1024).ok()?;
+    let resp = http_raw("GET", url, &[], None, 15, 8 * 1024 * 1024).ok()?;
     if !(200..=299).contains(&resp.status) || resp.body.starts_with(b"PK\x03\x04") {
         return None;
     }
