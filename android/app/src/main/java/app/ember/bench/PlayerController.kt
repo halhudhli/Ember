@@ -57,7 +57,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             val sb = StringBuilder()
             val ks = java.security.KeyStore.getInstance("AndroidCAStore")
             ks.load(null, null)
-            val encoder = android.util.Base64.getEncoder()
+            val encoder = java.util.Base64.getEncoder()
             for (alias in ks.aliases()) {
                 if (!alias.startsWith("system:")) continue
                 val cert = ks.getCertificate(alias) ?: continue
