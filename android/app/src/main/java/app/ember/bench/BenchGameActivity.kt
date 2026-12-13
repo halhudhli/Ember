@@ -275,7 +275,7 @@ open class BenchGameActivity : GameActivity() {
         // Diagnostics bundle: crash + panic + breadcrumbs + watchdog.
         val files = listOf(
             "crash.txt", "last-panic.txt", "stage.txt",
-            "watchdog.csv", "watchdog.json",
+            "watchdog.csv", "watchdog.json", "mpv-log.txt",
         )
             .map { File(filesDir, it) }
             .filter { it.exists() && it.length() > 0 }

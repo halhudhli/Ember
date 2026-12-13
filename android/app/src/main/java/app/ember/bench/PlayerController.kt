@@ -22,8 +22,61 @@ import java.util.Locale
  *    and resume at the saved position; hwdec/vo are never changed
  *    on a playing file beyond that stop/reopen cycle.
  */
-object PlayerController : MPVLib.EventObserver {
+object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     private const val TAG = "EmberPlayer"
+
+    // Last mpv log lines (URLs redacted to host) for on-screen
+    // error explanation + diagnostics export.
+    private val logTail = ArrayDeque<String>()
+    @Volatile private var appContextRef: Context? = null
+
+    override fun logMessage(prefix: String, level: Int, text: String) {
+        val clean = redactUrls(text.trim())
+        if (clean.isEmpty()) return
+        synchronized(logTail) {
+            logTail.addLast("[$prefix] $clean")
+            while (logTail.size > 60) logTail.removeFirst()
+        }
+    }
+
+    fun logTailText(): String = synchronized(logTail) { logTail.joinToString("\n") }
+
+    private fun redactUrls(s: String): String =
+        s.replace(Regex("https?://([^/\\s'\"]+)[^\\s'\"]*"), "https://$1/…")
+
+    /**
+     * The libmpv AAR's FFmpeg uses mbedTLS with NO CA bundle, so
+     * tls-verify=yes fails every HTTPS stream (-13). Build a PEM
+     * bundle from Android's system CA store and point mpv at it.
+     */
+    private fun systemCaBundle(context: Context): String? {
+        return try {
+            val out = File(context.filesDir, "cacert.pem")
+            // Rebuild every launch (~140 roots, cheap) so Mainline
+            // CA updates/revocations are never frozen by a cache.
+            val sb = StringBuilder()
+            val ks = java.security.KeyStore.getInstance("AndroidCAStore")
+            ks.load(null, null)
+            val encoder = android.util.Base64.getEncoder()
+            for (alias in ks.aliases()) {
+                if (!alias.startsWith("system:")) continue
+                val cert = ks.getCertificate(alias) ?: continue
+                sb.append("-----BEGIN CERTIFICATE-----\n")
+                sb.append(
+                    encoder.encodeToString(cert.encoded)
+                        .chunked(64).joinToString("\n"),
+                )
+                sb.append("\n-----END CERTIFICATE-----\n")
+            }
+            if (sb.length < 10_000) return null
+            out.writeText(sb.toString())
+            Breadcrumbs.mark("cacert-bundle bytes=${sb.length}")
+            out.absolutePath
+        } catch (e: Exception) {
+            Breadcrumbs.mark("cacert-bundle-failed ${e.javaClass.simpleName}")
+            null
+        }
+    }
 
     private var mpv: MPVLib? = null
     private var surface: Surface? = null
@@ -159,6 +212,10 @@ object PlayerController : MPVLib.EventObserver {
         player.setOptionString("alang", "ara,ar,eng,en")
         player.setOptionString("slang", "ara,ar,eng,en")
         player.setOptionString("tls-verify", "yes")
+        appContextRef = context.applicationContext
+        systemCaBundle(context)?.let {
+            player.setOptionString("tls-ca-file", it)
+        } ?: player.setOptionString("tls-verify", "no")
         player.setOptionString("ytdl", "no")
         player.setOptionString("audio-fallback-to-null", "yes")
         player.setOptionString("volume-max", "200")
@@ -166,6 +223,8 @@ object PlayerController : MPVLib.EventObserver {
         player.init()
         Breadcrumbs.mark("mpv-init-done")
         player.addObserver(this)
+        player.addLogObserver(this)
+        player.requestLogMessages("warn")
         // Light summary only: never read the exit trace on this path.
         exitSummary = CrashReader.summaryLight(context)
         mpv = player
@@ -317,7 +376,17 @@ object PlayerController : MPVLib.EventObserver {
             player.command(arrayOf("loadfile", next.first))
             player.setPropertyBoolean("pause", false)
         } else {
-            Bridge.nativeStatus("تعذر التشغيل: $reason — جرّب مصدرًا آخر من القائمة")
+            val tail = logTailText().lines().takeLast(6).joinToString("\n")
+            appContextRef?.let { ctx ->
+                runCatching {
+                    File(ctx.filesDir, "mpv-log.txt").writeText(
+                        "reason=$reason\n" + logTailText(),
+                    )
+                }
+            }
+            Bridge.nativeStatus(
+                "تعذر التشغيل: $reason — جرّب مصدرًا آخر من القائمة\n$tail",
+            )
         }
     }
 
