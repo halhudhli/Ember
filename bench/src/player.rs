@@ -129,7 +129,7 @@ impl Title {
                 .unwrap_or_default()
                 .into(),
             type_label: if self.kind == "series" { "مسلسل".into() } else { "فيلم".into() },
-            poster: image.map(|i| i.to_slint()).unwrap_or_default(),
+            poster: image.map(|i| cached_slint_image(&self.key, i)).unwrap_or_default(),
             has_poster: image.is_some(),
             in_library: self.in_library,
             progress: self.progress,
@@ -409,6 +409,31 @@ fn show_profiles(ui: &PlayerWindow, state: &Shared) {
     set_screen(ui, state, Screen::Profiles);
 }
 
+thread_local! {
+    /// slint::Image is not Send, so the texture cache lives on the UI
+    /// thread: each poster converts RGBA -> Image exactly once instead
+    /// of copying ~0.7MB per poster on every model refresh.
+    static IMAGE_CACHE: std::cell::RefCell<HashMap<String, slint::Image>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn cached_slint_image(key: &str, img: &DecodedImage) -> slint::Image {
+    // Sample checksum guards against a changed poster under same key.
+    let sample: u64 = img.rgba.iter().step_by(4099).map(|&b| b as u64).sum();
+    let cache_key = format!("{key}:{}x{}:{sample}", img.width, img.height);
+    IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.entry(cache_key).or_insert_with(|| img.to_slint()).clone()
+    })
+}
+
+fn clear_image_cache() {
+    IMAGE_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
 fn build_rows_model(state: &Shared) -> ModelRc<CatalogRow> {
     let s = state.lock().unwrap();
     let rows: Vec<CatalogRow> = s
@@ -480,7 +505,7 @@ fn refresh_settings(ui: &PlayerWindow, state: &Shared) {
     ui.set_show_tmdb_prompt(
         s.tmdb_status == TmdbState::None && !s.prefs.tmdb_prompt_dismissed,
     );
-    ui.set_settings_cache_size(s.cache_label.clone().into());
+    ui.set_settings_cache_size(format!("{} • {}", s.cache_label, images::stats_line()).into());
     drop(s);
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ui.set_settings_version(
@@ -533,60 +558,87 @@ fn ensure_fresh_session(state: &Shared) -> bool {
     }
 }
 
-fn spawn_poster_loading(state: Shared, generation: u64) {
-    std::thread::spawn(move || {
-        let dir = artwork_dir();
-        // Priority order: row order, then library.
-        let queue: Vec<(String, String)> = {
-            let s = state.lock().unwrap();
-            let mut q: Vec<(String, String)> = Vec::new();
-            for (_, _, _, items) in &s.rows {
-                for t in items {
-                    if let Some(url) = &t.poster {
-                        if !s.posters.contains_key(&t.key)
-                            && !q.iter().any(|(k, _)| k == &t.key)
-                        {
-                            q.push((t.key.clone(), url.clone()));
-                        }
-                    }
-                }
+/// Poster queue in visible-first order: column-major across rows
+/// (first items of every row before later items of the first row),
+/// library last, coalesced by URL so duplicates download once.
+fn poster_queue(state: &Shared) -> Vec<(String, Vec<String>)> {
+    let s = state.lock().unwrap();
+    let mut by_url: Vec<(String, Vec<String>)> = Vec::new();
+    let push = |key: &str, url: &str, by_url: &mut Vec<(String, Vec<String>)>| {
+        if s.posters.contains_key(key) {
+            return;
+        }
+        if let Some((_, keys)) = by_url.iter_mut().find(|(u, _)| u == url) {
+            if !keys.iter().any(|k| k == key) {
+                keys.push(key.to_string());
             }
-            for t in &s.library_titles {
+        } else {
+            by_url.push((url.to_string(), vec![key.to_string()]));
+        }
+    };
+    let max_items = s.rows.iter().map(|(_, _, _, items)| items.len()).max().unwrap_or(0);
+    for idx in 0..max_items {
+        for (_, _, _, items) in &s.rows {
+            if let Some(t) = items.get(idx) {
                 if let Some(url) = &t.poster {
-                    if !s.posters.contains_key(&t.key)
-                        && !q.iter().any(|(k, _)| k == &t.key)
-                    {
-                        q.push((t.key.clone(), url.clone()));
-                    }
+                    push(&t.key, url, &mut by_url);
                 }
-            }
-            q
-        };
-        for (key, url) in queue {
-            if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            if let Some(img) = images::load_artwork(&dir, &url, 342, 513) {
-                let mut s = state.lock().unwrap();
-                // Hard cap on decoded posters (~0.67 MiB each): LRU
-                // eviction keeps memory bounded on huge libraries.
-                const MAX_POSTERS: usize = 128;
-                if !s.posters.contains_key(&key) {
-                    while s.posters.len() >= MAX_POSTERS {
-                        match s.poster_order.pop_front() {
-                            Some(old) => {
-                                s.posters.remove(&old);
-                            }
-                            None => break,
-                        }
-                    }
-                    s.poster_order.push_back(key.clone());
-                }
-                s.posters.insert(key, img);
-                s.posters_dirty = true;
             }
         }
-    });
+    }
+    for t in &s.library_titles {
+        if let Some(url) = &t.poster {
+            push(&t.key, url, &mut by_url);
+        }
+    }
+    by_url
+}
+
+fn spawn_poster_loading(state: Shared, generation: u64) {
+    let queue = Arc::new(poster_queue(&state));
+    if queue.is_empty() {
+        return;
+    }
+    bridge::stage(&format!("posters-queued-{}", queue.len()));
+    let next = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(0));
+    // 8 bounded workers: a dead/slow host stalls one slot, not all.
+    for _ in 0..8 {
+        let state = state.clone();
+        let queue = queue.clone();
+        let next = next.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let dir = artwork_dir();
+            loop {
+                if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let i = next.fetch_add(1, Ordering::SeqCst) as usize;
+                let Some((url, keys)) = queue.get(i) else { break };
+                if let Some(img) = images::load_artwork(&dir, url, 342, 513) {
+                    let mut s = state.lock().unwrap();
+                    const MAX_POSTERS: usize = 192;
+                    for key in keys {
+                        if !s.posters.contains_key(key) {
+                            while s.posters.len() >= MAX_POSTERS {
+                                match s.poster_order.pop_front() {
+                                    Some(old) => { s.posters.remove(&old); }
+                                    None => break,
+                                }
+                            }
+                            s.poster_order.push_back(key.clone());
+                        }
+                        s.posters.insert(key.clone(), img.clone());
+                    }
+                    s.posters_dirty = true;
+                }
+                if done.fetch_add(1, Ordering::SeqCst) + 1 == queue.len() as u64 {
+                    bridge::stage(&format!("posters-done {}", images::stats_line()));
+                }
+            }
+        });
+    }
 }
 
 fn compose_rows(state: &Shared, catalog_rows: Vec<(String, String, Vec<Title>)>) {
@@ -935,6 +987,7 @@ fn spawn_sync(state: Shared, weak: slint::Weak<PlayerWindow>) {
 }
 
 fn force_login(ui: &PlayerWindow, state: &Shared, message: &str) {
+    clear_image_cache();
     bridge::secure_store_delete("session");
     {
         let mut s = state.lock().unwrap();
@@ -1010,6 +1063,7 @@ fn after_login(state: Shared, weak: slint::Weak<PlayerWindow>) {
 }
 
 fn enter_profile(ui: &PlayerWindow, state: &Shared, profile: Profile) {
+    clear_image_cache();
     {
         let mut s = state.lock().unwrap();
         clear_profile_state(&mut s);
@@ -1038,8 +1092,8 @@ fn load_backdrop(state: Shared, weak: slint::Weak<PlayerWindow>, key: String, ur
     let generation = images::next_generation();
     std::thread::spawn(move || {
         let dir = artwork_dir();
-        let resized = core::tmdb_resize(&url, "original");
-        let Some(img) = images::load_artwork(&dir, &resized, 3200, 1800) else {
+        let resized = core::tmdb_resize(&url, "w1280");
+        let Some(img) = images::load_artwork(&dir, &resized, 1600, 900) else {
             return;
         };
         if !images::generation_current(generation) {
@@ -1081,7 +1135,7 @@ fn load_logo_and_cycle(
             .or_else(|| title.logo.clone());
         let logo = logo_url
             .as_deref()
-            .and_then(|u| images::load_artwork(&dir, u, 1200, 400));
+            .and_then(|u| images::load_artwork(&dir, u, 800, 267));
         // Poster cycle set: TMDB alternates (Arabic first) or the
         // single addon poster. Background never cycles.
         let mut cycle_urls: Vec<String> = Vec::new();
@@ -1090,16 +1144,16 @@ fn load_logo_and_cycle(
                 cycle_urls = set.posters.clone();
             } else {
                 if let Some(p) = &title.poster {
-                    cycle_urls.push(core::tmdb_resize(p, "w780"));
+                    cycle_urls.push(core::tmdb_resize(p, "w500"));
                 }
                 cycle_urls.extend(set.posters.iter().cloned());
             }
         } else if let Some(p) = &title.poster {
-            cycle_urls.push(core::tmdb_resize(p, "w780"));
+            cycle_urls.push(core::tmdb_resize(p, "w500"));
         }
         let mut cycle: Vec<DecodedImage> = Vec::new();
-        for url in cycle_urls.iter().take(6) {
-            if let Some(img) = images::load_artwork(&dir, url, 780, 1170) {
+        for url in cycle_urls.iter().take(4) {
+            if let Some(img) = images::load_artwork(&dir, &core::tmdb_resize(url, "w500"), 500, 750) {
                 cycle.push(img);
             }
         }
