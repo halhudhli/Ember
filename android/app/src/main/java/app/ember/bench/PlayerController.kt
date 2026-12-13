@@ -32,6 +32,8 @@ object PlayerController : MPVLib.EventObserver {
     private var resumePositionSeconds: Double = 0.0
     private var wasPlayingBeforeSurfaceLoss: Boolean = false
     private var exitSummary: String = ""
+    private var surfaceWidth: Int = 0
+    private var surfaceHeight: Int = 0
     private val handler = Handler(Looper.getMainLooper())
     private var polling = false
 
@@ -52,6 +54,11 @@ object PlayerController : MPVLib.EventObserver {
                 if (surface !== newSurface) return@post
                 Breadcrumbs.mark("mpv-attach-start")
                 player.attachSurface(newSurface)
+                if (surfaceWidth > 0 && surfaceHeight > 0) {
+                    player.setPropertyString(
+                        "android-surface-size", "${surfaceWidth}x$surfaceHeight",
+                    )
+                }
                 player.setPropertyString("force-window", "yes")
                 player.setPropertyString("vo", "mediacodec_embed")
                 Breadcrumbs.mark("mpv-attach-done")
@@ -76,7 +83,12 @@ object PlayerController : MPVLib.EventObserver {
     }
 
     fun onSurfaceDestroyed() {
-        val player = mpv ?: return
+        polling = false
+        val player = mpv
+        if (player == null) {
+            surface = null
+            return
+        }
         resumePositionSeconds = player.getPropertyDouble("time-pos") ?: resumePositionSeconds
         wasPlayingBeforeSurfaceLoss = player.getPropertyBoolean("pause") == false
         // Stop the VO before detaching so libmpv is done with the surface.
@@ -87,9 +99,12 @@ object PlayerController : MPVLib.EventObserver {
     }
 
     fun onSurfaceSizeChanged(width: Int, height: Int) {
+        surfaceWidth = width
+        surfaceHeight = height
         mpv?.setPropertyString("android-surface-size", "${width}x$height")
     }
 
+    @Synchronized
     private fun ensurePlayer(context: Context): MPVLib? {
         mpv?.let { return it }
         return try {
@@ -133,9 +148,21 @@ object PlayerController : MPVLib.EventObserver {
         return player
     }
 
-    /** Load a SAF-picked video via its file descriptor (no copy). */
+    /** Load a SAF-picked video via its file descriptor (no copy).
+     * mpv create/init runs on a background thread, never main. */
     fun loadVideo(context: Context, pfd: ParcelFileDescriptor, displayName: String) {
-        val player = ensurePlayer(context) ?: return
+        Thread { loadVideoBlocking(context, pfd, displayName) }.start()
+    }
+
+    private fun loadVideoBlocking(
+        context: Context,
+        pfd: ParcelFileDescriptor,
+        displayName: String,
+    ) {
+        val player = ensurePlayer(context) ?: run {
+            pfd.close()
+            return
+        }
         videoFd?.close()
         videoFd = pfd
         val path = "fd://${pfd.fd}"
@@ -180,6 +207,11 @@ object PlayerController : MPVLib.EventObserver {
         mpv = null
         videoFd?.close()
         videoFd = null
+        // Never reopen a stale fd:// path (fd number may be reused).
+        loadedPath = null
+        resumePositionSeconds = 0.0
+        wasPlayingBeforeSurfaceLoss = false
+        surface = null
     }
 
     // ---- mpv events ----
