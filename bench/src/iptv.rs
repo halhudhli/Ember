@@ -662,6 +662,11 @@ pub struct Playlist {
     /// credentials (Xtream): redacted in `Debug`, never serialized.
     #[serde(skip)]
     pub epg_url: Option<String>,
+    /// Every advertised XMLTV source (`url-tvg` may list several,
+    /// comma-separated): all are tried and merged, not just the
+    /// first. Same secrecy rules as `epg_url`.
+    #[serde(skip)]
+    pub epg_urls: Vec<String>,
     pub fetched_at_unix: i64,
 }
 
@@ -679,6 +684,7 @@ impl Playlist {
             channels,
             groups: Vec::new(),
             epg_url: None,
+            epg_urls: Vec::new(),
             fetched_at_unix: 0,
         };
         playlist.refresh_groups();
@@ -747,6 +753,7 @@ impl fmt::Debug for Playlist {
             .field("channels", &self.channels.len())
             .field("groups", &self.groups.len())
             .field("epg_url", &self.epg_url.as_deref().map(redact_url_host))
+            .field("epg_urls", &self.epg_urls.len())
             .field("fetched_at_unix", &self.fetched_at_unix)
             .finish()
     }
@@ -964,7 +971,7 @@ fn split_pipe_headers(raw_url: &str) -> (String, Vec<(String, String)>) {
 pub fn parse_m3u(text: &str) -> Playlist {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut channels: Vec<Channel> = Vec::new();
-    let mut epg_url: Option<String> = None;
+    let mut epg_urls: Vec<String> = Vec::new();
     let mut pending: Option<PendingExtinf> = None;
     let mut sticky_group: Option<String> = None;
     // Playlist-level catch-up defaults from `#EXTM3U` (per-channel
@@ -1000,11 +1007,19 @@ pub fn parse_m3u(text: &str) -> Playlist {
         }
         if let Some(rest) = line.strip_prefix("#EXTM3U") {
             let (attrs, _) = parse_extinf(&format!("-1{rest}"));
-            if let Some(url) = attr(&attrs, &["x-tvg-url", "url-tvg", "tvg-url"]) {
-                // May list several guides comma-separated; take first.
-                let first = url.split(',').next().unwrap_or("").trim();
-                if !first.is_empty() {
-                    epg_url = Some(first.to_string());
+            // Every guide source attribute, each possibly a
+            // comma-separated list: all are kept and later tried.
+            for (key, url) in &attrs {
+                if ["x-tvg-url", "url-tvg", "tvg-url"].contains(&key.as_str()) {
+                    for part in url.split(',') {
+                        let part = part.trim();
+                        if !part.is_empty()
+                            && !epg_urls.iter().any(|u| u == part)
+                            && epg_urls.len() < 8
+                        {
+                            epg_urls.push(part.to_string());
+                        }
+                    }
                 }
             }
             header_catchup_source =
@@ -1135,7 +1150,8 @@ pub fn parse_m3u(text: &str) -> Playlist {
     }
 
     let mut playlist = Playlist::new("", "", PlaylistKind::M3u, channels);
-    playlist.epg_url = epg_url;
+    playlist.epg_url = epg_urls.first().cloned();
+    playlist.epg_urls = epg_urls;
     playlist
 }
 
@@ -1275,10 +1291,12 @@ pub fn filter_channels<'a>(
     group: Option<&Group>,
     favorites: Option<&Favorites>,
     query: &str,
+    archive_only: bool,
 ) -> Vec<&'a Channel> {
     let base: Vec<&Channel> = playlist
         .channels
         .iter()
+        .filter(|c| !archive_only || c.has_catchup())
         .filter(|c| group.is_none_or(|g| channel_in_group(c, g)))
         .filter(|c| {
             favorites.is_none_or(|f| f.contains(&playlist.id, &c.id))
@@ -2440,6 +2458,9 @@ struct StreamFields {
     epg_id: Option<String>,
     number: Option<u32>,
     catchup_days: Option<u32>,
+    /// `tv_archive` flag itself: catch-up is offered even when
+    /// the panel does not declare a depth in days.
+    has_archive: bool,
     direct_source: Option<String>,
 }
 
@@ -2466,7 +2487,7 @@ fn channel_from_fields(
     channel.epg_id = fields.epg_id;
     channel.number = fields.number;
     channel.catchup_days = fields.catchup_days;
-    if channel.catchup_days.is_some() {
+    if fields.has_archive || channel.catchup_days.is_some() {
         channel.catchup_type = Some("xtream".to_string());
     }
     if let Some(config) = config {
@@ -2533,6 +2554,7 @@ pub fn parse_xtream_live_streams(
                 } else {
                     None
                 },
+                has_archive: jbool(row, "tv_archive"),
                 direct_source: jstr(row, "direct_source"),
             },
             config,
@@ -2640,7 +2662,8 @@ pub fn parse_xtream_live_streams_bytes(
         let Some(stream_id) = value_i64(&row.stream_id) else {
             continue;
         };
-        let catchup_days = if value_bool(&row.tv_archive) {
+        let has_archive = value_bool(&row.tv_archive);
+        let catchup_days = if has_archive {
             value_i64(&row.tv_archive_duration)
                 .and_then(|d| u32::try_from(d).ok())
                 .filter(|&d| d > 0)
@@ -2657,6 +2680,7 @@ pub fn parse_xtream_live_streams_bytes(
                 epg_id: value_string(row.epg_channel_id),
                 number: value_i64(&row.num).and_then(|n| u32::try_from(n).ok()),
                 catchup_days,
+                has_archive,
                 direct_source: value_string(row.direct_source),
             },
             config,
@@ -2684,6 +2708,7 @@ pub fn xtream_playlist_from_channels(
         channels,
         groups: categories,
         epg_url: Some(config.xmltv_url()),
+        epg_urls: vec![config.xmltv_url()],
         fetched_at_unix: 0,
     };
     playlist.refresh_groups();
@@ -3905,7 +3930,8 @@ pub fn parse_stalker_channels(
         });
         channel.catchup_days = ju32(row, "tv_archive_duration")
             .filter(|&d| d > 0 && jbool(row, "enable_tv_archive"));
-        if channel.catchup_days.is_some() {
+        if jbool(row, "enable_tv_archive") || channel.catchup_days.is_some() {
+            // Offered even when the portal declares no depth.
             channel.catchup_type = Some("stalker".to_string());
         }
         if let Some(cmd) = jstr(row, "cmd") {
@@ -4592,6 +4618,772 @@ impl HealthChecker {
 
 // ------------------------------------------------------------------ tests
 
+// ------------------------------------------------------------- VOD / series
+//
+// Movies + series from the same Xtream account / Stalker portal
+// as live TV, as their own sections. EMBER's own parsers and
+// design; the reading conventions (actions, fields, create_link
+// exchange) are the providers' documented shapes. Playable URLs
+// and Stalker cmds are secrets: `#[serde(skip)]`, masked Debug,
+// never persisted — a saved VOD snapshot is metadata only and
+// URLs are rebuilt / re-minted at play time.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VodKind {
+    Movie,
+    Series,
+}
+
+impl VodKind {
+    pub fn arabic(self) -> &'static str {
+        match self {
+            VodKind::Movie => "الأفلام",
+            VodKind::Series => "المسلسلات",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            VodKind::Movie => "movie",
+            VodKind::Series => "series",
+        }
+    }
+}
+
+/// One movie or series in a VOD section.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct VodItem {
+    /// `xtream-vod:<id>` / `xtream-series:<id>` /
+    /// `stalker-vod:<id>` / `stalker-series:<id>`.
+    pub id: String,
+    pub kind: VodKind,
+    pub name: String,
+    pub group: Option<String>,
+    pub group_id: Option<String>,
+    pub poster_url: Option<String>,
+    pub rating: Option<String>,
+    pub year: Option<String>,
+    pub plot: Option<String>,
+    /// Container extension the panel declares (`mp4`, `mkv`, …).
+    pub container_ext: Option<String>,
+    /// Direct playable URL (movies). Secret: never serialized.
+    #[serde(skip)]
+    pub url: Option<String>,
+    /// Stalker cmd exchanged via `create_link` at play time.
+    #[serde(skip)]
+    pub resolve_cmd: Option<String>,
+    /// Stalker `is_series` rows carry episodes behind the item.
+    #[serde(default)]
+    pub is_series: bool,
+}
+
+impl VodItem {
+    pub fn new(id: impl Into<String>, kind: VodKind, name: impl Into<String>) -> Self {
+        VodItem {
+            id: id.into(),
+            kind,
+            name: name.into(),
+            group: None,
+            group_id: None,
+            poster_url: None,
+            rating: None,
+            year: None,
+            plot: None,
+            container_ext: None,
+            url: None,
+            resolve_cmd: None,
+            is_series: kind == VodKind::Series,
+        }
+    }
+    /// Provider numeric id (`xtream-vod:123` -> `123`).
+    pub fn provider_id(&self) -> Option<&str> {
+        self.id.rsplit(':').next().filter(|s| !s.is_empty())
+    }
+    pub fn subtitle(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(year) = &self.year {
+            parts.push(year.clone());
+        }
+        if let Some(rating) = &self.rating {
+            parts.push(format!("★ {rating}"));
+        }
+        if let Some(group) = &self.group {
+            parts.push(group.clone());
+        }
+        parts.join(" • ")
+    }
+}
+
+impl fmt::Debug for VodItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VodItem")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("group", &self.group)
+            .field("poster_url", &self.poster_url.as_deref().map(redact_url_host))
+            .field("url", &self.url.as_deref().map(redact_url_host))
+            .field("resolve_cmd", &self.resolve_cmd.as_ref().map(|_| mask("")))
+            .finish()
+    }
+}
+
+/// One episode of a series (Xtream `get_series_info` /
+/// Stalker ordered-list behind a series item).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Episode {
+    pub id: String,
+    pub title: String,
+    pub season: u32,
+    pub number: u32,
+    pub plot: Option<String>,
+    pub duration_label: Option<String>,
+    pub container_ext: Option<String>,
+    #[serde(skip)]
+    pub url: Option<String>,
+    #[serde(skip)]
+    pub resolve_cmd: Option<String>,
+    /// Stalker create_link `series` parameter (episode number
+    /// the portal expects), when it differs from `number`.
+    #[serde(skip)]
+    pub series_param: Option<String>,
+}
+
+impl Episode {
+    pub fn label(&self) -> String {
+        if self.title.trim().is_empty() {
+            format!("الموسم {} • الحلقة {}", self.season, self.number)
+        } else {
+            format!(
+                "الموسم {} • الحلقة {} — {}",
+                self.season, self.number, self.title
+            )
+        }
+    }
+}
+
+impl fmt::Debug for Episode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Episode")
+            .field("id", &self.id)
+            .field("season", &self.season)
+            .field("number", &self.number)
+            .field("url", &self.url.as_deref().map(redact_url_host))
+            .field("resolve_cmd", &self.resolve_cmd.as_ref().map(|_| mask("")))
+            .finish()
+    }
+}
+
+/// Hard ceiling for one VOD section (a panel can list tens of
+/// thousands of movies; the model is windowed regardless).
+pub const MAX_VOD_ITEMS: usize = 100_000;
+
+fn clean_ext(raw: Option<String>) -> Option<String> {
+    raw.map(|e| {
+        e.trim()
+            .trim_start_matches('.')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    })
+    .filter(|e| !e.is_empty() && e.len() <= 8)
+}
+
+fn rating_label(row: &serde_json::Value) -> Option<String> {
+    for key in ["rating", "rating_imdb", "rating_kinopoisk", "rating_5based"] {
+        if let Some(raw) = jstr(row, key) {
+            if let Ok(value) = raw.parse::<f64>() {
+                if value > 0.0 {
+                    // Panels mix 5-based and 10-based; show as-is
+                    // with one decimal, never invent a scale.
+                    return Some(format!("{value:.1}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn year_label(row: &serde_json::Value) -> Option<String> {
+    for key in ["year", "release_date", "releasedate", "releaseDate"] {
+        if let Some(raw) = jstr(row, key) {
+            let year: String = raw.chars().take(4).collect();
+            if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) {
+                return Some(year);
+            }
+        }
+    }
+    None
+}
+
+impl XtreamConfig {
+    pub fn vod_categories_url(&self) -> String {
+        self.player_api_url(Some("get_vod_categories"), &[])
+    }
+    pub fn vod_streams_url(&self, category_id: Option<&str>) -> String {
+        match category_id {
+            Some(id) if !id.is_empty() => {
+                self.player_api_url(Some("get_vod_streams"), &[("category_id", id)])
+            }
+            _ => self.player_api_url(Some("get_vod_streams"), &[]),
+        }
+    }
+    pub fn vod_info_url(&self, vod_id: &str) -> String {
+        self.player_api_url(Some("get_vod_info"), &[("vod_id", vod_id)])
+    }
+    pub fn series_categories_url(&self) -> String {
+        self.player_api_url(Some("get_series_categories"), &[])
+    }
+    pub fn series_list_url(&self, category_id: Option<&str>) -> String {
+        match category_id {
+            Some(id) if !id.is_empty() => {
+                self.player_api_url(Some("get_series"), &[("category_id", id)])
+            }
+            _ => self.player_api_url(Some("get_series"), &[]),
+        }
+    }
+    pub fn series_info_url(&self, series_id: &str) -> String {
+        self.player_api_url(Some("get_series_info"), &[("series_id", series_id)])
+    }
+    /// `{base}/movie/{user}/{pass}/{id}.{ext}` — CONTAINS THE
+    /// PASSWORD: hand to the player, never log or persist.
+    pub fn movie_url(&self, stream_id: &str, ext: &str) -> String {
+        let ext = clean_ext(Some(ext.to_string())).unwrap_or_else(|| "mp4".into());
+        format!(
+            "{}/movie/{}/{}/{}.{}",
+            self.base_url,
+            percent_encode(&self.username),
+            percent_encode(&self.password),
+            percent_encode(stream_id),
+            ext
+        )
+    }
+    /// `{base}/series/{user}/{pass}/{episode_id}.{ext}` — secret.
+    pub fn episode_url(&self, episode_id: &str, ext: &str) -> String {
+        let ext = clean_ext(Some(ext.to_string())).unwrap_or_else(|| "mp4".into());
+        format!(
+            "{}/series/{}/{}/{}.{}",
+            self.base_url,
+            percent_encode(&self.username),
+            percent_encode(&self.password),
+            percent_encode(episode_id),
+            ext
+        )
+    }
+}
+
+/// `get_vod_streams` → movies (poster `stream_icon`, extension
+/// `container_extension`). With `config` each item gets its
+/// playable URL; without, metadata only (safe to snapshot).
+pub fn parse_xtream_vod_streams(
+    v: &serde_json::Value,
+    config: Option<&XtreamConfig>,
+    categories: &[Group],
+) -> Vec<VodItem> {
+    let Some(rows) = jarray(v, &["streams", "data"]) else {
+        return Vec::new();
+    };
+    let name_by_id = category_name_map(categories);
+    let mut items = Vec::with_capacity(rows.len().min(MAX_VOD_ITEMS));
+    for row in rows.iter().take(MAX_VOD_ITEMS) {
+        let Some(stream_id) = jid(row, "stream_id") else {
+            continue;
+        };
+        let mut item = VodItem::new(
+            format!("xtream-vod:{stream_id}"),
+            VodKind::Movie,
+            jstr(row, "name").unwrap_or_else(|| format!("فيلم {stream_id}")),
+        );
+        item.group_id = jid(row, "category_id");
+        item.group = item
+            .group_id
+            .as_deref()
+            .and_then(|gid| name_by_id.get(gid).map(|n| (*n).to_string()))
+            .or_else(|| jstr(row, "category_name"));
+        item.poster_url = jstr(row, "stream_icon").or_else(|| jstr(row, "cover"));
+        item.rating = rating_label(row);
+        item.year = year_label(row);
+        item.plot = jstr(row, "plot").or_else(|| jstr(row, "description"));
+        item.container_ext = clean_ext(jstr(row, "container_extension"));
+        if let Some(config) = config {
+            item.url = Some(match jstr(row, "direct_source") {
+                Some(direct) if direct.starts_with("http") => direct,
+                _ => config.movie_url(
+                    &stream_id,
+                    item.container_ext.as_deref().unwrap_or("mp4"),
+                ),
+            });
+        }
+        items.push(item);
+    }
+    items
+}
+
+/// `get_series` → series items (poster `cover`).
+pub fn parse_xtream_series_list(
+    v: &serde_json::Value,
+    categories: &[Group],
+) -> Vec<VodItem> {
+    let Some(rows) = jarray(v, &["series", "data"]) else {
+        return Vec::new();
+    };
+    let name_by_id = category_name_map(categories);
+    let mut items = Vec::with_capacity(rows.len().min(MAX_VOD_ITEMS));
+    for row in rows.iter().take(MAX_VOD_ITEMS) {
+        let Some(series_id) = jid(row, "series_id") else {
+            continue;
+        };
+        let mut item = VodItem::new(
+            format!("xtream-series:{series_id}"),
+            VodKind::Series,
+            jstr(row, "name").unwrap_or_else(|| format!("مسلسل {series_id}")),
+        );
+        item.group_id = jid(row, "category_id");
+        item.group = item
+            .group_id
+            .as_deref()
+            .and_then(|gid| name_by_id.get(gid).map(|n| (*n).to_string()))
+            .or_else(|| jstr(row, "category_name"));
+        item.poster_url = jstr(row, "cover").or_else(|| jstr(row, "stream_icon"));
+        item.rating = rating_label(row);
+        item.year = year_label(row);
+        item.plot = jstr(row, "plot").or_else(|| jstr(row, "description"));
+        items.push(item);
+    }
+    items
+}
+
+/// `get_vod_info` detail merged onto a list item: plot, poster,
+/// year, rating and the authoritative container extension from
+/// `movie_data`. Returns the enriched item (URL rebuilt when
+/// `config` is given and the extension changed).
+pub fn parse_xtream_vod_info(
+    v: &serde_json::Value,
+    mut item: VodItem,
+    config: Option<&XtreamConfig>,
+) -> VodItem {
+    let info = v.get("info").unwrap_or(v);
+    let movie_data = v.get("movie_data").unwrap_or(info);
+    if let Some(plot) = jstr(info, "plot")
+        .or_else(|| jstr(info, "description"))
+        .or_else(|| jstr(movie_data, "plot"))
+    {
+        item.plot = Some(plot);
+    }
+    if item.poster_url.is_none() {
+        item.poster_url = jstr(info, "movie_image")
+            .or_else(|| jstr(info, "cover_big"))
+            .or_else(|| jstr(info, "cover"));
+    }
+    if item.year.is_none() {
+        item.year = year_label(info);
+    }
+    if item.rating.is_none() {
+        item.rating = rating_label(info);
+    }
+    if let Some(ext) = clean_ext(
+        jstr(movie_data, "container_extension")
+            .or_else(|| jstr(info, "container_extension")),
+    ) {
+        item.container_ext = Some(ext);
+    }
+    if let (Some(config), Some(provider_id)) = (config, item.provider_id().map(str::to_string)) {
+        item.url = Some(config.movie_url(
+            &provider_id,
+            item.container_ext.as_deref().unwrap_or("mp4"),
+        ));
+    }
+    item
+}
+
+/// `get_series_info` → (enriched item, episodes sorted by
+/// season/number). Episodes arrive as a season-keyed map
+/// (`episodes: {"1": [...]}`) on most panels, a flat array on
+/// some; both are read. With `config`, episode URLs are built.
+pub fn parse_xtream_series_info(
+    v: &serde_json::Value,
+    mut item: VodItem,
+    config: Option<&XtreamConfig>,
+) -> (VodItem, Vec<Episode>) {
+    let info = v.get("info").unwrap_or(v);
+    if let Some(plot) = jstr(info, "plot").or_else(|| jstr(info, "description")) {
+        item.plot = Some(plot);
+    }
+    if item.poster_url.is_none() {
+        item.poster_url = jstr(info, "cover").or_else(|| jstr(info, "cover_big"));
+    }
+    if item.year.is_none() {
+        item.year = year_label(info);
+    }
+    if item.rating.is_none() {
+        item.rating = rating_label(info);
+    }
+    let mut episodes: Vec<Episode> = Vec::new();
+    let push_row = |row: &serde_json::Value, season_hint: Option<u32>, episodes: &mut Vec<Episode>| {
+        let Some(episode_id) = jid(row, "id") else {
+            return;
+        };
+        let season = ju32(row, "season").or(season_hint).unwrap_or(1);
+        let number = ju32(row, "episode_num")
+            .or_else(|| ju32(row, "episode"))
+            .unwrap_or((episodes.len() + 1) as u32);
+        let ep_info = row.get("info").unwrap_or(row);
+        let ext = clean_ext(jstr(row, "container_extension"));
+        episodes.push(Episode {
+            id: format!("xtream-episode:{episode_id}"),
+            title: jstr(row, "title").unwrap_or_default(),
+            season,
+            number,
+            plot: jstr(ep_info, "plot").or_else(|| jstr(row, "plot")),
+            duration_label: jstr(ep_info, "duration"),
+            container_ext: ext.clone(),
+            url: config.map(|c| {
+                c.episode_url(&episode_id, ext.as_deref().unwrap_or("mp4"))
+            }),
+            resolve_cmd: None,
+            series_param: None,
+        });
+    };
+    match v.get("episodes") {
+        Some(serde_json::Value::Object(seasons)) => {
+            for (season_key, rows) in seasons {
+                let season_hint = season_key.trim().parse::<u32>().ok();
+                if let Some(rows) = rows.as_array() {
+                    for row in rows {
+                        push_row(row, season_hint, &mut episodes);
+                    }
+                }
+            }
+        }
+        Some(serde_json::Value::Array(rows)) => {
+            for row in rows {
+                push_row(row, None, &mut episodes);
+            }
+        }
+        _ => {}
+    }
+    episodes.sort_by_key(|e| (e.season, e.number));
+    episodes.truncate(MAX_VOD_ITEMS);
+    (item, episodes)
+}
+
+impl StalkerConfig {
+    /// VOD categories: `type=vod&action=get_categories`.
+    pub fn vod_categories_request(&self, session: &StalkerSession) -> StalkerRequest {
+        self.request(
+            &[
+                ("type", "vod"),
+                ("action", "get_categories"),
+                ("JsHttpRequest", "1-xml"),
+            ],
+            Some(&session.token),
+        )
+    }
+    /// Paged VOD list: `type=vod&action=get_ordered_list`.
+    /// `category_id` `"*"` = all; `movie_id` opens one series
+    /// item's seasons/episodes behind it.
+    pub fn vod_ordered_list_request(
+        &self,
+        session: &StalkerSession,
+        category_id: Option<&str>,
+        movie_id: Option<&str>,
+        page: u32,
+    ) -> StalkerRequest {
+        let mut owned: Vec<(String, String)> = vec![
+            ("type".into(), "vod".into()),
+            ("action".into(), "get_ordered_list".into()),
+            ("category".into(), category_id.unwrap_or("*").to_string()),
+            ("fav".into(), "0".into()),
+            ("sortby".into(), "added".into()),
+            ("hd".into(), "0".into()),
+            ("not_ended".into(), "0".into()),
+            ("p".into(), page.to_string()),
+            ("JsHttpRequest".into(), "1-xml".into()),
+        ];
+        if let Some(movie_id) = movie_id {
+            owned.push(("movie_id".into(), movie_id.to_string()));
+        }
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        self.request(&refs, Some(&session.token))
+    }
+    /// Typed create_link: `type=itv|vod`, `series` carries the
+    /// episode number for series items (`0` otherwise). Fresh
+    /// link every play — never stored.
+    pub fn create_link_typed_request(
+        &self,
+        session: &StalkerSession,
+        kind: &str,
+        cmd: &str,
+        series: &str,
+    ) -> StalkerRequest {
+        self.request(
+            &[
+                ("type", kind),
+                ("action", "create_link"),
+                ("cmd", cmd),
+                ("series", series),
+                ("forced_storage", "0"),
+                ("disable_ad", "0"),
+                ("download", "0"),
+                ("force_ch_link_check", "0"),
+                ("JsHttpRequest", "1-xml"),
+            ],
+            Some(&session.token),
+        )
+    }
+}
+
+/// Stalker `get_categories` (vod) → groups. Same shapes as
+/// genres; the `"*"` pseudo-category is a filter, dropped.
+pub fn parse_stalker_vod_categories(v: &serde_json::Value) -> Vec<Group> {
+    parse_stalker_genres(v)
+}
+
+fn stalker_poster(row: &serde_json::Value, config: Option<&StalkerConfig>) -> Option<String> {
+    let raw = jstr(row, "screenshot_uri")
+        .or_else(|| jstr(row, "pic"))
+        .or_else(|| jstr(row, "cover"))
+        .or_else(|| jstr(row, "logo"))?;
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        Some(raw)
+    } else if let Some(config) = config {
+        Some(format!(
+            "{}/{}",
+            config.origin(),
+            raw.trim_start_matches('/')
+        ))
+    } else {
+        Some(raw)
+    }
+}
+
+/// One page of Stalker VOD rows. `is_series` splits movies from
+/// series; the caller keeps the section it asked for. Cmds stay
+/// as `resolve_cmd` (fresh create_link at play), except a cmd
+/// that already carries a non-temporary URL.
+pub fn parse_stalker_vod_items(
+    v: &serde_json::Value,
+    config: Option<&StalkerConfig>,
+    categories: &[Group],
+) -> Vec<VodItem> {
+    let Some(rows) = jarray(v, &["data"]) else {
+        return Vec::new();
+    };
+    let name_by_id = category_name_map(categories);
+    let mut items = Vec::with_capacity(rows.len().min(MAX_VOD_ITEMS));
+    for row in rows.iter().take(MAX_VOD_ITEMS) {
+        let Some(id) = jid(row, "id") else {
+            continue;
+        };
+        let is_series = jbool(row, "is_series");
+        let kind = if is_series {
+            VodKind::Series
+        } else {
+            VodKind::Movie
+        };
+        let mut item = VodItem::new(
+            format!(
+                "{}:{id}",
+                if is_series {
+                    "stalker-series"
+                } else {
+                    "stalker-vod"
+                }
+            ),
+            kind,
+            jstr(row, "name")
+                .or_else(|| jstr(row, "o_name"))
+                .unwrap_or_else(|| format!("عمل {id}")),
+        );
+        item.is_series = is_series;
+        item.group_id = jid(row, "category_id").filter(|g| g != "*");
+        item.group = item
+            .group_id
+            .as_deref()
+            .and_then(|gid| name_by_id.get(gid).map(|n| (*n).to_string()))
+            .or_else(|| jstr(row, "category_name"));
+        item.poster_url = stalker_poster(row, config);
+        item.rating = rating_label(row);
+        item.year = year_label(row);
+        item.plot = jstr(row, "description").or_else(|| jstr(row, "descr"));
+        if let Some(cmd) = jstr(row, "cmd") {
+            let tmp_link =
+                jbool(row, "use_http_tmp_link") || jbool(row, "use_load_balancing");
+            match stalker_cmd_url(&cmd) {
+                Some(url) if !tmp_link && !is_series => item.url = Some(url),
+                _ => item.resolve_cmd = Some(cmd),
+            }
+        }
+        items.push(item);
+    }
+    items
+}
+
+/// Episodes behind one Stalker series item. Portal shapes:
+/// rows with a `series` array of episode numbers sharing one
+/// cmd (create_link `series=<n>` picks the episode), season
+/// rows, or plain episode rows with their own cmd. All become
+/// flat episodes sorted by season/number.
+pub fn parse_stalker_episodes(
+    v: &serde_json::Value,
+    parent: &VodItem,
+) -> Vec<Episode> {
+    let Some(rows) = jarray(v, &["data"]) else {
+        return Vec::new();
+    };
+    let mut episodes: Vec<Episode> = Vec::new();
+    for row in rows.iter().take(MAX_VOD_ITEMS) {
+        let cmd = jstr(row, "cmd").or_else(|| parent.resolve_cmd.clone());
+        let season = ju32(row, "season_id")
+            .or_else(|| ju32(row, "season"))
+            .unwrap_or(1);
+        let name = jstr(row, "name").unwrap_or_default();
+        // `series: [1,2,3]` — one row expands to its episodes.
+        let series_numbers: Vec<u32> = match row.get("series") {
+            Some(serde_json::Value::Array(values)) => values
+                .iter()
+                .filter_map(|value| value_to_id(value).and_then(|s| s.parse().ok()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !series_numbers.is_empty() {
+            for number in series_numbers {
+                episodes.push(Episode {
+                    id: format!("{}:s{season}e{number}", parent.id),
+                    title: String::new(),
+                    season,
+                    number,
+                    plot: None,
+                    duration_label: None,
+                    container_ext: None,
+                    url: None,
+                    resolve_cmd: cmd.clone(),
+                    series_param: Some(number.to_string()),
+                });
+            }
+            continue;
+        }
+        // Plain episode row (own cmd). Season-only rows without a
+        // cmd and without episodes are containers, not playable.
+        let Some(cmd) = cmd else { continue };
+        let number = ju32(row, "series_number")
+            .or_else(|| ju32(row, "episode"))
+            .or_else(|| ju32(row, "number"))
+            .unwrap_or((episodes.len() + 1) as u32);
+        episodes.push(Episode {
+            id: format!(
+                "{}:s{season}e{number}",
+                parent.id
+            ),
+            title: name,
+            season,
+            number,
+            plot: jstr(row, "description").or_else(|| jstr(row, "descr")),
+            duration_label: jstr(row, "duration"),
+            container_ext: None,
+            url: None,
+            resolve_cmd: Some(cmd),
+            series_param: Some(number.to_string()),
+        });
+    }
+    episodes.sort_by_key(|e| (e.season, e.number));
+    episodes.dedup_by(|a, b| a.season == b.season && a.number == b.number);
+    episodes
+}
+
+/// Groups with counts derived from VOD items (provider order
+/// preserved by seeding, like channels).
+pub fn vod_groups(items: &[VodItem], seeded: &[Group]) -> Vec<Group> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        if let Some(gid) = &item.group_id {
+            *counts.entry(gid.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    for group in seeded {
+        if let Some(&count) = counts.get(&group.id) {
+            if count > 0 && seen.insert(group.id.clone(), ()).is_none() {
+                groups.push(Group {
+                    channel_count: count,
+                    ..group.clone()
+                });
+            }
+        }
+    }
+    for item in items {
+        if let (Some(gid), Some(name)) = (&item.group_id, &item.group) {
+            if seen.insert(gid.clone(), ()).is_none() {
+                groups.push(Group {
+                    id: gid.clone(),
+                    name: name.clone(),
+                    channel_count: counts.get(gid).copied().unwrap_or(0),
+                });
+            }
+        }
+    }
+    groups
+}
+
+/// Search/filter VOD items by group, favourites and query
+/// (same Arabic normalization as channels). Returns indices so
+/// the UI windows the model instead of cloning 50k items.
+pub fn filter_vod_indices(
+    items: &[VodItem],
+    group_id: Option<&str>,
+    favorites: Option<&Favorites>,
+    playlist_id: &str,
+    query: &str,
+) -> Vec<usize> {
+    let q = normalize_search(query);
+    let mut scored: Vec<(u8, usize)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(gid) = group_id.filter(|g| !g.is_empty()) {
+            if item.group_id.as_deref() != Some(gid) {
+                continue;
+            }
+        }
+        if let Some(favorites) = favorites {
+            if !favorites.contains(playlist_id, &item.id) {
+                continue;
+            }
+        }
+        if q.is_empty() {
+            scored.push((0, index));
+            continue;
+        }
+        let name = normalize_search(&item.name);
+        let rank = if name == q {
+            0
+        } else if name.starts_with(&q) {
+            1
+        } else if name.split(' ').any(|w| w.starts_with(&q)) {
+            2
+        } else if name.contains(&q) {
+            3
+        } else if item
+            .group
+            .as_deref()
+            .is_some_and(|g| normalize_search(g).contains(&q))
+        {
+            4
+        } else {
+            continue;
+        };
+        scored.push((rank, index));
+    }
+    if !q.is_empty() {
+        scored.sort_by_key(|(rank, index)| (*rank, *index));
+    }
+    scored.into_iter().map(|(_, index)| index).collect()
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5027,9 +5819,9 @@ mod tests {
             .find(|g| g.name == "رياضة")
             .unwrap()
             .clone();
-        let filtered = filter_channels(&playlist, Some(&sports), None, "الاولي");
+        let filtered = filter_channels(&playlist, Some(&sports), None, "الاولي", false);
         assert_eq!(filtered.len(), 1);
-        let none = filter_channels(&playlist, Some(&sports), Some(&favorites), "");
+        let none = filter_channels(&playlist, Some(&sports), Some(&favorites), "", false);
         assert!(none.is_empty());
     }
 
@@ -5844,5 +6636,233 @@ mod tests {
         assert_eq!(idx, [1, 0, 2]);
         assert_eq!(ChannelSort::from_key("name"), ChannelSort::Name);
         assert_eq!(ChannelSort::Provider.next(), ChannelSort::Number);
+    }
+    #[test]
+    fn xtream_archive_flag_without_declared_days_still_offers_catchup() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "u", "p").unwrap();
+        let v = json!([
+            {"stream_id": 1, "name": "أرشيف بلا أيام", "tv_archive": 1},
+            {"stream_id": 2, "name": "بلا أرشيف", "tv_archive": 0},
+            {"stream_id": 3, "name": "أرشيف بأيام", "tv_archive": 1, "tv_archive_duration": 7}
+        ]);
+        let channels = parse_xtream_live_streams(&v, Some(&cfg), "ts", &[]);
+        assert!(channels[0].has_catchup());
+        assert_eq!(channels[0].catchup_days, None);
+        assert!(!channels[1].has_catchup());
+        assert_eq!(channels[2].catchup_days, Some(7));
+        // Typed-bytes path agrees.
+        let bytes = serde_json::to_vec(&v).unwrap();
+        let typed = parse_xtream_live_streams_bytes(&bytes, Some(&cfg), "ts", &[]).unwrap();
+        assert!(typed[0].has_catchup());
+        assert!(!typed[1].has_catchup());
+        // Archive-only filter keeps exactly the archive channels.
+        let playlist = Playlist::new("p", "p", PlaylistKind::Xtream, channels);
+        let filtered = filter_channels(&playlist, None, None, "", true);
+        assert_eq!(filtered.len(), 2);
+    }
+
+    #[test]
+    fn m3u_keeps_every_epg_source() {
+        let text = "#EXTM3U url-tvg=\"http://a.example/g.xml,http://b.example/g.xml.gz\" x-tvg-url=\"http://c.example/g.xml\"\n\
+                    #EXTINF:-1 tvg-id=\"ch1\",قناة\nhttp://h.example/1.ts\n";
+        let playlist = parse_m3u(text);
+        assert_eq!(playlist.epg_urls.len(), 3);
+        assert_eq!(
+            playlist.epg_url.as_deref(),
+            Some("http://a.example/g.xml")
+        );
+        // URLs are secret-bearing: never in Debug, never serialized.
+        assert!(!format!("{playlist:?}").contains("a.example/g.xml"));
+        let saved = serde_json::to_string(&playlist).unwrap();
+        assert!(!saved.contains("g.xml"));
+    }
+
+    #[test]
+    fn xtream_vod_and_series_parse_and_urls() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "u", "p").unwrap();
+        assert!(cfg.vod_streams_url(None).contains("action=get_vod_streams"));
+        assert!(cfg.series_info_url("9").contains("action=get_series_info"));
+        let categories = parse_xtream_categories(&json!([
+            {"category_id": "5", "category_name": "أكشن"}
+        ]));
+        let movies = parse_xtream_vod_streams(
+            &json!([{
+                "stream_id": 42, "name": "فيلم", "category_id": "5",
+                "stream_icon": "http://img.example/p.jpg",
+                "container_extension": "mkv", "rating": "8.25",
+                "release_date": "2024-05-01"
+            }]),
+            Some(&cfg),
+            &categories,
+        );
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].group.as_deref(), Some("أكشن"));
+        assert_eq!(movies[0].year.as_deref(), Some("2024"));
+        assert_eq!(movies[0].rating.as_deref(), Some("8.2"));
+        assert!(movies[0].url.as_deref().unwrap().ends_with("/42.mkv"));
+        // Secret URL never serializes or debugs.
+        assert!(!serde_json::to_string(&movies[0]).unwrap().contains("/movie/"));
+        assert!(!format!("{:?}", movies[0]).contains("/movie/"));
+
+        let enriched = parse_xtream_vod_info(
+            &json!({
+                "info": {"plot": "نبذة", "movie_image": "http://img.example/big.jpg"},
+                "movie_data": {"container_extension": "mp4"}
+            }),
+            movies[0].clone(),
+            Some(&cfg),
+        );
+        assert_eq!(enriched.plot.as_deref(), Some("نبذة"));
+        assert!(enriched.url.as_deref().unwrap().ends_with("/42.mp4"));
+
+        let series = parse_xtream_series_list(
+            &json!([{"series_id": 9, "name": "مسلسل", "category_id": "5", "cover": "http://img.example/s.jpg"}]),
+            &categories,
+        );
+        assert_eq!(series[0].kind, VodKind::Series);
+        let (item, episodes) = parse_xtream_series_info(
+            &json!({
+                "info": {"plot": "قصة"},
+                "episodes": {
+                    "2": [{"id": "202", "episode_num": 1, "title": "عودة", "container_extension": "mp4"}],
+                    "1": [
+                        {"id": "101", "episode_num": 1, "title": "بداية", "container_extension": "mkv"},
+                        {"id": "102", "episode_num": 2, "title": "ثانية"}
+                    ]
+                }
+            }),
+            series[0].clone(),
+            Some(&cfg),
+        );
+        assert_eq!(item.plot.as_deref(), Some("قصة"));
+        assert_eq!(episodes.len(), 3);
+        assert_eq!((episodes[0].season, episodes[0].number), (1, 1));
+        assert!(episodes[0].url.as_deref().unwrap().contains("/series/"));
+        assert!(!serde_json::to_string(&episodes[0]).unwrap().contains("/series/"));
+    }
+
+    #[test]
+    fn stalker_vod_series_and_episodes_parse() {
+        let sc = StalkerConfig::new("http://portal.example/c/", "00:1A:79:00:00:01").unwrap();
+        let session = StalkerSession {
+            token: "tok".into(),
+            random: None,
+        };
+        let req = sc.vod_ordered_list_request(&session, Some("*"), None, 2);
+        assert!(req.url.contains("type=vod"));
+        assert!(req.url.contains("p=2"));
+        let link = sc.create_link_typed_request(&session, "vod", "ffmpeg http://x/y", "3");
+        assert!(link.url.contains("series=3"));
+        assert!(!format!("{link:?}").contains("tok"));
+
+        let items = parse_stalker_vod_items(
+            &json!({"js": {"data": [
+                {"id": "10", "name": "فيلم بوابة", "is_series": 0,
+                 "cmd": "ffmpeg http://cdn.example/m.mp4", "use_http_tmp_link": 1,
+                 "screenshot_uri": "/shots/m.jpg", "category_id": "3"},
+                {"id": "11", "name": "مسلسل بوابة", "is_series": 1,
+                 "cmd": "ffmpeg http://cdn.example/s", "category_id": "3"}
+            ], "total_items": 2, "max_page_items": 14}}),
+            Some(&sc),
+            &[],
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, VodKind::Movie);
+        // Temporary link: cmd kept for fresh create_link, no URL.
+        assert!(items[0].url.is_none());
+        assert!(items[0].resolve_cmd.is_some());
+        assert!(items[0]
+            .poster_url
+            .as_deref()
+            .unwrap()
+            .starts_with("http://portal.example/"));
+        assert_eq!(items[1].kind, VodKind::Series);
+
+        let episodes = parse_stalker_episodes(
+            &json!({"js": {"data": [
+                {"id": "11", "name": "الموسم الأول", "season_id": 1,
+                 "cmd": "ffmpeg http://cdn.example/s", "series": [1, 2, 3]}
+            ]}}),
+            &items[1],
+        );
+        assert_eq!(episodes.len(), 3);
+        assert_eq!(episodes[1].series_param.as_deref(), Some("2"));
+        assert!(episodes[1].resolve_cmd.is_some());
+        assert!(!serde_json::to_string(&episodes[1]).unwrap().contains("cdn.example"));
+    }
+
+    #[test]
+    fn vod_filter_search_group_favorites() {
+        let mut a = VodItem::new("xtream-vod:1", VodKind::Movie, "ليلة الأكشن");
+        a.group_id = Some("5".into());
+        a.group = Some("أكشن".into());
+        let mut b = VodItem::new("xtream-vod:2", VodKind::Movie, "دراما هادئة");
+        b.group_id = Some("6".into());
+        let items = vec![a, b];
+        assert_eq!(filter_vod_indices(&items, Some("5"), None, "p", ""), vec![0]);
+        assert_eq!(filter_vod_indices(&items, None, None, "p", "اكشن"), vec![0]);
+        let mut favorites = Favorites::default();
+        favorites.toggle("p", "xtream-vod:2");
+        assert_eq!(
+            filter_vod_indices(&items, None, Some(&favorites), "p", ""),
+            vec![1]
+        );
+        let groups = vod_groups(
+            &items,
+            &[Group {
+                id: "5".into(),
+                name: "أكشن".into(),
+                channel_count: 0,
+            }],
+        );
+        assert_eq!(groups[0].channel_count, 1);
+    }
+
+    /// Regression fixture at the owner's real scale: 20,464
+    /// channels in 263 groups. Parse + group + filter + search
+    /// must stay correct and bounded (the 20k crash class).
+    #[test]
+    fn fixture_20464_channels_263_groups() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "u", "p").unwrap();
+        let categories_json: Vec<serde_json::Value> = (0..263)
+            .map(|g| json!({"category_id": g.to_string(), "category_name": format!("مجموعة {g}")}))
+            .collect();
+        let categories = parse_xtream_categories(&json!(categories_json));
+        assert_eq!(categories.len(), 263);
+        let mut body = String::from("[");
+        for i in 0..20_464usize {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"stream_id\":{},\"name\":\"قناة {}\",\"category_id\":\"{}\",\"num\":{},\"tv_archive\":{},\"tv_archive_duration\":{}}}",
+                i + 1,
+                i,
+                i % 263,
+                i + 1,
+                if i % 3 == 0 { 1 } else { 0 },
+                if i % 9 == 0 { 7 } else { 0 }
+            ));
+        }
+        body.push(']');
+        let started = std::time::Instant::now();
+        let channels =
+            parse_xtream_live_streams_bytes(body.as_bytes(), Some(&cfg), "ts", &categories)
+                .expect("typed parse");
+        let parse_ms = started.elapsed().as_millis();
+        assert_eq!(channels.len(), 20_464);
+        let playlist = xtream_playlist_from_channels("p", "p", &cfg, categories, channels);
+        assert_eq!(playlist.groups.len(), 263);
+        assert_eq!(
+            playlist.groups.iter().map(|g| g.channel_count).sum::<usize>(),
+            20_464
+        );
+        // Archive flag without declared days (i%3==0, i%9!=0) counts.
+        let archive = filter_channels(&playlist, None, None, "", true);
+        assert_eq!(archive.len(), (0..20_464usize).filter(|i| i % 3 == 0).count());
+        let found = filter_channels(&playlist, None, None, "قناة 20463", false);
+        assert_eq!(found.len(), 1);
+        // Generous bound: catches quadratic regressions, not CI noise.
+        assert!(parse_ms < 10_000, "parse took {parse_ms}ms");
     }
 }

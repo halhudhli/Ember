@@ -92,6 +92,7 @@ export struct TileItem {
     image: image,
     has-image: bool,
     wide: bool,
+    badge: string,       // "أرشيف" on catch-up channels, "" hides it
 }
 
 // Trailers / external links row.
@@ -121,4 +122,5 @@ export struct ProgrammeItem {
     progress: float,
     can-play: bool,
     can-record: bool,
+    start-over: bool,    // live programme on an archive channel
 }

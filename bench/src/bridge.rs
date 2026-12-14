@@ -488,10 +488,43 @@ mod android {
         start_secs: f64,
         identity_json: &str,
     ) {
+        play_stream_with_record(
+            url,
+            title,
+            subtitle_url,
+            headers_json,
+            fallbacks_json,
+            start_secs,
+            identity_json,
+            "",
+        )
+    }
+
+    /// Like [`play_stream`], plus a live-recording file path:
+    /// mpv `stream-record` writes the playing stream there (one
+    /// connection, no second download). "" = no recording.
+    pub fn play_stream_with_record(
+        url: &str,
+        title: &str,
+        subtitle_url: &str,
+        headers_json: &str,
+        fallbacks_json: &str,
+        start_secs: f64,
+        identity_json: &str,
+        record_path: &str,
+    ) {
         let Some(vm) = VM.get() else { return };
         let Ok(mut env) = vm.attach_current_thread() else { return };
         let Some(class) = bridge_class(&mut env) else { return };
-        let strs: Vec<_> = [url, title, subtitle_url, headers_json, fallbacks_json, identity_json]
+        let strs: Vec<_> = [
+            url,
+            title,
+            subtitle_url,
+            headers_json,
+            fallbacks_json,
+            identity_json,
+            record_path,
+        ]
             .iter()
             .map(|s| env.new_string(s))
             .collect();
@@ -499,16 +532,16 @@ mod android {
             return;
         }
         let objs: Vec<_> = strs.into_iter().map(|s| s.unwrap()).collect();
-        // (url,title,subtitle,headers,fallbacks,start,identity)
+        // (url,title,subtitle,headers,fallbacks,start,identity,recordPath)
         let args: Vec<JValue> = objs[..5]
             .iter()
             .map(|o| JValue::Object(o))
             .chain([JValue::Double(start_secs)])
-            .chain([JValue::Object(&objs[5])])
+            .chain([JValue::Object(&objs[5]), JValue::Object(&objs[6])])
             .collect();
         if env.call_static_method(
             &class, "playStream",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;DLjava/lang/String;)V",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;DLjava/lang/String;Ljava/lang/String;)V",
             &args,
         ).is_err() {
             let _ = env.exception_clear();
@@ -889,6 +922,17 @@ pub fn open_bench() {}
 pub fn open_diagnostics() {}
 #[cfg(not(target_os = "android"))]
 pub fn play_stream(_u: &str, _t: &str, _s: &str, _h: &str, _f: &str, _start: f64, _id: &str) {}
+pub fn play_stream_with_record(
+    _u: &str,
+    _t: &str,
+    _s: &str,
+    _h: &str,
+    _f: &str,
+    _start: f64,
+    _id: &str,
+    _record: &str,
+) {
+}
 #[cfg(not(target_os = "android"))]
 pub fn open_url(_url: &str) {}
 #[cfg(not(target_os = "android"))]

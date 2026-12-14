@@ -72,11 +72,14 @@ ureq remains the host-test fallback.
 ## Ideas credited
 
 - **Tuvora** (GPL-3.0) — the live-TV catch-up/recording behaviour
-  in 0.5.3-phase4 follows conventions Tuvora documents: M3U
+  in 0.5.3/0.5.4-phase4 follows conventions Tuvora documents: M3U
   catch-up schemes (`default`/`append`/`shift`/`flussonic`/`xc`
   templates), the Xtream timeshift URL ladder with panel-clock
   offset, `get_simple_data_table` archive flags, Stalker
   `get_epg_info`/`get_short_epg` with fresh `create_link` links,
-  and the 12h EPG cache that keeps the old guide on failure. No
+  the 12h EPG cache that keeps the old guide on failure, Xtream/
+  Stalker VOD+series section conventions, bounded load stages,
+  freeze/reconnect thresholds, manual live recording, and
+  per-playlist UA/DNS/auto-refresh options. No
   Tuvora code was copied; the implementation is EMBER's own
   Rust/Slint, and EMBER is GPL-3.0-or-later like Tuvora.

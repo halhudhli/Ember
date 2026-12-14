@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{get_json_timeout, now_unix, tmdb_get, tmdb_resolve, CoreError, Secret};
+use crate::core::{now_unix, tmdb_get, tmdb_resolve, CoreError, Secret};
+use crate::policy::{self, LoadStage, StageOutcome, StageTimings};
 use crate::iptv::{self, Channel, EpgProgram, Playlist, PlaylistKind};
 use crate::upcoming::{
     self, anime_season_for_date, civil_date_at, episode_type_is_finale, is_season_finale,
@@ -83,20 +84,74 @@ pub struct PlaylistConfig {
     pub mac: String,
     #[serde(default)]
     pub health_opt_in: bool,
+    /// Per-playlist User-Agent ("" = EMBER default). Applied to
+    /// fetches and to playback headers.
+    #[serde(default)]
+    pub user_agent: String,
+    /// Per-playlist DNS choice key ("" system, else server IP;
+    /// see `policy::DnsChoice`). Applied to Rust fetches via a
+    /// custom ureq resolver; mpv playback keeps system DNS.
+    #[serde(default)]
+    pub dns: String,
+    /// Extra XMLTV guide URL tried alongside the advertised
+    /// sources. May embed credentials: encrypted store only,
+    /// host-only in Debug.
+    #[serde(default)]
+    pub extra_epg_url: String,
+    /// Manual EPG offset, minutes (30-min steps, ±12h).
+    #[serde(default)]
+    pub epg_offset_min: i32,
+    /// Guide regions kept (`"SA,EG"`; "" = all).
+    #[serde(default)]
+    pub epg_regions: String,
+    /// Manual EPG mapping: channel id -> guide channel key.
+    /// Non-secret (ids/names only), persisted with the config.
+    #[serde(default)]
+    pub epg_mapping: HashMap<String, String>,
+    /// Catch-up time correction, minutes (30-min steps, ±4h).
+    #[serde(default)]
+    pub catchup_correction_min: i32,
+    /// Prefer m3u8 for catch-up (seekable), TS fallback ladder.
+    #[serde(default = "default_true")]
+    pub prefer_m3u8_catchup: bool,
+    /// Background auto-refresh interval, hours (0 = manual).
+    #[serde(default)]
+    pub auto_refresh_hours: u32,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl PlaylistConfig {
-    pub fn new_m3u(id: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
+    fn base(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        kind: PlaylistKind,
+        url: impl Into<String>,
+    ) -> Self {
         PlaylistConfig {
             id: id.into(),
             name: name.into(),
-            kind: PlaylistKind::M3u,
+            kind,
             url: url.into(),
             username: String::new(),
             password: String::new(),
             mac: String::new(),
             health_opt_in: false,
+            user_agent: String::new(),
+            dns: String::new(),
+            extra_epg_url: String::new(),
+            epg_offset_min: 0,
+            epg_regions: String::new(),
+            epg_mapping: HashMap::new(),
+            catchup_correction_min: 0,
+            prefer_m3u8_catchup: true,
+            auto_refresh_hours: 0,
         }
+    }
+    pub fn new_m3u(id: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
+        PlaylistConfig::base(id, name, PlaylistKind::M3u, url)
     }
     pub fn new_xtream(
         id: impl Into<String>,
@@ -105,16 +160,10 @@ impl PlaylistConfig {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        PlaylistConfig {
-            id: id.into(),
-            name: name.into(),
-            kind: PlaylistKind::Xtream,
-            url: url.into(),
-            username: username.into(),
-            password: password.into(),
-            mac: String::new(),
-            health_opt_in: false,
-        }
+        let mut config = PlaylistConfig::base(id, name, PlaylistKind::Xtream, url);
+        config.username = username.into();
+        config.password = password.into();
+        config
     }
     pub fn new_stalker(
         id: impl Into<String>,
@@ -122,16 +171,9 @@ impl PlaylistConfig {
         url: impl Into<String>,
         mac: impl Into<String>,
     ) -> Self {
-        PlaylistConfig {
-            id: id.into(),
-            name: name.into(),
-            kind: PlaylistKind::Stalker,
-            url: url.into(),
-            username: String::new(),
-            password: String::new(),
-            mac: mac.into(),
-            health_opt_in: false,
-        }
+        let mut config = PlaylistConfig::base(id, name, PlaylistKind::Stalker, url);
+        config.mac = mac.into();
+        config
     }
 
     /// Smart-paste normalization: whatever was pasted into `url`
@@ -228,6 +270,18 @@ impl fmt::Debug for PlaylistConfig {
             .field("password", &present(&self.password))
             .field("mac", &present(&self.mac))
             .field("health_opt_in", &self.health_opt_in)
+            .field("user_agent_len", &self.user_agent.len())
+            .field("dns", &self.dns)
+            .field(
+                "extra_epg_url",
+                &iptv::redact_url_host(&self.extra_epg_url),
+            )
+            .field("epg_offset_min", &self.epg_offset_min)
+            .field("epg_regions", &self.epg_regions)
+            .field("epg_mapping", &self.epg_mapping.len())
+            .field("catchup_correction_min", &self.catchup_correction_min)
+            .field("prefer_m3u8_catchup", &self.prefer_m3u8_catchup)
+            .field("auto_refresh_hours", &self.auto_refresh_hours)
             .finish()
     }
 }
@@ -276,23 +330,206 @@ fn map_core_error(e: CoreError) -> String {
     }
 }
 
-/// Private pooled agent for text/POST/probe (see module docs).
+/// Per-playlist fetch options carried on the worker thread
+/// (thread-local, set by [`with_fetch_options`] at every public
+/// entry point and inside spawned guide threads). This is how a
+/// playlist's User-Agent / DNS / EPG offset / regions reach the
+/// shared HTTP helpers without threading a config through every
+/// call — the helpers below are only ever called under it or
+/// with defaults.
+#[derive(Clone, Default)]
+pub struct FetchOptions {
+    pub user_agent: String,
+    pub dns: policy::DnsChoice,
+    pub epg_offset_min: i32,
+    pub epg_regions: String,
+}
+
+impl FetchOptions {
+    pub fn from_config(config: &PlaylistConfig) -> Self {
+        FetchOptions {
+            user_agent: config.user_agent.trim().to_string(),
+            dns: policy::DnsChoice::from_key(&config.dns),
+            epg_offset_min: policy::clamp_epg_offset(config.epg_offset_min),
+            epg_regions: config.epg_regions.clone(),
+        }
+    }
+}
+
+thread_local! {
+    static FETCH_OPTIONS: std::cell::RefCell<FetchOptions> =
+        const { std::cell::RefCell::new(FetchOptions {
+            user_agent: String::new(),
+            dns: policy::DnsChoice::System,
+            epg_offset_min: 0,
+            epg_regions: String::new(),
+        }) };
+}
+
+pub fn with_fetch_options<T>(config: &PlaylistConfig, f: impl FnOnce() -> T) -> T {
+    let options = FetchOptions::from_config(config);
+    FETCH_OPTIONS.with(|cell| {
+        let previous = cell.replace(options);
+        let out = f();
+        cell.replace(previous);
+        out
+    })
+}
+
+fn current_options() -> FetchOptions {
+    FETCH_OPTIONS.with(|cell| cell.borrow().clone())
+}
+
+/// Plain-DNS resolver for a chosen DNS server (UDP/53, A+AAAA).
+/// Falls back to the system resolver on any failure so a bad
+/// choice degrades to normal behaviour instead of no network.
+/// Used only for Rust fetches; mpv keeps the system resolver.
+#[derive(Debug)]
+struct CustomDnsResolver {
+    server: std::net::IpAddr,
+}
+
+impl CustomDnsResolver {
+    fn query(&self, host: &str, qtype: u16) -> Vec<std::net::IpAddr> {
+        use std::net::UdpSocket;
+        let Some(packet) = policy::dns_query_packet(0x4542, host, qtype) else {
+            return Vec::new();
+        };
+        let bind: std::net::SocketAddr = if self.server.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        let Ok(socket) = UdpSocket::bind(bind) else {
+            return Vec::new();
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+        if socket
+            .send_to(&packet, std::net::SocketAddr::new(self.server, 53))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut buf = [0u8; 2048];
+        match socket.recv(&mut buf) {
+            Ok(n) => policy::dns_response_addrs(&buf[..n]),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl ureq::unversioned::resolver::Resolver for CustomDnsResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let authority = uri
+            .authority()
+            .ok_or(ureq::Error::HostNotFound)?;
+        let host = authority.host();
+        let port = authority
+            .port_u16()
+            .or_else(|| match uri.scheme_str() {
+                Some("https") => Some(443),
+                Some("http") => Some(80),
+                _ => None,
+            })
+            .ok_or(ureq::Error::HostNotFound)?;
+        // IP literals need no DNS at all.
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let mut result = self.empty();
+            result.push(std::net::SocketAddr::new(ip, port));
+            return Ok(result);
+        }
+        let mut addrs = self.query(host, 1);
+        addrs.extend(self.query(host, 28));
+        if addrs.is_empty() {
+            // Honest fallback: system resolver, same as default.
+            return ureq::unversioned::resolver::DefaultResolver::default()
+                .resolve(uri, config, timeout);
+        }
+        let mut result = self.empty();
+        for ip in addrs.into_iter().take(16) {
+            result.push(std::net::SocketAddr::new(ip, port));
+        }
+        Ok(result)
+    }
+}
+
+/// Pooled agent for the current thread's fetch options, cached
+/// per (user-agent, DNS) pair. Text/POST/probe/VOD/guide all go
+/// through here so per-playlist options apply everywhere.
 fn agent() -> ureq::Agent {
     use std::sync::OnceLock;
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT
-        .get_or_init(|| {
-            ureq::Agent::config_builder()
-                .timeout_connect(Some(Duration::from_secs(5)))
-                .timeout_global(Some(Duration::from_secs(20)))
-                .max_idle_connections(16)
-                .max_idle_connections_per_host(4)
-                .user_agent(crate::core::USER_AGENT)
-                .http_status_as_error(false)
-                .build()
-                .into()
-        })
-        .clone()
+    static AGENTS: OnceLock<Mutex<HashMap<(String, &'static str), ureq::Agent>>> =
+        OnceLock::new();
+    let options = current_options();
+    let key = (options.user_agent.clone(), options.dns.key());
+    let agents = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = agents.lock() {
+        if let Some(agent) = map.get(&key) {
+            return agent.clone();
+        }
+    }
+    let ua = if options.user_agent.is_empty() {
+        crate::core::USER_AGENT.to_string()
+    } else {
+        options.user_agent.clone()
+    };
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_resolve(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(4)
+        .user_agent(&ua)
+        .http_status_as_error(false)
+        .build();
+    let agent = match options.dns.server() {
+        Some(server) => ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            CustomDnsResolver { server },
+        ),
+        None => ureq::Agent::new_with_config(config),
+    };
+    if let Ok(mut map) = agents.lock() {
+        // Bounded cache: a handful of playlists, not a leak.
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(key, agent.clone());
+    }
+    agent
+}
+
+/// Time a separate DNS lookup for the perf lab (ureq does not
+/// expose its own resolve/connect/TTFB split; this measures
+/// the resolver honestly and labels it as such).
+fn measure_dns_ms(url: &str) -> Option<u64> {
+    use std::net::ToSocketAddrs;
+    let host_port = url.split("://").nth(1)?.split(['/', '?', '#']).next()?;
+    let host = host_port.rsplit('@').next().unwrap_or(host_port);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let options = current_options();
+    let started = Instant::now();
+    let resolved = match options.dns.server() {
+        Some(server) => {
+            let resolver = CustomDnsResolver { server };
+            !resolver.query(host, 1).is_empty()
+        }
+        None => format!("{host}:443")
+            .to_socket_addrs()
+            .map(|mut iter| iter.next().is_some())
+            .unwrap_or(false),
+    };
+    resolved.then(|| started.elapsed().as_millis() as u64)
 }
 
 fn read_capped(resp: ureq::http::Response<ureq::Body>, cap: usize) -> Result<Vec<u8>, String> {
@@ -327,6 +564,19 @@ fn get_bytes_status(
     headers: &[(&str, &str)],
     timeout_secs: u64,
 ) -> Result<(u16, Vec<u8>), String> {
+    let (status, body, _, _) = get_bytes_status_timed(url, cap, headers, timeout_secs)?;
+    Ok((status, body))
+}
+
+/// Timed variant for the perf lab: `(status, body, headers_ms,
+/// body_ms)` where headers_ms is connect+TLS+first-response
+/// combined (ureq exposes no finer split — labelled honestly).
+fn get_bytes_status_timed(
+    url: &str,
+    cap: usize,
+    headers: &[(&str, &str)],
+    timeout_secs: u64,
+) -> Result<(u16, Vec<u8>, u64, u64), String> {
     if !is_http_url(url) {
         return Err(iptv::IptvError::InvalidUrl.arabic());
     }
@@ -334,14 +584,23 @@ fn get_bytes_status(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
+    let started = Instant::now();
     let resp = req
         .config()
         .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
         .build()
         .call()
         .map_err(|_| arabic_network_error())?;
+    let headers_ms = started.elapsed().as_millis() as u64;
     let status = resp.status().as_u16();
-    Ok((status, read_capped(resp, cap)?))
+    let body_started = Instant::now();
+    let body = read_capped(resp, cap)?;
+    Ok((
+        status,
+        body,
+        headers_ms,
+        body_started.elapsed().as_millis() as u64,
+    ))
 }
 
 /// GET raw bytes with cap + explicit timeout. URL never logged.
@@ -491,6 +750,16 @@ fn guide_from_programmes(programmes: Vec<EpgProgram>, now: i64) -> EpgGuide {
 /// panel's guide covers far more than one playlist shows; handing
 /// the UI only the matchable slice cuts retained memory hard.
 pub fn prune_guide_to_playlist(guide: &mut EpgGuide, playlist: &Playlist) {
+    prune_guide_to_playlist_extra(guide, playlist, &[]);
+}
+
+/// Prune, additionally keeping manually-mapped guide keys so a
+/// mapping survives the memory cut.
+pub fn prune_guide_to_playlist_extra(
+    guide: &mut EpgGuide,
+    playlist: &Playlist,
+    extra_keys: &[String],
+) {
     let mut keys: HashSet<String> = HashSet::with_capacity(playlist.channels.len() * 2);
     for c in &playlist.channels {
         if let Some(epg_id) = c.epg_id.as_deref().filter(|s| !s.is_empty()) {
@@ -499,15 +768,42 @@ pub fn prune_guide_to_playlist(guide: &mut EpgGuide, playlist: &Playlist) {
         keys.insert(c.id.to_ascii_lowercase());
         keys.insert(c.name.to_ascii_lowercase());
     }
+    for key in extra_keys {
+        keys.insert(key.to_ascii_lowercase());
+    }
     guide.retain(|k, _| keys.contains(&k.to_ascii_lowercase()));
 }
 
-/// Best-effort XMLTV download+parse. Any failure (network, cap,
-/// gzip file body, empty guide) yields `None` so the caller keeps
-/// the previous/disk-cached guide instead of blanking it — a
-/// broken EPG must never block the channel list itself. Pruning
-/// happens inside the parse, before titles/descriptions allocate.
-fn fetch_xmltv_guide(url: &str) -> Option<EpgGuide> {
+/// Shift programme times by the playlist's manual EPG offset.
+pub fn shift_programmes(programmes: &mut [EpgProgram], offset_min: i32) {
+    let shift = policy::clamp_epg_offset(offset_min) as i64 * 60;
+    if shift != 0 {
+        for programme in programmes.iter_mut() {
+            programme.start_unix += shift;
+            programme.end_unix += shift;
+        }
+    }
+}
+
+/// A fetched guide plus its channel display names (for the
+/// manual EPG mapping picker). Names are non-secret.
+#[derive(Debug, Clone, Default)]
+pub struct GuideData {
+    pub guide: EpgGuide,
+    pub names: HashMap<String, String>,
+}
+
+impl GuideData {
+    pub fn programme_count(&self) -> usize {
+        self.guide.values().map(|rows| rows.len()).sum()
+    }
+}
+
+/// Best-effort XMLTV download+parse of ONE source. Failure
+/// yields `None` so other sources / the cached guide stand.
+/// Region retention and the manual offset apply here, at
+/// ingest, so retained memory is only what the owner kept.
+fn fetch_xmltv_guide(url: &str) -> Option<GuideData> {
     let bytes = get_bytes_capped(
         url,
         XMLTV_CAP,
@@ -515,43 +811,110 @@ fn fetch_xmltv_guide(url: &str) -> Option<EpgGuide> {
         45,
     )
     .ok()?;
-    // `.gz` file body (Content-Encoding is already decoded by
-    // ureq): inflate with a hard output cap, no extra dependency.
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        match iptv::gunzip_capped(&bytes, XMLTV_CAP) {
-            Some(inflated) => inflated,
-            None => return None,
-        }
+        iptv::gunzip_capped(&bytes, XMLTV_CAP)?
     } else {
         bytes
     };
-    let programmes = {
+    let parsed = {
         let text = String::from_utf8_lossy(&bytes);
-        iptv::parse_xmltv_pruned(&text, now_unix()).programmes
+        iptv::parse_xmltv_pruned(&text, now_unix())
     };
     drop(bytes);
+    let options = current_options();
+    let regions = policy::parse_regions(&options.epg_regions);
+    let mut names: HashMap<String, String> = HashMap::new();
+    for channel in &parsed.channels {
+        if policy::region_matches(&channel.id, &channel.name, &regions) {
+            names.entry(channel.id.clone()).or_insert_with(|| {
+                if channel.name.trim().is_empty() {
+                    channel.id.clone()
+                } else {
+                    channel.name.clone()
+                }
+            });
+        }
+    }
+    let mut programmes: Vec<EpgProgram> = parsed
+        .programmes
+        .into_iter()
+        .filter(|p| {
+            regions.is_empty()
+                || names.contains_key(&p.channel_id)
+                || policy::region_matches(&p.channel_id, "", &regions)
+        })
+        .collect();
+    shift_programmes(&mut programmes, options.epg_offset_min);
     let guide = guide_from_programmes(programmes, now_unix());
     if guide.is_empty() {
         None
     } else {
-        Some(guide)
+        // Names only for retained guide channels (bounded).
+        names.retain(|key, _| guide.contains_key(key));
+        Some(GuideData { guide, names })
+    }
+}
+
+/// Try EVERY advertised guide source (plus the owner's extra
+/// URL, appended by the caller) and merge what answers.
+/// Sources are tried in order, each bounded; one broken source
+/// never blanks the others.
+fn fetch_guides(urls: &[String]) -> Option<GuideData> {
+    let mut merged: Option<GuideData> = None;
+    for url in urls.iter().take(8) {
+        let Some(data) = fetch_xmltv_guide(url) else {
+            continue;
+        };
+        match &mut merged {
+            None => merged = Some(data),
+            Some(existing) => {
+                for (key, rows) in data.guide {
+                    existing.guide.entry(key).or_default().extend(rows);
+                }
+                for (key, name) in data.names {
+                    existing.names.entry(key).or_insert(name);
+                }
+            }
+        }
+    }
+    let mut data = merged?;
+    if urls.len() > 1 {
+        // Re-prune/dedupe the merged programmes once.
+        let programmes: Vec<EpgProgram> =
+            data.guide.into_values().flatten().collect();
+        data.guide = guide_from_programmes(programmes, now_unix());
+        data.names.retain(|key, _| data.guide.contains_key(key));
+    }
+    if data.guide.is_empty() {
+        None
+    } else {
+        Some(data)
     }
 }
 
 /// A guide download running on its own thread. The channel list
-/// never waits for it: poll with [`GuideFetch::try_take`], or
-/// block with [`GuideFetch::wait`] when the caller really wants
-/// the guide before painting.
+/// never waits for it; the caller waits with a deadline
+/// ([`GuideFetch::wait_deadline`]) so the guide stage always
+/// terminates loaded/empty/failed — never an eternal spinner.
 pub struct GuideFetch {
-    rx: mpsc::Receiver<Option<EpgGuide>>,
+    rx: mpsc::Receiver<Option<GuideData>>,
 }
 
 impl GuideFetch {
-    /// Block until the guide lands. `None` on any failure — the
-    /// caller keeps its previous/disk-cached guide (failure never
-    /// blanks a working guide).
-    pub fn wait(self) -> Option<EpgGuide> {
+    /// Block until the guide lands (compatibility path).
+    pub fn wait(self) -> Option<GuideData> {
         self.rx.recv().ok().flatten()
+    }
+    /// Wait at most `deadline`: `None` = deadline hit (stage
+    /// failed with the timeout reason, cached guide stands),
+    /// `Some(None)` = fetch failed/empty, `Some(Some(data))` =
+    /// loaded.
+    pub fn wait_deadline(self, deadline: Duration) -> Option<Option<GuideData>> {
+        match self.rx.recv_timeout(deadline) {
+            Ok(data) => Some(data),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(None),
+        }
     }
 }
 
@@ -561,34 +924,72 @@ impl fmt::Debug for GuideFetch {
     }
 }
 
-fn spawn_guide(url: String) -> GuideFetch {
+fn spawn_guide(urls: Vec<String>, config: PlaylistConfig) -> GuideFetch {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_xmltv_guide(&url));
+        let data = with_fetch_options(&config, || fetch_guides(&urls));
+        let _ = tx.send(data);
     });
     GuideFetch { rx }
 }
 
+/// Guide URLs for a playlist: advertised sources plus the
+/// owner's extra EPG URL when set (deduped, bounded).
+fn guide_urls(config: &PlaylistConfig, advertised: &[String]) -> Vec<String> {
+    let mut urls: Vec<String> = advertised.to_vec();
+    let extra = config.extra_epg_url.trim();
+    if is_http_url(extra) && !urls.iter().any(|u| u == extra) {
+        urls.push(extra.to_string());
+    }
+    urls.truncate(8);
+    urls
+}
+
 /// Stalker whole-portal guide on its own thread (fresh handshake;
-/// tokens are never stored). Byte-capped download, programme-capped
-/// parse, pruned to the rolling window before it is retained.
+/// tokens are never stored). An extra XMLTV URL, when set, is
+/// merged in as a second source.
 fn spawn_stalker_guide(config: PlaylistConfig) -> GuideFetch {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let guide = (|| -> Option<EpgGuide> {
-            let sc = iptv::StalkerConfig::new(&config.url, &config.mac).ok()?;
-            let handshake = stalker_get(&sc.handshake_request(), JSON_CAP).ok()?;
-            let session = iptv::parse_stalker_handshake(&handshake).ok()?;
-            let answer = stalker_get(&sc.epg_info_request(&session, 48), 16 * 1024 * 1024).ok()?;
-            let programmes = iptv::parse_stalker_epg_info(&answer);
-            let guide = guide_from_programmes(programmes, now_unix());
-            if guide.is_empty() {
-                None
+        let data = with_fetch_options(&config, || {
+            let portal = (|| -> Option<GuideData> {
+                let sc = iptv::StalkerConfig::new(&config.url, &config.mac).ok()?;
+                let handshake = stalker_get(&sc.handshake_request(), JSON_CAP).ok()?;
+                let session = iptv::parse_stalker_handshake(&handshake).ok()?;
+                let answer =
+                    stalker_get(&sc.epg_info_request(&session, 48), 16 * 1024 * 1024).ok()?;
+                let mut programmes = iptv::parse_stalker_epg_info(&answer);
+                shift_programmes(&mut programmes, current_options().epg_offset_min);
+                let guide = guide_from_programmes(programmes, now_unix());
+                if guide.is_empty() {
+                    None
+                } else {
+                    Some(GuideData {
+                        guide,
+                        names: HashMap::new(),
+                    })
+                }
+            })();
+            let extra = guide_urls(&config, &[]);
+            if extra.is_empty() {
+                portal
             } else {
-                Some(guide)
+                match (portal, fetch_guides(&extra)) {
+                    (Some(mut a), Some(b)) => {
+                        for (key, rows) in b.guide {
+                            a.guide.entry(key).or_default().extend(rows);
+                        }
+                        for (key, name) in b.names {
+                            a.names.entry(key).or_insert(name);
+                        }
+                        Some(a)
+                    }
+                    (Some(a), None) => Some(a),
+                    (None, b) => b,
+                }
             }
-        })();
-        let _ = tx.send(guide);
+        });
+        let _ = tx.send(data);
     });
     GuideFetch { rx }
 }
@@ -606,6 +1007,11 @@ pub struct FastFetch {
     pub account: Option<iptv::XtreamAccount>,
     /// Wall time until channels were ready (guide excluded).
     pub elapsed_ms: u128,
+    /// Bounded-load stage outcomes (account/categories/channels;
+    /// guide/logos complete in the UI layer).
+    pub stages: Vec<(LoadStage, StageOutcome)>,
+    /// Perf-lab stage timings for this fetch.
+    pub timings: StageTimings,
 }
 
 impl fmt::Debug for FastFetch {
@@ -615,6 +1021,7 @@ impl fmt::Debug for FastFetch {
             .field("guide_pending", &self.guide.is_some())
             .field("warnings", &self.warnings.len())
             .field("elapsed_ms", &self.elapsed_ms)
+            .field("stages", &self.stages.len())
             .finish()
     }
 }
@@ -645,14 +1052,17 @@ impl fmt::Debug for FastFetch {
 /// never contains secrets.
 pub fn fetch_playlist_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
     let config = config.normalized();
-    let t0 = Instant::now();
-    let mut fetched = match config.kind {
-        PlaylistKind::M3u => fetch_m3u_fast(&config),
-        PlaylistKind::Xtream => fetch_xtream_fast(&config),
-        PlaylistKind::Stalker => fetch_stalker_fast(&config),
-    }?;
-    fetched.elapsed_ms = t0.elapsed().as_millis();
-    Ok(fetched)
+    with_fetch_options(&config, || {
+        let t0 = Instant::now();
+        let mut fetched = match config.kind {
+            PlaylistKind::M3u => fetch_m3u_fast(&config),
+            PlaylistKind::Xtream => fetch_xtream_fast(&config),
+            PlaylistKind::Stalker => fetch_stalker_fast(&config),
+        }?;
+        fetched.elapsed_ms = t0.elapsed().as_millis();
+        fetched.timings.first_channel_ms = Some(fetched.elapsed_ms as u64);
+        Ok(fetched)
+    })
 }
 
 /// Compatibility wrapper: channels **and** guide, waiting for the
@@ -661,7 +1071,11 @@ pub fn fetch_playlist_fast(config: &PlaylistConfig) -> Result<FastFetch, String>
 /// split the two yet. The guide is pruned to the playlist.
 pub fn fetch_playlist(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
     let fetched = fetch_playlist_fast(config)?;
-    let mut guide = fetched.guide.and_then(|g| g.wait()).unwrap_or_default();
+    let mut guide = fetched
+        .guide
+        .and_then(|g| g.wait())
+        .map(|data| data.guide)
+        .unwrap_or_default();
     prune_guide_to_playlist(&mut guide, &fetched.playlist);
     Ok((fetched.playlist, guide))
 }
@@ -682,24 +1096,52 @@ fn finish_playlist(
 
 fn fetch_m3u_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
     let url = config.url.trim();
-    let bytes = get_bytes_capped(
+    let mut timings = StageTimings {
+        dns_ms: measure_dns_ms(url),
+        ..Default::default()
+    };
+    let (status, bytes, headers_ms, body_ms) = get_bytes_status_timed(
         url,
         M3U_CAP,
         &[("Accept", "application/x-mpegurl,text/plain,*/*")],
         30,
     )?;
+    if !(200..=299).contains(&status) {
+        return Err(arabic_http_error(status));
+    }
+    timings.headers_ms = Some(headers_ms);
+    timings.body_ms = Some(body_ms);
+    let parse_started = Instant::now();
     let mut playlist = iptv::parse_m3u_bytes(&bytes);
     drop(bytes);
-    if let Some(epg) = playlist.epg_url.take() {
-        playlist.epg_url = Some(resolve_relative(url, &epg));
-    }
-    let guide = playlist.epg_url.clone().map(spawn_guide);
+    timings.parse_ms = Some(parse_started.elapsed().as_millis() as u64);
+    let index_started = Instant::now();
+    playlist.epg_urls = playlist
+        .epg_urls
+        .iter()
+        .map(|epg| resolve_relative(url, epg))
+        .collect();
+    playlist.epg_url = playlist.epg_urls.first().cloned();
+    timings.index_ms = Some(index_started.elapsed().as_millis() as u64);
+    let urls = guide_urls(config, &playlist.epg_urls);
+    let guide = if urls.is_empty() {
+        None
+    } else {
+        Some(spawn_guide(urls, config.clone()))
+    };
+    let channel_count = playlist.channels.len();
+    let group_count = playlist.groups.len();
     Ok(FastFetch {
         playlist: finish_playlist(config, playlist)?,
         guide,
         warnings: Vec::new(),
         account: None,
         elapsed_ms: 0,
+        stages: vec![
+            (LoadStage::Channels, StageOutcome::from_count(channel_count)),
+            (LoadStage::Categories, StageOutcome::from_count(group_count)),
+        ],
+        timings,
     })
 }
 
@@ -722,7 +1164,12 @@ fn fetch_xtream_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
     let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
         .map_err(|e| e.arabic())?;
     // Guide first: it is the slowest leg and nothing waits on it.
-    let guide = spawn_guide(xc.xmltv_url());
+    // Advertised XMLTV plus the owner's extra source, all tried.
+    let guide = spawn_guide(guide_urls(config, &[xc.xmltv_url()]), config.clone());
+    let mut timings = StageTimings {
+        dns_ms: measure_dns_ms(&xc.base_url),
+        ..Default::default()
+    };
     // Account, categories and streams in parallel — the account
     // answer (auth/expiry/ext) is checked when it lands, it does
     // not gate the payload. Raw bytes throughout: streams parse
@@ -737,30 +1184,52 @@ fn fetch_xtream_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
     let (categories_tx, categories_rx) = mpsc::channel();
     let (streams_tx, streams_rx) = mpsc::channel();
     {
-        let xc = xc.clone();
+        let (xc, config) = (xc.clone(), config.clone());
         std::thread::spawn(move || {
-            let _ = account_tx.send(get_json_bytes_status(&xc.account_url(), JSON_CAP, 15));
+            let result = with_fetch_options(&config, || {
+                get_json_bytes_status(&xc.account_url(), JSON_CAP, 15)
+            });
+            let _ = account_tx.send(result);
         });
     }
     {
-        let xc = xc.clone();
+        let (xc, config) = (xc.clone(), config.clone());
         std::thread::spawn(move || {
-            let _ = categories_tx.send(fetch_xtream_categories_once(&xc, 20));
+            let result = with_fetch_options(&config, || {
+                fetch_xtream_categories_once(&xc, 20)
+            });
+            let _ = categories_tx.send(result);
         });
     }
     {
-        let xc = xc.clone();
+        let (xc, config) = (xc.clone(), config.clone());
         std::thread::spawn(move || {
-            let _ = streams_tx.send(get_json_bytes_status(
-                &xc.live_streams_url(None),
-                XTREAM_STREAMS_CAP,
-                30,
-            ));
+            let result = with_fetch_options(&config, || {
+                get_bytes_status_timed(
+                    &xc.live_streams_url(None),
+                    XTREAM_STREAMS_CAP,
+                    &[("Accept", "application/json")],
+                    45,
+                )
+            });
+            let _ = streams_tx.send(result);
         });
     }
-    let streams_res = streams_rx
-        .recv()
-        .unwrap_or_else(|_| Err(arabic_network_error()));
+    // Bounded: the channels stage ends by its deadline even if
+    // the worker thread itself wedges.
+    let streams_res = match streams_rx
+        .recv_timeout(Duration::from_secs(LoadStage::Channels.deadline_secs()))
+    {
+        Ok(result) => result.map(|(status, bytes, headers_ms, body_ms)| {
+            timings.headers_ms = Some(headers_ms);
+            timings.body_ms = Some(body_ms);
+            (status, bytes)
+        }),
+        Err(_) => Err(format!(
+            "انتهت مهلة تحميل القنوات ({} ثانية) — تُعاد المحاولة من زر التحديث",
+            LoadStage::Channels.deadline_secs()
+        )),
+    };
     // A failed attempt (Ok(None)) still earns the retry below;
     // only a merely-late attempt (timeout) skips it.
     let (categories_res, categories_timed_out) =
@@ -851,6 +1320,7 @@ fn fetch_xtream_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
         warnings.push(format!("تنبيه الحساب: {error}"));
     }
 
+    let parse_started = Instant::now();
     // Typed parse; exotic shapes fall back to the Value parser.
     // Either way the raw bytes / Value tree drop before return —
     // only channels + the parallel guide remain.
@@ -868,11 +1338,15 @@ fn fetch_xtream_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
         }
     };
     drop(streams_bytes);
+    timings.parse_ms = Some(parse_started.elapsed().as_millis() as u64);
     if channels.is_empty() {
         if let Some(error) = account_error {
             return Err(error);
         }
     }
+    let channel_count = channels.len();
+    let group_count = categories.groups.len();
+    let index_started = Instant::now();
     let playlist = iptv::xtream_playlist_from_channels(
         &config.id,
         &config.name,
@@ -880,12 +1354,38 @@ fn fetch_xtream_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
         categories.groups,
         channels,
     );
+    timings.index_ms = Some(index_started.elapsed().as_millis() as u64);
+    let stages = vec![
+        (
+            LoadStage::Account,
+            match &account_error {
+                None => StageOutcome::Loaded(1),
+                Some(error) => StageOutcome::Failed(error.clone()),
+            },
+        ),
+        (
+            LoadStage::Categories,
+            if group_count == 0 {
+                StageOutcome::Failed(
+                    "تعذّر جلب المجموعات — تظهر بأرقامها مؤقتًا".into(),
+                )
+            } else {
+                StageOutcome::Loaded(group_count)
+            },
+        ),
+        (
+            LoadStage::Channels,
+            StageOutcome::from_count(channel_count),
+        ),
+    ];
     Ok(FastFetch {
         playlist: finish_playlist(config, playlist)?,
         guide: Some(guide),
         warnings,
         account,
         elapsed_ms: 0,
+        stages,
+        timings,
     })
 }
 
@@ -901,10 +1401,34 @@ fn stalker_page_info(v: &serde_json::Value) -> (usize, usize) {
 }
 
 fn stalker_get(req: &iptv::StalkerRequest, cap: usize) -> Result<serde_json::Value, String> {
-    get_json_timeout(&req.url, cap, &req.header_refs(), 20).map_err(map_core_error)
+    // Through the per-playlist agent (UA/DNS apply); a playlist
+    // User-Agent replaces the MAG default when the owner set one.
+    let options = current_options();
+    let headers: Vec<(&str, &str)> = req
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            if k.eq_ignore_ascii_case("user-agent") && !options.user_agent.is_empty() {
+                (k.as_str(), options.user_agent.as_str())
+            } else {
+                (k.as_str(), v.as_str())
+            }
+        })
+        .collect();
+    let (status, bytes) = get_bytes_status(&req.url, cap, &headers, 20)?;
+    if !(200..=299).contains(&status) {
+        return Err(arabic_http_error(status));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| "رد غير متوقع من بوابة القنوات. حاول مجددًا".to_string())
 }
 
 fn fetch_stalker_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
+    let fetch_started = Instant::now();
+    let mut timings = StageTimings {
+        dns_ms: measure_dns_ms(&config.url),
+        ..Default::default()
+    };
     let sc = iptv::StalkerConfig::new(&config.url, &config.mac).map_err(|e| e.arabic())?;
     let handshake = stalker_get(&sc.handshake_request(), JSON_CAP)?;
     let session = iptv::parse_stalker_handshake(&handshake).map_err(|e| e.arabic())?;
@@ -919,27 +1443,37 @@ fn fetch_stalker_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
     let (genres_tx, genres_rx) = mpsc::channel();
     let (all_tx, all_rx) = mpsc::channel();
     {
-        let (sc, session) = (sc.clone(), session.clone());
+        let (sc, session, config) = (sc.clone(), session.clone(), config.clone());
         std::thread::spawn(move || {
-            let _ = profile_tx.send(stalker_get(&sc.profile_request(&session), JSON_CAP));
+            let result = with_fetch_options(&config, || stalker_get(&sc.profile_request(&session), JSON_CAP));
+            let _ = profile_tx.send(result);
         });
     }
     {
-        let (sc, session) = (sc.clone(), session.clone());
+        let (sc, session, config) = (sc.clone(), session.clone(), config.clone());
         std::thread::spawn(move || {
-            let _ = genres_tx.send(stalker_get(&sc.genres_request(&session), JSON_CAP));
+            let result = with_fetch_options(&config, || stalker_get(&sc.genres_request(&session), JSON_CAP));
+            let _ = genres_tx.send(result);
         });
     }
     {
-        let (sc, session) = (sc.clone(), session.clone());
+        let (sc, session, config) = (sc.clone(), session.clone(), config.clone());
         std::thread::spawn(move || {
-            let _ = all_tx.send(stalker_get(
-                &sc.all_channels_request(&session),
-                XTREAM_STREAMS_CAP,
-            ));
+            let result = with_fetch_options(&config, || {
+                stalker_get(&sc.all_channels_request(&session), XTREAM_STREAMS_CAP)
+            });
+            let _ = all_tx.send(result);
         });
     }
-    let all_res = all_rx.recv().unwrap_or_else(|_| Err(arabic_network_error()));
+    // Bounded channels stage (deadline, not hope).
+    let all_res = all_rx
+        .recv_timeout(Duration::from_secs(LoadStage::Channels.deadline_secs()))
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "انتهت مهلة تحميل القنوات ({} ثانية) — تُعاد المحاولة من زر التحديث",
+                LoadStage::Channels.deadline_secs()
+            ))
+        });
     let genres_res = genres_rx
         .recv_timeout(Duration::from_secs(5))
         .unwrap_or_else(|_| Err(arabic_network_error()));
@@ -982,6 +1516,20 @@ fn fetch_stalker_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut page = 0u32;
         loop {
+            if fetch_started.elapsed()
+                >= Duration::from_secs(LoadStage::Channels.deadline_secs())
+            {
+                if channels.is_empty() {
+                    return Err(format!(
+                        "انتهت مهلة تحميل القنوات ({} ثانية) — تُعاد المحاولة من زر التحديث",
+                        LoadStage::Channels.deadline_secs()
+                    ));
+                }
+                warnings.push(
+                    "انتهت مهلة التحميل — تُعرض القنوات التي وصلت".into(),
+                );
+                break;
+            }
             let v = match stalker_get(
                 &sc.ordered_list_request(&session, None, page),
                 XTREAM_STREAMS_CAP,
@@ -1019,15 +1567,37 @@ fn fetch_stalker_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
         if let Some(error) = profile_error {
             return Err(error);
         }
-    } else if let Some(error) = profile_error {
+    } else if let Some(error) = &profile_error {
         warnings.push(format!("تنبيه الحساب: {error}"));
     }
 
+    let channel_count = channels.len();
+    let group_count = genres.len();
+    timings.parse_ms = Some(fetch_started.elapsed().as_millis() as u64);
+    let index_started = Instant::now();
     let mut playlist = Playlist::new(&config.id, &config.name, PlaylistKind::Stalker, channels);
     if !genres.is_empty() {
         playlist.groups = genres;
         playlist.refresh_groups();
     }
+    timings.index_ms = Some(index_started.elapsed().as_millis() as u64);
+    let stages = vec![
+        (
+            LoadStage::Account,
+            match &profile_error {
+                None => StageOutcome::Loaded(1),
+                Some(error) => StageOutcome::Failed(error.clone()),
+            },
+        ),
+        (
+            LoadStage::Categories,
+            StageOutcome::from_count(group_count),
+        ),
+        (
+            LoadStage::Channels,
+            StageOutcome::from_count(channel_count),
+        ),
+    ];
     // Guide behind the channel list, like the other kinds: a
     // fresh handshake + one capped get_epg_info. Failure lands as
     // None and the caller keeps its cached guide.
@@ -1038,6 +1608,8 @@ fn fetch_stalker_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
         warnings,
         account: None,
         elapsed_ms: 0,
+        stages,
+        timings,
     })
 }
 
@@ -1052,7 +1624,32 @@ const MAG_USER_AGENT: &str = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/
 /// `cmd`s are exchanged via a fresh handshake + `create_link`
 /// (the portal cookie/MAC is NOT forwarded to the stream host,
 /// only the MAG user-agent some CDNs check for).
+/// Playlist User-Agent wins over channel/default headers when
+/// the owner set one (playback + recording + probes).
+pub fn apply_playlist_ua(
+    config: &PlaylistConfig,
+    mut headers: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let ua = config.user_agent.trim();
+    if !ua.is_empty() {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("user-agent"));
+        headers.push(("User-Agent".into(), ua.to_string()));
+    }
+    headers
+}
+
 pub fn resolve_channel_url(
+    config: &PlaylistConfig,
+    channel: &Channel,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let normalized = config.normalized();
+    with_fetch_options(&normalized, || {
+        resolve_channel_url_inner(&normalized, channel)
+    })
+    .map(|(url, headers)| (url, apply_playlist_ua(&normalized, headers)))
+}
+
+fn resolve_channel_url_inner(
     config: &PlaylistConfig,
     channel: &Channel,
 ) -> Result<(String, Vec<(String, String)>), String> {
@@ -1228,6 +1825,29 @@ fn now_next_label_for(programs: &[EpgProgram], now_unix: i64) -> String {
 /// `"الآن: نشرة الأخبار • التالي: فيلم السهرة 21:00"` (Saudi
 /// time). Empty string when the guide has nothing for this
 /// channel — the UI hides the line instead of showing a stub.
+/// Now/next honouring a manual EPG mapping first.
+pub fn now_next_label_mapped(
+    guide: &EpgGuide,
+    channel: &Channel,
+    mapped_key: Option<&str>,
+    now_unix: i64,
+) -> String {
+    if let Some(key) = mapped_key.filter(|k| !k.is_empty()) {
+        if let Some(rows) = guide
+            .get(key)
+            .or_else(|| {
+                guide
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, rows)| rows)
+            })
+        {
+            return now_next_label_for(rows, now_unix);
+        }
+    }
+    now_next_label(guide, channel, now_unix)
+}
+
 pub fn now_next_label(guide: &EpgGuide, channel: &Channel, now_unix: i64) -> String {
     // Exact-key fast path; the case-insensitive fallback inside
     // guide_lookup scans the guide, so row-heavy callers should
@@ -1255,6 +1875,8 @@ struct EpgCacheFile {
     playlist_id: String,
     saved_at_unix: i64,
     guide: EpgGuide,
+    #[serde(default)]
+    names: HashMap<String, String>,
 }
 
 /// Persist a guide (programmes only — titles/times/descriptions,
@@ -1263,6 +1885,16 @@ pub fn save_epg_cache(
     path: &std::path::Path,
     playlist_id: &str,
     guide: &EpgGuide,
+    now: i64,
+) -> bool {
+    save_epg_cache_named(path, playlist_id, guide, &HashMap::new(), now)
+}
+
+pub fn save_epg_cache_named(
+    path: &std::path::Path,
+    playlist_id: &str,
+    guide: &EpgGuide,
+    names: &HashMap<String, String>,
     now: i64,
 ) -> bool {
     if guide.is_empty() {
@@ -1275,6 +1907,7 @@ pub fn save_epg_cache(
             playlist_id: playlist_id.to_string(),
             saved_at_unix: now,
             guide: guide.clone(),
+            names: names.clone(),
         },
     )
 }
@@ -1288,6 +1921,15 @@ pub fn load_epg_cache(
     playlist_id: &str,
     now: i64,
 ) -> Option<(EpgGuide, bool)> {
+    load_epg_cache_named(path, playlist_id, now)
+        .map(|(data, fresh)| (data.guide, fresh))
+}
+
+pub fn load_epg_cache_named(
+    path: &std::path::Path,
+    playlist_id: &str,
+    now: i64,
+) -> Option<(GuideData, bool)> {
     let file = crate::store::load_json::<EpgCacheFile>(path)?;
     if file.v != 1 || file.playlist_id != playlist_id {
         return None;
@@ -1297,13 +1939,40 @@ pub fn load_epg_cache(
     if guide.is_empty() {
         return None;
     }
-    Some((guide, now - file.saved_at_unix <= EPG_CACHE_TTL_SECS))
+    let mut names = file.names;
+    names.retain(|key, _| guide.contains_key(key));
+    Some((
+        GuideData { guide, names },
+        now - file.saved_at_unix <= EPG_CACHE_TTL_SECS,
+    ))
 }
 
 /// Programmes for one channel from a guide, sorted by start
 /// (guide-panel source when no on-demand fetch applies).
 pub fn guide_programmes_for(guide: &EpgGuide, channel: &Channel) -> Vec<EpgProgram> {
-    let mut list = guide_lookup(guide, channel)
+    guide_programmes_for_mapped(guide, channel, None)
+}
+
+/// Guide programmes honouring a manual mapping first.
+pub fn guide_programmes_for_mapped(
+    guide: &EpgGuide,
+    channel: &Channel,
+    mapped_key: Option<&str>,
+) -> Vec<EpgProgram> {
+    let mapped: Option<&[EpgProgram]> =
+        mapped_key.filter(|k| !k.is_empty()).and_then(|key| {
+            guide
+                .get(key)
+                .map(|rows| rows.as_slice())
+                .or_else(|| {
+                    guide
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .map(|(_, rows)| rows.as_slice())
+                })
+        });
+    let mut list = mapped
+        .or_else(|| guide_lookup(guide, channel))
         .map(|rows| rows.to_vec())
         .unwrap_or_default();
     list.sort_by_key(|p| p.start_unix);
@@ -1325,12 +1994,25 @@ pub fn fetch_channel_guide(
     channel: &Channel,
     now: i64,
 ) -> Result<Vec<EpgProgram>, String> {
-    let config = config.normalized();
+    let normalized = config.normalized();
+    with_fetch_options(&normalized, || {
+        fetch_channel_guide_inner(&normalized, channel, now)
+    })
+}
+
+fn fetch_channel_guide_inner(
+    config: &PlaylistConfig,
+    channel: &Channel,
+    now: i64,
+) -> Result<Vec<EpgProgram>, String> {
+    let config = config.clone();
     let past = channel
         .catchup_days
         .map(|d| (d as i64 * 86_400).min(CATCHUP_GUIDE_PAST_SECS))
         .unwrap_or(CATCHUP_GUIDE_PAST_SECS);
-    let keep = |mut rows: Vec<EpgProgram>| -> Vec<EpgProgram> {
+    let offset_min = config.epg_offset_min;
+    let keep = move |mut rows: Vec<EpgProgram>| -> Vec<EpgProgram> {
+        shift_programmes(&mut rows, offset_min);
         rows.retain(|p| p.end_unix > now - past && p.start_unix < now + 48 * 3600);
         rows.sort_by_key(|p| p.start_unix);
         rows
@@ -1403,7 +2085,18 @@ pub fn resolve_catchup_urls(
     now: i64,
 ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     let config = config.normalized();
-    match config.kind {
+    // Per-playlist correction in 30-minute steps; a corrected
+    // start in the future (start-over) clamps to just-now.
+    let (mut start, end) = policy::corrected_window(
+        programme.start_unix,
+        programme.end_unix,
+        config.catchup_correction_min,
+    );
+    if start >= now {
+        start = now - 60;
+    }
+    let end = end.max(start + 60);
+    let (urls, headers) = match config.kind {
         PlaylistKind::Xtream => {
             let stream_id = channel
                 .id
@@ -1412,51 +2105,61 @@ pub fn resolve_catchup_urls(
                 .ok_or_else(|| "لا يوجد أرشيف لهذه القناة".to_string())?;
             let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
                 .map_err(|e| e.arabic())?;
-            let ext = channel
-                .url
-                .as_deref()
-                .and_then(|u| u.rsplit('.').next())
-                .filter(|e| matches!(*e, "ts" | "m3u8" | "mp4"))
-                .unwrap_or("ts");
-            Ok((
-                xc.timeshift_urls(
-                    stream_id,
-                    programme.start_unix,
-                    programme.end_unix,
-                    ext,
-                    panel_offset_secs,
-                ),
+            // Prefer m3u8 (seekable) with TS next in the ladder,
+            // or the reverse when the owner turned the toggle off.
+            let ext = if config.prefer_m3u8_catchup {
+                "m3u8"
+            } else {
+                "ts"
+            };
+            (
+                xc.timeshift_urls(stream_id, start, end, ext, panel_offset_secs),
                 channel.headers.clone(),
-            ))
+            )
         }
         PlaylistKind::M3u => {
-            let url = iptv::m3u_catchup_url(
-                channel,
-                programme.start_unix,
-                programme.end_unix,
-                now,
-            )
-            .ok_or_else(|| "لا يعلن مصدر هذه القناة عن أرشيف".to_string())?;
-            Ok((vec![url], channel.headers.clone()))
+            let url = iptv::m3u_catchup_url(channel, start, end, now)
+                .ok_or_else(|| "لا يعلن مصدر هذه القناة عن أرشيف".to_string())?;
+            let mut urls = vec![url.clone()];
+            // Container fallback ladder: m3u8 <-> ts variant of
+            // the same archive URL, preferred form first.
+            let variant = if url.contains(".m3u8") {
+                Some(url.replace(".m3u8", ".ts"))
+            } else if url.contains(".ts") {
+                Some(url.replace(".ts", ".m3u8"))
+            } else {
+                None
+            };
+            if let Some(variant) = variant {
+                if config.prefer_m3u8_catchup && variant.contains(".m3u8") {
+                    urls.insert(0, variant);
+                } else {
+                    urls.push(variant);
+                }
+            }
+            urls.dedup();
+            (urls, channel.headers.clone())
         }
         PlaylistKind::Stalker => {
             let (fresh, headers) = resolve_channel_url(&config, channel)?;
             let mut urls = Vec::new();
-            if let Some(u) =
-                iptv::flussonic_archive_url(&fresh, programme.start_unix, programme.end_unix)
-            {
+            if let Some(u) = iptv::flussonic_archive_url(&fresh, start, end) {
                 urls.push(u);
             }
             let sep = if fresh.contains('?') { '&' } else { '?' };
             urls.push(format!(
                 "{fresh}{sep}archive={}&duration={}",
-                programme.start_unix,
-                (programme.end_unix - programme.start_unix).max(1)
+                start,
+                (end - start).max(1)
             ));
+            if !config.prefer_m3u8_catchup {
+                urls.reverse();
+            }
             urls.dedup();
-            Ok((urls, headers))
+            (urls, headers)
         }
-    }
+    };
+    Ok((urls, apply_playlist_ua(&config, headers)))
 }
 
 /// One Arabic account line for the live screen: status, expiry
@@ -1963,6 +2666,479 @@ pub fn fetch_anilist_seasonal() -> Result<Vec<AnilistTitle>, String> {
 
 // ---------------------------------------------------------------- tests
 
+
+// ---------------------------------------------------------- VOD / series
+
+/// One fetched VOD section (movies or series) with its bounded
+/// stage outcomes. Items are the full section; the UI windows
+/// the published model (200 at a time) so 50k movies never
+/// become 50k rows.
+pub struct VodSection {
+    pub kind: iptv::VodKind,
+    pub groups: Vec<iptv::Group>,
+    pub items: Vec<iptv::VodItem>,
+    pub warnings: Vec<String>,
+    pub stages: Vec<(LoadStage, StageOutcome)>,
+    pub timings: StageTimings,
+    pub elapsed_ms: u128,
+}
+
+impl fmt::Debug for VodSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VodSection")
+            .field("kind", &self.kind)
+            .field("groups", &self.groups.len())
+            .field("items", &self.items.len())
+            .field("elapsed_ms", &self.elapsed_ms)
+            .finish()
+    }
+}
+
+fn vod_stage(kind: iptv::VodKind) -> LoadStage {
+    match kind {
+        iptv::VodKind::Movie => LoadStage::Vod,
+        iptv::VodKind::Series => LoadStage::Series,
+    }
+}
+
+/// Fetch one VOD section lazily (only when the owner opens it).
+/// M3U playlists have no VOD API: an honest empty section with
+/// the reason, not a fake list. Every leg is deadline-bounded;
+/// Stalker paging stops at the stage deadline and returns what
+/// arrived with a warning instead of spinning forever.
+pub fn fetch_vod_section(
+    config: &PlaylistConfig,
+    kind: iptv::VodKind,
+) -> Result<VodSection, String> {
+    let config = config.normalized();
+    with_fetch_options(&config, || {
+        let started = Instant::now();
+        let mut section = match config.kind {
+            PlaylistKind::M3u => VodSection {
+                kind,
+                groups: Vec::new(),
+                items: Vec::new(),
+                warnings: vec![
+                    "قوائم M3U لا تحمل قسم أفلام/مسلسلات منفصلًا لدى المزود".into(),
+                ],
+                stages: vec![(vod_stage(kind), StageOutcome::Empty)],
+                timings: StageTimings::default(),
+                elapsed_ms: 0,
+            },
+            PlaylistKind::Xtream => fetch_xtream_vod(&config, kind)?,
+            PlaylistKind::Stalker => fetch_stalker_vod(&config, kind)?,
+        };
+        section.elapsed_ms = started.elapsed().as_millis();
+        section.timings.first_channel_ms = Some(section.elapsed_ms as u64);
+        Ok(section)
+    })
+}
+
+fn fetch_xtream_vod(
+    config: &PlaylistConfig,
+    kind: iptv::VodKind,
+) -> Result<VodSection, String> {
+    let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
+        .map_err(|e| e.arabic())?;
+    let mut timings = StageTimings {
+        dns_ms: measure_dns_ms(&xc.base_url),
+        ..Default::default()
+    };
+    let mut warnings = Vec::new();
+    // Categories first (names for groups), bounded and non-fatal.
+    let categories_url = match kind {
+        iptv::VodKind::Movie => xc.vod_categories_url(),
+        iptv::VodKind::Series => xc.series_categories_url(),
+    };
+    let categories = match get_json_bytes_status(&categories_url, JSON_CAP, 20) {
+        Ok((status, bytes)) if (200..=299).contains(&status) => {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map(|v| iptv::parse_xtream_categories(&v))
+                .unwrap_or_default()
+        }
+        _ => {
+            warnings.push(
+                "تعذّر جلب أسماء مجموعات القسم؛ تظهر المجموعات بأرقامها مؤقتًا".into(),
+            );
+            Vec::new()
+        }
+    };
+    let items_url = match kind {
+        iptv::VodKind::Movie => xc.vod_streams_url(None),
+        iptv::VodKind::Series => xc.series_list_url(None),
+    };
+    let (status, bytes, headers_ms, body_ms) = get_bytes_status_timed(
+        &items_url,
+        XTREAM_STREAMS_CAP,
+        &[("Accept", "application/json")],
+        LoadStage::Vod.deadline_secs(),
+    )?;
+    timings.headers_ms = Some(headers_ms);
+    timings.body_ms = Some(body_ms);
+    if !(200..=299).contains(&status) {
+        return Err(arabic_http_error(status));
+    }
+    let parse_started = Instant::now();
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "رد غير متوقع من مزود القنوات. حاول مجددًا".to_string())?;
+    drop(bytes);
+    let items = match kind {
+        iptv::VodKind::Movie => {
+            iptv::parse_xtream_vod_streams(&value, Some(&xc), &categories)
+        }
+        iptv::VodKind::Series => iptv::parse_xtream_series_list(&value, &categories),
+    };
+    timings.parse_ms = Some(parse_started.elapsed().as_millis() as u64);
+    let index_started = Instant::now();
+    let groups = iptv::vod_groups(&items, &categories);
+    timings.index_ms = Some(index_started.elapsed().as_millis() as u64);
+    let stages = vec![
+        (
+            LoadStage::Categories,
+            StageOutcome::from_count(groups.len()),
+        ),
+        (vod_stage(kind), StageOutcome::from_count(items.len())),
+    ];
+    Ok(VodSection {
+        kind,
+        groups,
+        items,
+        warnings,
+        stages,
+        timings,
+        elapsed_ms: 0,
+    })
+}
+
+fn stalker_session(
+    config: &PlaylistConfig,
+) -> Result<(iptv::StalkerConfig, iptv::StalkerSession), String> {
+    let sc = iptv::StalkerConfig::new(&config.url, &config.mac).map_err(|e| e.arabic())?;
+    let handshake = stalker_get(&sc.handshake_request(), JSON_CAP)?;
+    let session = iptv::parse_stalker_handshake(&handshake).map_err(|e| e.arabic())?;
+    Ok((sc, session))
+}
+
+fn fetch_stalker_vod(
+    config: &PlaylistConfig,
+    kind: iptv::VodKind,
+) -> Result<VodSection, String> {
+    let started = Instant::now();
+    let mut timings = StageTimings {
+        dns_ms: measure_dns_ms(&config.url),
+        ..Default::default()
+    };
+    let (sc, session) = stalker_session(config)?;
+    let mut warnings = Vec::new();
+    let categories = match stalker_get(&sc.vod_categories_request(&session), JSON_CAP) {
+        Ok(v) => iptv::parse_stalker_vod_categories(&v),
+        Err(_) => {
+            warnings.push(
+                "تعذّر جلب أسماء مجموعات القسم؛ تظهر المجموعات بأرقامها مؤقتًا".into(),
+            );
+            Vec::new()
+        }
+    };
+    // Paged ordered list, deadline-bounded: partial results with
+    // a warning beat an eternal spinner on a huge portal.
+    let deadline = Duration::from_secs(vod_stage(kind).deadline_secs());
+    let mut items: Vec<iptv::VodItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut page = 0u32;
+    let mut total_seen = 0usize;
+    loop {
+        if started.elapsed() >= deadline {
+            warnings.push("انتهت مهلة التحميل — يُعرض ما وصل من القسم".into());
+            break;
+        }
+        let answer = match stalker_get(
+            &sc.vod_ordered_list_request(&session, None, None, page),
+            XTREAM_STREAMS_CAP,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if items.is_empty() && page == 0 {
+                    return Err(e);
+                }
+                warnings.push("توقف جلب القسم عند صفحة لاحقة — يُعرض ما وصل".into());
+                break;
+            }
+        };
+        let (total, _per_page) = stalker_page_info(&answer);
+        let rows = iptv::parse_stalker_vod_items(&answer, Some(&sc), &categories);
+        let row_count = rows.len();
+        total_seen += row_count;
+        let mut fresh = 0usize;
+        for item in rows {
+            if item.kind == kind && seen.insert(item.id.clone()) {
+                items.push(item);
+                fresh += 1;
+            }
+        }
+        page += 1;
+        if row_count == 0
+            || (total > 0 && total_seen >= total)
+            || items.len() >= iptv::MAX_VOD_ITEMS
+            || page >= 1000
+        {
+            break;
+        }
+        let _ = fresh;
+    }
+    timings.parse_ms = Some(started.elapsed().as_millis() as u64);
+    let index_started = Instant::now();
+    let groups = iptv::vod_groups(&items, &categories);
+    timings.index_ms = Some(index_started.elapsed().as_millis() as u64);
+    let stages = vec![
+        (
+            LoadStage::Categories,
+            StageOutcome::from_count(groups.len()),
+        ),
+        (vod_stage(kind), StageOutcome::from_count(items.len())),
+    ];
+    Ok(VodSection {
+        kind,
+        groups,
+        items,
+        warnings,
+        stages,
+        timings,
+        elapsed_ms: 0,
+    })
+}
+
+/// Detail for one VOD item: movie info (plot/poster/ext) or
+/// series episodes. Xtream: `get_vod_info` / `get_series_info`.
+/// Stalker: episodes via ordered-list behind the item; movies
+/// already carry everything the portal gave, so detail is the
+/// item itself (honest, no invented metadata).
+pub fn fetch_vod_detail(
+    config: &PlaylistConfig,
+    item: &iptv::VodItem,
+) -> Result<(iptv::VodItem, Vec<iptv::Episode>), String> {
+    let config = config.normalized();
+    with_fetch_options(&config, || {
+        match config.kind {
+            PlaylistKind::M3u => Ok((item.clone(), Vec::new())),
+            PlaylistKind::Xtream => {
+                let xc = iptv::XtreamConfig::new(
+                    &config.url,
+                    &config.username,
+                    &config.password,
+                )
+                .map_err(|e| e.arabic())?;
+                let provider_id = item
+                    .provider_id()
+                    .ok_or_else(|| "لا توجد تفاصيل لهذا العمل".to_string())?
+                    .to_string();
+                match item.kind {
+                    iptv::VodKind::Movie => {
+                        let (status, bytes) = get_json_bytes_status(
+                            &xc.vod_info_url(&provider_id),
+                            JSON_CAP,
+                            LoadStage::Detail.deadline_secs(),
+                        )?;
+                        if !(200..=299).contains(&status) {
+                            // Detail failure never blocks playback
+                            // of the already-known movie URL.
+                            return Ok((item.clone(), Vec::new()));
+                        }
+                        let value: serde_json::Value =
+                            serde_json::from_slice(&bytes).map_err(|_| {
+                                "رد غير متوقع من مزود القنوات. حاول مجددًا".to_string()
+                            })?;
+                        Ok((
+                            iptv::parse_xtream_vod_info(&value, item.clone(), Some(&xc)),
+                            Vec::new(),
+                        ))
+                    }
+                    iptv::VodKind::Series => {
+                        let (status, bytes) = get_json_bytes_status(
+                            &xc.series_info_url(&provider_id),
+                            XTREAM_STREAMS_CAP,
+                            LoadStage::Detail.deadline_secs(),
+                        )?;
+                        if !(200..=299).contains(&status) {
+                            return Err(arabic_http_error(status));
+                        }
+                        let value: serde_json::Value =
+                            serde_json::from_slice(&bytes).map_err(|_| {
+                                "رد غير متوقع من مزود القنوات. حاول مجددًا".to_string()
+                            })?;
+                        Ok(iptv::parse_xtream_series_info(
+                            &value,
+                            item.clone(),
+                            Some(&xc),
+                        ))
+                    }
+                }
+            }
+            PlaylistKind::Stalker => {
+                if item.kind == iptv::VodKind::Movie {
+                    return Ok((item.clone(), Vec::new()));
+                }
+                let (sc, session) = stalker_session(&config)?;
+                let provider_id = item
+                    .provider_id()
+                    .ok_or_else(|| "لا توجد حلقات لهذا العمل".to_string())?
+                    .to_string();
+                // Seasons/episodes may page; bounded like the section.
+                let started = Instant::now();
+                let mut episodes: Vec<iptv::Episode> = Vec::new();
+                let mut page = 0u32;
+                loop {
+                    if started.elapsed()
+                        >= Duration::from_secs(LoadStage::Detail.deadline_secs())
+                    {
+                        break;
+                    }
+                    let answer = stalker_get(
+                        &sc.vod_ordered_list_request(
+                            &session,
+                            None,
+                            Some(&provider_id),
+                            page,
+                        ),
+                        XTREAM_STREAMS_CAP,
+                    )?;
+                    let (total, _per_page) = stalker_page_info(&answer);
+                    let rows = iptv::parse_stalker_episodes(&answer, item);
+                    let row_count = rows.len();
+                    episodes.extend(rows);
+                    page += 1;
+                    if row_count == 0
+                        || (total > 0 && episodes.len() >= total)
+                        || page >= 100
+                    {
+                        break;
+                    }
+                }
+                episodes.sort_by_key(|e| (e.season, e.number));
+                episodes.dedup_by(|a, b| a.season == b.season && a.number == b.number);
+                Ok((item.clone(), episodes))
+            }
+        }
+    })
+}
+
+/// Playable `(url, headers)` for a movie item. Xtream URLs are
+/// rebuilt from the id when missing (snapshot rows); Stalker
+/// cmds are exchanged fresh via `create_link` (type=vod).
+pub fn resolve_vod_url(
+    config: &PlaylistConfig,
+    item: &iptv::VodItem,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let config = config.normalized();
+    with_fetch_options(&config, || {
+        let (url, headers) = match config.kind {
+            PlaylistKind::Xtream => {
+                let xc = iptv::XtreamConfig::new(
+                    &config.url,
+                    &config.username,
+                    &config.password,
+                )
+                .map_err(|e| e.arabic())?;
+                let provider_id = item
+                    .provider_id()
+                    .ok_or_else(|| "لا يوجد رابط تشغيل لهذا العمل".to_string())?;
+                (
+                    item.url.clone().unwrap_or_else(|| {
+                        xc.movie_url(
+                            provider_id,
+                            item.container_ext.as_deref().unwrap_or("mp4"),
+                        )
+                    }),
+                    Vec::new(),
+                )
+            }
+            PlaylistKind::Stalker => {
+                if let Some(url) = item.url.as_deref().filter(|u| !u.is_empty()) {
+                    (url.to_string(), vec![("User-Agent".into(), MAG_USER_AGENT.into())])
+                } else {
+                    let cmd = item
+                        .resolve_cmd
+                        .as_deref()
+                        .ok_or_else(|| "لا يوجد رابط تشغيل لهذا العمل".to_string())?;
+                    let (sc, session) = stalker_session(&config)?;
+                    let answer = stalker_get(
+                        &sc.create_link_typed_request(&session, "vod", cmd, "0"),
+                        JSON_CAP,
+                    )?;
+                    let url = iptv::parse_stalker_create_link(&answer).ok_or_else(|| {
+                        "رفض المزود إصدار رابط لهذا العمل الآن".to_string()
+                    })?;
+                    (url, vec![("User-Agent".into(), MAG_USER_AGENT.into())])
+                }
+            }
+            PlaylistKind::M3u => {
+                return Err("لا يوجد رابط تشغيل لهذا العمل".into());
+            }
+        };
+        Ok((url, apply_playlist_ua(&config, headers)))
+    })
+}
+
+/// Playable `(url, headers)` for one episode. Stalker links are
+/// minted fresh with the episode's `series` parameter.
+pub fn resolve_episode_url(
+    config: &PlaylistConfig,
+    episode: &iptv::Episode,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let config = config.normalized();
+    with_fetch_options(&config, || {
+        let (url, headers) = match config.kind {
+            PlaylistKind::Xtream => {
+                if let Some(url) = episode.url.as_deref().filter(|u| !u.is_empty()) {
+                    (url.to_string(), Vec::new())
+                } else {
+                    let xc = iptv::XtreamConfig::new(
+                        &config.url,
+                        &config.username,
+                        &config.password,
+                    )
+                    .map_err(|e| e.arabic())?;
+                    let provider_id = episode
+                        .id
+                        .rsplit(':')
+                        .next()
+                        .ok_or_else(|| "لا يوجد رابط تشغيل لهذه الحلقة".to_string())?;
+                    (
+                        xc.episode_url(
+                            provider_id,
+                            episode.container_ext.as_deref().unwrap_or("mp4"),
+                        ),
+                        Vec::new(),
+                    )
+                }
+            }
+            PlaylistKind::Stalker => {
+                let cmd = episode
+                    .resolve_cmd
+                    .as_deref()
+                    .ok_or_else(|| "لا يوجد رابط تشغيل لهذه الحلقة".to_string())?;
+                let (sc, session) = stalker_session(&config)?;
+                let series = episode
+                    .series_param
+                    .clone()
+                    .unwrap_or_else(|| episode.number.to_string());
+                let answer = stalker_get(
+                    &sc.create_link_typed_request(&session, "vod", cmd, &series),
+                    JSON_CAP,
+                )?;
+                let url = iptv::parse_stalker_create_link(&answer).ok_or_else(|| {
+                    "رفض المزود إصدار رابط لهذه الحلقة الآن".to_string()
+                })?;
+                (url, vec![("User-Agent".into(), MAG_USER_AGENT.into())])
+            }
+            PlaylistKind::M3u => {
+                return Err("لا يوجد رابط تشغيل لهذه الحلقة".into());
+            }
+        };
+        Ok((url, apply_playlist_ua(&config, headers)))
+    })
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2431,7 +3607,9 @@ mod tests {
         let ch = channel("xtream:42", None);
         let (urls, _) = resolve_catchup_urls(&cfg, &ch, &p, 3 * 3600, now).unwrap();
         assert!(urls[0].contains("/timeshift/u/p/60/"), "{}", urls[0]);
-        assert!(urls[0].ends_with("/42.ts"));
+        // m3u8 preferred by default, TS next in the ladder.
+        assert!(urls[0].ends_with("/42.m3u8"), "{}", urls[0]);
+        assert!(urls[1].ends_with("/42.ts"), "{}", urls[1]);
         // M3U without a declared scheme: honest error, no invention.
         let cfg = PlaylistConfig::new_m3u("pl", "x", "http://h.example/list.m3u");
         let mut ch = channel("m3u:1", None);
@@ -2440,5 +3618,100 @@ mod tests {
         ch.catchup_days = Some(7);
         let (urls, _) = resolve_catchup_urls(&cfg, &ch, &p, 0, now).unwrap();
         assert!(urls[0].contains("utc="), "{}", urls[0]);
+    }
+    #[test]
+    fn playlist_config_transfer_defaults_and_old_json() {
+        // Old stored configs (pre-0.5.4) deserialize with defaults.
+        let old = serde_json::json!({
+            "id": "pl", "name": "x", "kind": "xtream",
+            "url": "http://h.example:8080", "username": "u", "password": "p"
+        });
+        let config: PlaylistConfig = serde_json::from_value(old).unwrap();
+        assert!(config.prefer_m3u8_catchup);
+        assert_eq!(config.catchup_correction_min, 0);
+        assert_eq!(config.auto_refresh_hours, 0);
+        assert!(config.epg_mapping.is_empty());
+        // Secrets stay masked in Debug even with new fields set.
+        let mut config = config;
+        config.extra_epg_url = "http://h.example/xmltv.php?username=u&password=p".into();
+        config.user_agent = "CustomUA/1.0".into();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("password=p"));
+        assert!(!debug.contains("CustomUA"));
+    }
+
+    #[test]
+    fn catchup_correction_and_ua_apply() {
+        let now = 1_800_000_000;
+        let p = program("a", "قديم", now - 7200, now - 3600);
+        let mut cfg =
+            PlaylistConfig::new_xtream("pl", "x", "http://h.example:8080", "u", "p");
+        cfg.catchup_correction_min = 30;
+        cfg.user_agent = "CustomUA/1.0".into();
+        cfg.prefer_m3u8_catchup = false;
+        let ch = channel("xtream:42", None);
+        let (urls, headers) = resolve_catchup_urls(&cfg, &ch, &p, 0, now).unwrap();
+        assert!(urls[0].ends_with("/42.ts"), "{}", urls[0]);
+        // +30min correction shifts the stamp by half an hour.
+        let plain = PlaylistConfig::new_xtream(
+            "pl",
+            "x",
+            "http://h.example:8080",
+            "u",
+            "p",
+        );
+        let (plain_urls, _) = resolve_catchup_urls(&plain, &ch, &p, 0, now).unwrap();
+        assert_ne!(urls[0], plain_urls[0]);
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "User-Agent" && v == "CustomUA/1.0"));
+        // Start-over: live programme (start in past, end future).
+        let live = program("a", "الآن", now - 1800, now + 1800);
+        let (urls, _) = resolve_catchup_urls(&cfg, &ch, &live, 0, now).unwrap();
+        assert!(!urls.is_empty());
+    }
+
+    #[test]
+    fn guide_urls_include_extra_source_once() {
+        let mut cfg = PlaylistConfig::new_m3u("pl", "x", "http://h.example/list.m3u");
+        cfg.extra_epg_url = "http://extra.example/guide.xml".into();
+        let urls = guide_urls(
+            &cfg,
+            &[
+                "http://a.example/g.xml".to_string(),
+                "http://extra.example/guide.xml".to_string(),
+            ],
+        );
+        assert_eq!(urls.len(), 2);
+        cfg.extra_epg_url = "not a url".into();
+        assert_eq!(guide_urls(&cfg, &[]).len(), 0);
+    }
+
+    #[test]
+    fn m3u_vod_section_is_honest_empty() {
+        let cfg = PlaylistConfig::new_m3u("pl", "x", "http://h.example/list.m3u");
+        let section = fetch_vod_section(&cfg, iptv::VodKind::Movie).unwrap();
+        assert!(section.items.is_empty());
+        assert_eq!(
+            section.stages,
+            vec![(LoadStage::Vod, StageOutcome::Empty)]
+        );
+        assert!(!section.warnings.is_empty());
+    }
+
+    #[test]
+    fn mapped_guide_lookup_wins() {
+        let now = 1_800_000_000;
+        let mut guide: EpgGuide = HashMap::new();
+        guide.insert(
+            "guide.key".into(),
+            vec![program("guide.key", "برنامج مطابق", now - 600, now + 600)],
+        );
+        let ch = channel("xtream:1", None);
+        assert_eq!(now_next_label(&guide, &ch, now), "");
+        let label = now_next_label_mapped(&guide, &ch, Some("guide.key"), now);
+        assert!(label.contains("برنامج مطابق"), "{label}");
+        let rows = guide_programmes_for_mapped(&guide, &ch, Some("GUIDE.KEY"));
+        assert_eq!(rows.len(), 1);
     }
 }

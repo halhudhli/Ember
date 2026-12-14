@@ -86,6 +86,7 @@ object Bridge {
         fallbacksJson: String,
         startSecs: Double,
         identityJson: String,
+        recordPath: String,
     ) {
         activity()?.runOnUiThread {
             activity()?.startActivity(
@@ -99,6 +100,9 @@ object Bridge {
                     // Playback identity (profile/kind/id/episode):
                     // per-series memory + local progress in :bench.
                     putExtra("identity_json", identityJson)
+                    // Live recording target (mpv stream-record);
+                    // empty = no recording this playback.
+                    putExtra("record_path", recordPath)
                 },
             )
         }

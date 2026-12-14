@@ -114,6 +114,15 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     @Volatile var streamIdentityJson: String = ""
         private set
     private var retriesLeft: Int = 0
+    // Freeze/reconnect policy mirror (policy.rs FreezePolicy):
+    // stall 12s, buffering grace 20s, 3 reconnects, backoff 1/3/7s.
+    private var reconnectsDone: Int = 0
+    private var bufferingSinceMs: Long = 0L
+    private var lastRecoverMs: Long = 0L
+    /** Live-recording target for this playback ("" = none).
+     *  mpv stream-record writes the playing stream: one
+     *  connection, never a second download. */
+    @Volatile private var liveRecordPath: String = ""
     @Volatile private var loadStartedAtMs: Long = 0L
     private var lastPosition: Double = -1.0
     private var stalledSinceMs: Long = 0L
@@ -321,6 +330,8 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         currentHeaders = emptyMap()
         fallbacks = emptyList()
         retriesLeft = 0
+        stopLiveRecording()
+        liveRecordPath = ""
         wantPlaying = true
         if (!surfaceAttached) {
             pendingPlay = true
@@ -343,6 +354,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         fallbackList: List<Pair<String, Map<String, String>>> = emptyList(),
         startSecs: Double = 0.0,
         identityJson: String = "",
+        recordPath: String = "",
     ) {
         Thread {
             val player = ensurePlayer(context) ?: return@Thread
@@ -357,7 +369,12 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             lastTrackJson = ""
             lastChapterJson = ""
             pushChrome()
-            retriesLeft = 1
+            stopLiveRecording()
+            liveRecordPath = recordPath
+            retriesLeft = 3
+            reconnectsDone = 0
+            bufferingSinceMs = 0L
+            stalledSinceMs = 0L
             resumePositionSeconds = startSecs
             wantPlaying = true
             if (!surfaceAttached) {
@@ -438,11 +455,20 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             Breadcrumbs.mark("recover-queued-no-surface")
             return
         }
+        lastRecoverMs = System.currentTimeMillis()
         if (retriesLeft > 0 && loadedPath != null) {
             retriesLeft--
-            Bridge.nativeStatus("إعادة محاولة التشغيل… ($reason)")
+            reconnectsDone++
+            val delaySecs = when (reconnectsDone) {
+                1 -> 1L
+                2 -> 3L
+                else -> 7L
+            }
+            Bridge.nativeStatus(
+                "إعادة اتصال بالبث… محاولة $reconnectsDone من 3 ($reason)",
+            )
             wantPlaying = true
-            startLoad(player)
+            handler.postDelayed({ startLoad(player) }, delaySecs * 1000)
             return
         }
         val next = fallbacks.firstOrNull()
@@ -450,7 +476,8 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             fallbacks = fallbacks.drop(1)
             loadedPath = next.first
             currentHeaders = next.second
-            retriesLeft = 1
+            retriesLeft = 3
+            reconnectsDone = 0
             Bridge.nativeStatus("تبديل لمصدر بديل… ($reason)")
             wantPlaying = true
             startLoad(player)
@@ -472,9 +499,35 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
                 }
             }
             Bridge.nativeStatus(
-                "تعذر التشغيل: $reason — جرّب مصدرًا آخر من القائمة" +
+                "تعذّر استمرار البث بعد 3 محاولات إعادة اتصال: $reason — " +
+                    "تُعاد المحاولة من زر التشغيل" +
                     (cause?.let { "\nالسبب: $it" } ?: "") + "\n$tail",
             )
+        }
+    }
+
+    /** Start mpv stream-record for the armed live recording. */
+    private fun startLiveRecording(player: MPVLib) {
+        val path = liveRecordPath
+        if (path.isEmpty()) return
+        runCatching {
+            File(path).parentFile?.mkdirs()
+            if (player.getPropertyString("stream-record") != path) {
+                player.setPropertyString("stream-record", path)
+                Bridge.nativeStatus("يُسجَّل البث الحي على الجهاز…")
+                Breadcrumbs.mark("live-record-start")
+            }
+        }
+    }
+
+    private fun stopLiveRecording() {
+        val player = mpv ?: return
+        runCatching {
+            val current = player.getPropertyString("stream-record")
+            if (!current.isNullOrEmpty()) {
+                player.setPropertyString("stream-record", "")
+                Breadcrumbs.mark("live-record-stop")
+            }
         }
     }
 
@@ -1109,6 +1162,13 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         finished = false
         pushChrome()
         val player = mpv ?: return
+        startLiveRecording(player)
+        // A load that stayed up a minute earns a fresh reconnect
+        // budget; an immediate reload loop does not.
+        if (System.currentTimeMillis() - lastRecoverMs > 60_000) {
+            retriesLeft = 3
+            reconnectsDone = 0
+        }
         applyMemoryAfterLoad(player)
         requestAudioFocus()
         ensureMediaSession()
@@ -1129,6 +1189,8 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     }
 
     fun shutdown() {
+        stopLiveRecording()
+        liveRecordPath = ""
         saveLocalProgress(finishedOverride = null)
         appContextRef?.let { PlaybackService.stop(it) }
         abandonAudioFocus()
@@ -1218,10 +1280,22 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
                 if (cachePct >= 0) "جارٍ التحميل… $cachePct%" else "جارٍ التحميل…",
             )
         }
-        // Freeze guard (mawj): playing, not buffering, position
-        // stuck 12s -> recover (retry, then fallback source).
+        // Freeze guard (policy.rs FreezePolicy): playing and
+        // position stuck 12s -> reconnect with backoff. Live
+        // streams often report duration 0, so duration does not
+        // gate this; paused-for-cache beyond 20s also reconnects
+        // instead of buffering forever.
         val now = System.currentTimeMillis()
-        if (playing && !buffering && duration > 0) {
+        if (buffering && streamMode) {
+            if (bufferingSinceMs == 0L) bufferingSinceMs = now
+            if (now - bufferingSinceMs > 20_000) {
+                bufferingSinceMs = 0L
+                recover("توقف التحميل المؤقت")
+            }
+        } else {
+            bufferingSinceMs = 0L
+        }
+        if (playing && !buffering && streamMode) {
             if (kotlin.math.abs(position - lastPosition) < 0.05) {
                 if (stalledSinceMs == 0L) stalledSinceMs = now
                 if (now - stalledSinceMs > 12_000) {

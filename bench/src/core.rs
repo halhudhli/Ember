@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = "0.4.1-phase3";
-pub const USER_AGENT: &str = "EMBER/0.4.1-phase3 (Android)";
+pub const VERSION: &str = "0.5.4-phase4";
+pub const USER_AGENT: &str = "EMBER/0.5.4-phase4 (Android)";
 
 // Default public client config for the hosted account service. The
 // publishable (anon) key is designed to ship in clients; row-level

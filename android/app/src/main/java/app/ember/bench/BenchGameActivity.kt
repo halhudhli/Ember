@@ -128,6 +128,7 @@ open class BenchGameActivity : GameActivity() {
             fallbacks,
             intent.getDoubleExtra("start_secs", 0.0),
             intent.getStringExtra("identity_json") ?: "",
+            intent.getStringExtra("record_path") ?: "",
         )
     }
 

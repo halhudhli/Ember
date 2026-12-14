@@ -10,7 +10,7 @@ Phase 1 acceptance: [PHASE-1-ACCEPTANCE.md](PHASE-1-ACCEPTANCE.md) ·
 Phase 0a acceptance: [PHASE-0A-ACCEPTANCE.md](PHASE-0A-ACCEPTANCE.md) ·
 Architecture notes: [docs/ARCHITECTURE-0A.md](docs/ARCHITECTURE-0A.md)
 
-## Status: Phase 4 live TV + upcoming (0.5.3-phase4)
+## Status: Phase 4 live TV + upcoming (0.5.4-phase4)
 
 Single APK `app.ember.player` (arm64-v8a, minSdk 35, targetSdk 37):
 EMBER login (email/password or device-link) over the owner's Nuvio
@@ -21,7 +21,7 @@ title page), library grid, settings with optional in-app TMDB key
 (Keystore-encrypted), and the Phase 0a bench + crash reader inside
 the same APK. Rust core (`ureq`+rustls, serde) + Slint UI; Kotlin is
 a thin shell (activities, Keystore vault, libmpv surface).
-Live TV (0.5.3): channel guide panel (past/now/next), catch-up archive playback (M3U schemes, Xtream timeshift, Stalker), manual save-to-device for archive programmes, EPG disk cache, account line, channel sort, recents and zap. Multiview is not included: the player has a single video surface by design.
+Live TV (0.5.4): channel guide panel (past/now/next), catch-up archive playback (M3U schemes, Xtream timeshift, Stalker) with archive badge/filter, start-over, return-to-live and per-playlist time correction, Xtream/Stalker movies + series sections (posters, episodes, lazy bounded fetch), manual live recording via mpv stream-record, save-to-device for archive programmes, mature EPG (manual channel mapping, region filter, per-playlist offset, every advertised guide source tried), per-playlist User-Agent/DNS/auto-refresh, bounded load stages with Arabic outcomes, freeze/reconnect policy, EPG disk cache, account line, channel sort, recents and zap. Multiview is not included: the player has a single video surface by design.
 No server values, keys, or configured addon URLs are in this repo:
 the account server is configured once in-app and stored encrypted
 on-device. Owner test steps: PHASE-1-ACCEPTANCE.md.

@@ -226,6 +226,39 @@ export component PlayerWindow inherits Window {
     in property <LoadState> guide-state: LoadState.loading;
     in property <string> guide-note;
     in property <string> guide-detail;
+    in property <string> live-section: "live";
+    in property <bool> vod-enabled: true;
+    in property <bool> archive-only: false;
+    in property <bool> return-live-visible: false;
+    in property <string> stage-line;
+    in property <bool> options-open: false;
+    in property <[LinkItem]> option-items;
+    in property <bool> record-armed: false;
+    in property <string> guide-correction-label;
+    in property <bool> guide-mapping-open: false;
+    in property <[LinkItem]> guide-mapping-items;
+    in property <bool> vod-detail-open: false;
+    in property <string> vod-detail-title;
+    in property <string> vod-detail-body;
+    in property <[LinkItem]> vod-episodes;
+    in property <LoadState> vod-detail-state: LoadState.ready;
+    in property <string> vod-detail-note;
+    in property <bool> vod-can-play: false;
+    callback live-section-selected(string);
+    callback live-archive-toggled(bool);
+    callback live-return-live();
+    callback live-options-toggle();
+    callback live-option-selected(string);
+    callback live-record-armed-toggled(bool);
+    callback live-vod-enabled-toggled(bool);
+    callback live-guide-correction(int);
+    callback live-guide-mapping-open();
+    callback live-guide-mapping-selected(string);
+    callback live-guide-mapping-close();
+    callback live-vod-detail-close();
+    callback live-vod-detail-play();
+    callback live-vod-episode-selected(string);
+    callback live-recording-delete(string);
     callback live-refresh();
     callback live-add(string);
     callback live-group-selected(string);
@@ -530,6 +563,39 @@ export component PlayerWindow inherits Window {
                 guide-state: root.guide-state;
                 guide-note: root.guide-note;
                 guide-detail: root.guide-detail;
+                live-section: root.live-section;
+                vod-enabled: root.vod-enabled;
+                archive-only: root.archive-only;
+                return-live-visible: root.return-live-visible;
+                stage-line: root.stage-line;
+                options-open: root.options-open;
+                option-items: root.option-items;
+                record-armed: root.record-armed;
+                guide-correction-label: root.guide-correction-label;
+                guide-mapping-open: root.guide-mapping-open;
+                guide-mapping-items: root.guide-mapping-items;
+                vod-detail-open: root.vod-detail-open;
+                vod-detail-title: root.vod-detail-title;
+                vod-detail-body: root.vod-detail-body;
+                vod-episodes: root.vod-episodes;
+                vod-detail-state: root.vod-detail-state;
+                vod-detail-note: root.vod-detail-note;
+                vod-can-play: root.vod-can-play;
+                section-selected(section) => { root.live-section-selected(section); }
+                archive-toggled(on) => { root.live-archive-toggled(on); }
+                return-live => { root.live-return-live(); }
+                options-toggle => { root.live-options-toggle(); }
+                option-selected(id) => { root.live-option-selected(id); }
+                record-armed-toggled(on) => { root.live-record-armed-toggled(on); }
+                vod-enabled-toggled(on) => { root.live-vod-enabled-toggled(on); }
+                guide-correction(delta) => { root.live-guide-correction(delta); }
+                guide-mapping-open-btn => { root.live-guide-mapping-open(); }
+                guide-mapping-selected(id) => { root.live-guide-mapping-selected(id); }
+                guide-mapping-close => { root.live-guide-mapping-close(); }
+                vod-detail-close => { root.live-vod-detail-close(); }
+                vod-detail-play => { root.live-vod-detail-play(); }
+                vod-episode-selected(id) => { root.live-vod-episode-selected(id); }
+                recording-delete(id) => { root.live-recording-delete(id); }
                 refresh => { root.live-refresh(); }
                 add(kind) => { root.live-add(kind); }
                 group-selected(id) => { root.live-group-selected(id); }

@@ -183,6 +183,7 @@ component ChipRow inherits Flickable {
 // never triggers playback. `item.wide` = is-favourite (see header).
 component ChannelRow inherits SmokePanel {
     in property <TileItem> item;
+    in property <bool> show-guide: true;
     callback selected();
     callback favorite-toggle();
     callback guide();
@@ -207,7 +208,7 @@ component ChannelRow inherits SmokePanel {
             TouchArea { clicked => { root.favorite-toggle(); } }
         }
         // Guide button: its own TouchArea, never triggers playback.
-        Rectangle {
+        if root.show-guide: Rectangle {
             width: 52px; height: 52px;
             y: (parent.height - self.height) / 2;
             border-radius: 14px;
@@ -227,13 +228,34 @@ component ChannelRow inherits SmokePanel {
             horizontal-stretch: 1;
             alignment: center;
             spacing: 4px;
-            Text {
-                text: root.item.title;
-                color: Theme.text;
-                font-size: 19px;
-                font-weight: 600;
-                horizontal-alignment: right;
-                overflow: elide;
+            HorizontalLayout {
+                alignment: end;
+                spacing: 10px;
+                if root.item.badge != "": Rectangle {
+                    width: badge-text.preferred-width + 20px;
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 13px;
+                    background: Theme.accent-dim;
+                    border-color: Theme.accent;
+                    border-width: 1px;
+                    badge-text := Text {
+                        text: root.item.badge;
+                        color: Theme.accent;
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    text: root.item.title;
+                    color: Theme.text;
+                    font-size: 19px;
+                    font-weight: 600;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
             }
             if root.item.subtitle != "": Text {
                 text: root.item.subtitle;
@@ -287,7 +309,8 @@ component ProgrammeRow inherits SmokePanel {
                 clicked => { root.record(); }
             }
             if root.item.can-play: SmallButton {
-                label: Strings.live-catchup-play;
+                label: root.item.start-over ? Strings.live-start-over
+                    : Strings.live-catchup-play;
                 icon: "play";
                 active: true;
                 clicked => { root.play(); }
@@ -372,6 +395,41 @@ export component LiveScreen inherits Rectangle {
     in property <LoadState> guide-state: LoadState.loading;
     in property <string> guide-note;
     in property <string> guide-detail;
+    // Transfer sections + options (0.5.4): live/movie/series
+    // sections share the list model; Rust routes by section.
+    in property <string> live-section: "live";
+    in property <bool> vod-enabled: true;
+    in property <bool> archive-only: false;
+    in property <bool> return-live-visible: false;
+    in property <string> stage-line;
+    in property <bool> options-open: false;
+    in property <[LinkItem]> option-items;
+    in property <bool> record-armed: false;
+    in property <string> guide-correction-label;
+    in property <bool> guide-mapping-open: false;
+    in property <[LinkItem]> guide-mapping-items;
+    in property <bool> vod-detail-open: false;
+    in property <string> vod-detail-title;
+    in property <string> vod-detail-body;
+    in property <[LinkItem]> vod-episodes;
+    in property <LoadState> vod-detail-state: LoadState.ready;
+    in property <string> vod-detail-note;
+    in property <bool> vod-can-play: false;
+    callback section-selected(string);
+    callback archive-toggled(bool);
+    callback return-live();
+    callback options-toggle();
+    callback option-selected(string);
+    callback record-armed-toggled(bool);
+    callback vod-enabled-toggled(bool);
+    callback guide-correction(int);
+    callback guide-mapping-open-btn();
+    callback guide-mapping-selected(string);
+    callback guide-mapping-close();
+    callback vod-detail-close();
+    callback vod-detail-play();
+    callback vod-episode-selected(string);
+    callback recording-delete(string);
     callback live-more();
     callback sort-toggle();
     callback zap(int);
@@ -421,7 +479,7 @@ export component LiveScreen inherits Rectangle {
         // master live switch, health checks, catch-up archive and
         // saving programmes to the device (manual only).
         SmokePanel {
-            height: 116px;
+            height: 164px;
             VerticalLayout {
                 padding-left: 20px;
                 padding-right: 20px;
@@ -439,6 +497,20 @@ export component LiveScreen inherits Rectangle {
                         label: Strings.live-enabled;
                         on: root.live-enabled;
                         toggled(on) => { root.live-enabled-toggled(on); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 40px;
+                    ToggleRow {
+                        label: Strings.live-record-armed;
+                        on: root.record-armed;
+                        toggled(on) => { root.record-armed-toggled(on); }
+                    }
+                    ToggleRow {
+                        label: Strings.live-vod-enabled;
+                        on: root.vod-enabled;
+                        toggled(on) => { root.vod-enabled-toggled(on); }
                     }
                 }
                 HorizontalLayout {
@@ -536,6 +608,62 @@ export component LiveScreen inherits Rectangle {
         if root.live-enabled: HorizontalLayout {
             alignment: end;
             spacing: 12px;
+            if root.return-live-visible: SmallButton {
+                label: Strings.live-return-live;
+                icon: "tv";
+                active: true;
+                clicked => { root.return-live(); }
+            }
+            SmallButton {
+                label: Strings.live-options;
+                active: root.options-open;
+                clicked => { root.options-toggle(); }
+            }
+            if root.live-section == "live": SmallButton {
+                label: Strings.live-archive-only;
+                active: root.archive-only;
+                clicked => { root.archive-toggled(!root.archive-only); }
+            }
+            if root.vod-enabled: SmallButton {
+                label: Strings.live-section-series;
+                active: root.live-section == "series";
+                clicked => { root.section-selected("series"); }
+            }
+            if root.vod-enabled: SmallButton {
+                label: Strings.live-section-movies;
+                active: root.live-section == "movie";
+                clicked => { root.section-selected("movie"); }
+            }
+            SmallButton {
+                label: Strings.live-section-channels;
+                active: root.live-section == "live";
+                clicked => { root.section-selected("live"); }
+            }
+        }
+        if root.live-enabled && root.stage-line != "": Text {
+            text: root.stage-line;
+            color: Theme.text-faint;
+            font-size: 14px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
+        }
+        if root.live-enabled && root.options-open: SmokePanel {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                SectionLabel { text: Strings.live-options; }
+                for option in root.option-items: HorizontalLayout {
+                    alignment: end;
+                    SmallButton {
+                        label: option.label;
+                        clicked => { root.option-selected(option.id); }
+                    }
+                }
+            }
+        }
+        if root.live-enabled: HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
             SmallButton {
                 label: Strings.live-add-stalker;
                 clicked => { root.add("stalker"); }
@@ -584,9 +712,20 @@ export component LiveScreen inherits Rectangle {
         if root.live-enabled && root.live-recordings.length > 0: VerticalLayout {
             spacing: 8px;
             SectionLabel { text: Strings.live-recordings; }
-            ChipRow {
-                items: root.live-recordings;
-                selected(id) => { root.recording-selected(id); }
+            for recording in root.live-recordings: HorizontalLayout {
+                spacing: 12px;
+                SmallButton {
+                    label: Strings.live-recording-delete;
+                    icon: "delete";
+                    clicked => { root.recording-delete(recording.id); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                SmallButton {
+                    label: recording.detail == "" ? recording.label
+                        : recording.label + " (" + recording.detail + ")";
+                    icon: "play";
+                    clicked => { root.recording-selected(recording.id); }
+                }
             }
         }
         if root.recording-note != "": HorizontalLayout {
@@ -641,6 +780,7 @@ export component LiveScreen inherits Rectangle {
                 height: parent.height;
                 text: root.favorites-only ? Strings.live-no-favorites
                     : root.query != "" ? Strings.live-no-results
+                    : root.live-section != "live" ? Strings.live-vod-empty
                     : Strings.live-no-channels;
                 color: Theme.text-dim;
                 font-size: 18px;
@@ -664,6 +804,7 @@ export component LiveScreen inherits Rectangle {
                             + chan-flick.height + 98px: ChannelRow {
                     width: parent.width;
                     item: channel;
+                    show-guide: root.live-section == "live";
                     selected => { root.channel-selected(channel.id); }
                     favorite-toggle => { root.favorite-toggle(channel.id); }
                     guide => { root.guide-selected(channel.id); }
@@ -734,6 +875,33 @@ export component LiveScreen inherits Rectangle {
                             horizontal-alignment: right;
                             overflow: elide;
                         }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    if root.return-live-visible: SmallButton {
+                        label: Strings.live-return-live;
+                        clicked => { root.return-live(); }
+                    }
+                    SmallButton {
+                        label: Strings.live-guide-mapping;
+                        clicked => { root.guide-mapping-open-btn(); }
+                    }
+                    SmallButton {
+                        label: "+30";
+                        clicked => { root.guide-correction(1); }
+                    }
+                    SmallButton {
+                        label: "-30";
+                        clicked => { root.guide-correction(-1); }
+                    }
+                    Text {
+                        text: root.guide-correction-label;
+                        color: Theme.text-dim;
+                        font-size: 14.5px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
                     }
                 }
                 if root.guide-note != "": Text {
@@ -820,7 +988,222 @@ export component LiveScreen inherits Rectangle {
             }
         }
     }
+    // Manual EPG mapping picker: guide channel names, tap to map.
+    if root.guide-mapping-open: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #05050699;
+        TouchArea { clicked => { root.guide-mapping-close(); } }
+        SmokePanel {
+            x: parent.width - self.width;
+            y: 0;
+            width: min(parent.width * 58%, 880px);
+            height: parent.height;
+            border-radius: 0px;
+            TouchArea { }
+            Rectangle {
+                x: 0; y: 0;
+                width: 4px; height: parent.height;
+                background: @linear-gradient(180deg, transparent 0%, Theme.accent 30%, Theme.accent 70%, transparent 100%);
+            }
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    SmallButton {
+                        label: Strings.live-vod-close;
+                        icon: "close";
+                        clicked => { root.guide-mapping-close(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: Strings.live-guide-mapping-title;
+                        color: Theme.text;
+                        font-size: 24px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                }
+                if root.guide-mapping-items.length == 0: Text {
+                    text: Strings.live-guide-empty;
+                    color: Theme.text-dim;
+                    font-size: 17px;
+                    horizontal-alignment: center;
+                    vertical-stretch: 1;
+                    vertical-alignment: center;
+                }
+                if root.guide-mapping-items.length > 0: map-flick := Flickable {
+                    vertical-stretch: 1;
+                    content-height: root.guide-mapping-items.length * 66px - 10px;
+                    for entry[idx] in root.guide-mapping-items: Rectangle {
+                        y: idx * 66px;
+                        width: parent.width;
+                        height: 56px;
+                        if self.y + 66px > -map-flick.content-y - 66px
+                                && self.y < -map-flick.content-y
+                                    + map-flick.height + 66px: SmokePanel {
+                            width: parent.width;
+                            height: 56px;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                Text {
+                                    text: entry.detail;
+                                    color: Theme.text-faint;
+                                    font-size: 14px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: entry.label;
+                                    color: Theme.text;
+                                    font-size: 17px;
+                                    font-weight: 600;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            TouchArea {
+                                clicked => { root.guide-mapping-selected(entry.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // VOD detail sheet: plot + play (movie) or episodes (series).
+    if root.vod-detail-open: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #05050699;
+        TouchArea { clicked => { root.vod-detail-close(); } }
+        SmokePanel {
+            x: parent.width - self.width;
+            y: 0;
+            width: min(parent.width * 58%, 880px);
+            height: parent.height;
+            border-radius: 0px;
+            TouchArea { }
+            Rectangle {
+                x: 0; y: 0;
+                width: 4px; height: parent.height;
+                background: @linear-gradient(180deg, transparent 0%, Theme.accent 30%, Theme.accent 70%, transparent 100%);
+            }
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    SmallButton {
+                        label: Strings.live-vod-close;
+                        icon: "close";
+                        clicked => { root.vod-detail-close(); }
+                    }
+                    if root.vod-can-play: SmallButton {
+                        label: Strings.live-vod-play;
+                        icon: "play";
+                        active: true;
+                        clicked => { root.vod-detail-play(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.vod-detail-title;
+                        color: Theme.text;
+                        font-size: 26px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+                if root.vod-detail-note != "": Text {
+                    text: root.vod-detail-note;
+                    color: Theme.accent;
+                    font-size: 15px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+                if root.vod-detail-body != "": Text {
+                    text: root.vod-detail-body;
+                    color: Theme.text-dim;
+                    font-size: 16.5px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+                if root.vod-detail-state == LoadState.loading: StateView {
+                    vertical-stretch: 1;
+                    state: LoadState.loading;
+                    title: Strings.live-vod-loading;
+                    body: "";
+                }
+                if root.vod-detail-state == LoadState.error: StateView {
+                    vertical-stretch: 1;
+                    state: LoadState.error;
+                    title: Strings.state-error-title;
+                    body: root.vod-detail-note;
+                }
+                if root.vod-episodes.length > 0: SectionLabel {
+                    text: Strings.live-vod-episodes;
+                }
+                if root.vod-episodes.length > 0: ep-flick := Flickable {
+                    vertical-stretch: 1;
+                    content-height: root.vod-episodes.length * 76px - 10px;
+                    for episode[idx] in root.vod-episodes: Rectangle {
+                        y: idx * 76px;
+                        width: parent.width;
+                        height: 66px;
+                        if self.y + 76px > -ep-flick.content-y - 76px
+                                && self.y < -ep-flick.content-y
+                                    + ep-flick.height + 76px: SmokePanel {
+                            width: parent.width;
+                            height: 66px;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                Icon {
+                                    name: "play";
+                                    width: 24px; height: 24px;
+                                    y: (parent.height - self.height) / 2;
+                                    tint: Theme.accent;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: episode.label;
+                                        color: Theme.text;
+                                        font-size: 17px;
+                                        font-weight: 600;
+                                        horizontal-alignment: right;
+                                        overflow: elide;
+                                    }
+                                    if episode.detail != "": Text {
+                                        text: episode.detail;
+                                        color: Theme.text-dim;
+                                        font-size: 14px;
+                                        horizontal-alignment: right;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            TouchArea {
+                                clicked => { root.vod-episode-selected(episode.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
+
+// Manual EPG mapping picker + VOD detail sheet are overlays
+// inside LiveScreen below (see end of LiveScreen).
 
 // One countdown row: label (title / episode) + detail (when), calendar
 // mark at the right. Whole row is the tap target.
