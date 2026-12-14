@@ -673,6 +673,31 @@ export component PlayerWindow inherits Window {
                 play-local => { root.play-local(); }
                 account: root.settings-account;
                 text-edit-requested(id) => { root.text-edit-requested(id); }
+                live-playlists: root.live-playlists;
+                live-enabled: root.live-enabled;
+                health-enabled: root.health-enabled;
+                catchup-enabled: root.catchup-enabled;
+                recording-enabled: root.recording-enabled;
+                vod-enabled: root.vod-enabled;
+                record-armed: root.record-armed;
+                options-open: root.options-open;
+                option-items: root.option-items;
+                live-recordings: root.live-recordings;
+                live-account-line: root.live-account-line;
+                live-add(kind) => { root.live-add(kind); }
+                live-playlist-selected(id) => { root.live-playlist-selected(id); }
+                live-playlist-remove => { root.live-playlist-remove(); }
+                live-enabled-toggled(on) => { root.live-enabled-toggled(on); }
+                health-toggled(on) => { root.health-toggled(on); }
+                live-health => { root.live-health(); }
+                catchup-toggled(on) => { root.catchup-toggled(on); }
+                recording-toggled(on) => { root.recording-toggled(on); }
+                live-vod-enabled-toggled(on) => { root.live-vod-enabled-toggled(on); }
+                live-record-armed-toggled(on) => { root.live-record-armed-toggled(on); }
+                live-options-toggle => { root.live-options-toggle(); }
+                live-option-selected(id) => { root.live-option-selected(id); }
+                live-recording-selected(id) => { root.live-recording-selected(id); }
+                live-recording-delete(id) => { root.live-recording-delete(id); }
             }
         }
 

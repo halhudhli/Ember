@@ -459,21 +459,17 @@ export component LiveScreen inherits Rectangle {
     // Controls collapse (owner video 0.5.4): toggles/add/playlists
     // hid the channel list, worst in portrait. List is primary;
     // everything secondary lives behind this one ember chip.
-    property <bool> controls-open: false;
     property <bool> portrait: root.width < root.height;
 
     VerticalLayout {
         padding: root.portrait ? 14px : Theme.page-pad;
         spacing: root.portrait ? 9px : 14px;
-        HorizontalLayout {
-            spacing: 12px;
-            SmallButton {
-                label: Strings.live-controls;
-                active: root.controls-open;
-                clicked => { root.controls-open = !root.controls-open; }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            ScreenHeader { icon: "tv"; title: Strings.live-title; }
+        ScreenHeader { icon: "tv"; title: Strings.live-title; }
+        // Account / playlist selector at the top (viewing page):
+        // switching lists is viewing, managing them is Settings.
+        if root.live-enabled && root.playlists.length > 1: ChipRow {
+            items: root.playlists;
+            selected(id) => { root.playlist-selected(id); }
         }
         if root.note != "": Text {
             text: root.note;
@@ -492,57 +488,6 @@ export component LiveScreen inherits Rectangle {
         // Feature toggles live here (SettingsScreen is Phase 1/3-owned):
         // master live switch, health checks, catch-up archive and
         // saving programmes to the device (manual only).
-        if root.controls-open || !root.live-enabled: SmokePanel {
-            height: 164px;
-            VerticalLayout {
-                padding-left: 20px;
-                padding-right: 20px;
-                alignment: center;
-                spacing: 4px;
-                HorizontalLayout {
-                    alignment: end;
-                    spacing: 40px;
-                    ToggleRow {
-                        label: Strings.live-health-enabled;
-                        on: root.health-enabled;
-                        toggled(on) => { root.health-toggled(on); }
-                    }
-                    ToggleRow {
-                        label: Strings.live-enabled;
-                        on: root.live-enabled;
-                        toggled(on) => { root.live-enabled-toggled(on); }
-                    }
-                }
-                HorizontalLayout {
-                    alignment: end;
-                    spacing: 40px;
-                    ToggleRow {
-                        label: Strings.live-record-armed;
-                        on: root.record-armed;
-                        toggled(on) => { root.record-armed-toggled(on); }
-                    }
-                    ToggleRow {
-                        label: Strings.live-vod-enabled;
-                        on: root.vod-enabled;
-                        toggled(on) => { root.vod-enabled-toggled(on); }
-                    }
-                }
-                HorizontalLayout {
-                    alignment: end;
-                    spacing: 40px;
-                    ToggleRow {
-                        label: Strings.live-recording-enabled;
-                        on: root.recording-enabled;
-                        toggled(on) => { root.recording-toggled(on); }
-                    }
-                    ToggleRow {
-                        label: Strings.live-catchup-enabled;
-                        on: root.catchup-enabled;
-                        toggled(on) => { root.catchup-toggled(on); }
-                    }
-                }
-            }
-        }
         if !root.live-enabled: Rectangle {
             vertical-stretch: 1;
             VerticalLayout {
@@ -602,7 +547,7 @@ export component LiveScreen inherits Rectangle {
                 clicked => { root.refresh(); }
             }
         }
-        if root.live-enabled && root.controls-open: HorizontalLayout {
+        if root.live-enabled: HorizontalLayout {
             alignment: end;
             spacing: 12px;
             SmallButton {
@@ -617,11 +562,6 @@ export component LiveScreen inherits Rectangle {
                 label: root.live-sort-label;
                 clicked => { root.sort-toggle(); }
             }
-            SmallButton {
-                label: Strings.live-health;
-                icon: "check";
-                clicked => { root.health(); }
-            }
         }
         if root.live-enabled: HorizontalLayout {
             alignment: end;
@@ -631,11 +571,6 @@ export component LiveScreen inherits Rectangle {
                 icon: "tv";
                 active: true;
                 clicked => { root.return-live(); }
-            }
-            SmallButton {
-                label: Strings.live-options;
-                active: root.options-open;
-                clicked => { root.options-toggle(); }
             }
             if root.live-section == "live": SmallButton {
                 label: Strings.live-archive-only;
@@ -665,85 +600,19 @@ export component LiveScreen inherits Rectangle {
             horizontal-alignment: right;
             wrap: word-wrap;
         }
-        if root.live-enabled && root.options-open: SmokePanel {
-            VerticalLayout {
-                padding: 16px;
-                spacing: 10px;
-                SectionLabel { text: Strings.live-options; }
-                for option in root.option-items: HorizontalLayout {
-                    alignment: end;
-                    SmallButton {
-                        label: option.label;
-                        clicked => { root.option-selected(option.id); }
-                    }
-                }
-            }
+        if root.live-enabled && root.playlists.length == 0: Text {
+            text: Strings.live-manage-hint;
+            color: Theme.text-dim;
+            font-size: 16px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
         }
-        if root.live-enabled && (root.controls-open || root.playlists.length == 0): HorizontalLayout {
-            alignment: end;
-            spacing: 12px;
-            SmallButton {
-                label: Strings.live-add-stalker;
-                clicked => { root.add("stalker"); }
-            }
-            SmallButton {
-                label: Strings.live-add-xtream;
-                clicked => { root.add("xtream"); }
-            }
-            SmallButton {
-                label: Strings.live-add-m3u;
-                clicked => { root.add("m3u"); }
-            }
-            Text {
-                text: Strings.live-add;
-                color: Theme.text-dim;
-                font-size: 17px;
-                vertical-alignment: center;
-                horizontal-alignment: right;
-            }
-        }
-        if root.live-enabled && root.controls-open && root.playlists.length > 0: VerticalLayout {
-            spacing: 8px;
-            HorizontalLayout {
-                spacing: 12px;
-                SmallButton {
-                    label: Strings.live-playlist-remove;
-                    icon: "delete";
-                    clicked => { root.playlist-remove(); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                SectionLabel { text: Strings.live-playlists; }
-            }
-            ChipRow {
-                items: root.playlists;
-                selected(id) => { root.playlist-selected(id); }
-            }
-        }
-        if root.live-enabled && root.controls-open && root.live-recents.length > 0: VerticalLayout {
+        if root.live-enabled && root.live-recents.length > 0: VerticalLayout {
             spacing: 8px;
             SectionLabel { text: Strings.live-recents; }
             ChipRow {
                 items: root.live-recents;
                 selected(id) => { root.recent-selected(id); }
-            }
-        }
-        if root.live-enabled && root.controls-open && root.live-recordings.length > 0: VerticalLayout {
-            spacing: 8px;
-            SectionLabel { text: Strings.live-recordings; }
-            for recording in root.live-recordings: HorizontalLayout {
-                spacing: 12px;
-                SmallButton {
-                    label: Strings.live-recording-delete;
-                    icon: "delete";
-                    clicked => { root.recording-delete(recording.id); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                SmallButton {
-                    label: recording.detail == "" ? recording.label
-                        : recording.label + " (" + recording.detail + ")";
-                    icon: "play";
-                    clicked => { root.recording-selected(recording.id); }
-                }
             }
         }
         if root.recording-note != "": HorizontalLayout {
@@ -1434,6 +1303,175 @@ export component UpcomingScreen inherits Rectangle {
                         item: self.tile;
                         selected => { root.anime-selected(self.tile.id); }
                     }
+                }
+            }
+        }
+    }
+}
+
+// Dedicated live-TV management section, embedded in Settings
+// (owner direction): adding playlists, health checks, playlist
+// options and feature toggles live here; the Live page is for
+// viewing only. Same ember smoke language, no new design system.
+export component LiveSettingsSection inherits SmokePanel {
+    in property <[LinkItem]> playlists;
+    in property <bool> live-enabled: false;
+    in property <bool> health-enabled: false;
+    in property <bool> catchup-enabled: true;
+    in property <bool> recording-enabled: true;
+    in property <bool> vod-enabled: true;
+    in property <bool> record-armed: false;
+    in property <bool> options-open: false;
+    in property <[LinkItem]> option-items;
+    in property <[LinkItem]> recordings;
+    in property <string> account-line;
+    callback add(string);
+    callback playlist-selected(string);
+    callback playlist-remove();
+    callback live-enabled-toggled(bool);
+    callback health-toggled(bool);
+    callback health();
+    callback catchup-toggled(bool);
+    callback recording-toggled(bool);
+    callback vod-enabled-toggled(bool);
+    callback record-armed-toggled(bool);
+    callback options-toggle();
+    callback option-selected(string);
+    callback recording-selected(string);
+    callback recording-delete(string);
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+        SectionLabel { text: Strings.settings-live; }
+        if root.account-line != "": Text {
+            text: root.account-line;
+            color: Theme.accent;
+            font-size: 15.5px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 40px;
+            ToggleRow {
+                label: Strings.live-health-enabled;
+                on: root.health-enabled;
+                toggled(on) => { root.health-toggled(on); }
+            }
+            ToggleRow {
+                label: Strings.live-enabled;
+                on: root.live-enabled;
+                toggled(on) => { root.live-enabled-toggled(on); }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 40px;
+            ToggleRow {
+                label: Strings.live-record-armed;
+                on: root.record-armed;
+                toggled(on) => { root.record-armed-toggled(on); }
+            }
+            ToggleRow {
+                label: Strings.live-vod-enabled;
+                on: root.vod-enabled;
+                toggled(on) => { root.vod-enabled-toggled(on); }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 40px;
+            ToggleRow {
+                label: Strings.live-recording-enabled;
+                on: root.recording-enabled;
+                toggled(on) => { root.recording-toggled(on); }
+            }
+            ToggleRow {
+                label: Strings.live-catchup-enabled;
+                on: root.catchup-enabled;
+                toggled(on) => { root.catchup-toggled(on); }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
+            SmallButton {
+                label: Strings.live-add-stalker;
+                clicked => { root.add("stalker"); }
+            }
+            SmallButton {
+                label: Strings.live-add-xtream;
+                clicked => { root.add("xtream"); }
+            }
+            SmallButton {
+                label: Strings.live-add-m3u;
+                clicked => { root.add("m3u"); }
+            }
+            Text {
+                text: Strings.live-add;
+                color: Theme.text-dim;
+                font-size: 17px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+        if root.playlists.length > 0: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                SmallButton {
+                    label: Strings.live-playlist-remove;
+                    icon: "delete";
+                    clicked => { root.playlist-remove(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                SectionLabel { text: Strings.live-playlists; }
+            }
+            ChipRow {
+                items: root.playlists;
+                selected(id) => { root.playlist-selected(id); }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
+            SmallButton {
+                label: Strings.live-health;
+                icon: "check";
+                clicked => { root.health(); }
+            }
+            SmallButton {
+                label: Strings.live-options;
+                active: root.options-open;
+                clicked => { root.options-toggle(); }
+            }
+        }
+        if root.options-open: VerticalLayout {
+            spacing: 10px;
+            for option in root.option-items: HorizontalLayout {
+                alignment: end;
+                SmallButton {
+                    label: option.label;
+                    clicked => { root.option-selected(option.id); }
+                }
+            }
+        }
+        if root.recordings.length > 0: VerticalLayout {
+            spacing: 8px;
+            SectionLabel { text: Strings.live-recordings; }
+            for recording in root.recordings: HorizontalLayout {
+                spacing: 12px;
+                SmallButton {
+                    label: Strings.live-recording-delete;
+                    icon: "delete";
+                    clicked => { root.recording-delete(recording.id); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                SmallButton {
+                    label: recording.detail == "" ? recording.label
+                        : recording.label + " (" + recording.detail + ")";
+                    icon: "play";
+                    clicked => { root.recording-selected(recording.id); }
                 }
             }
         }

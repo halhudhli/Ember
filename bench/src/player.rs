@@ -8357,6 +8357,8 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                 bridge::set_secure_window(false);
                 if screen == Screen::Settings {
                     refresh_settings(&ui, &state);
+                    // Live management section reads live models.
+                    publish_live(&ui, &state);
                 }
                 if screen == Screen::Live {
                     publish_live(&ui, &state);

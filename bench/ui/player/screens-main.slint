@@ -10,6 +10,7 @@ import {
     SmokePanel, EmberButton, EmberField, Icon, Chip, PosterCard,
     RowView, SkeletonRow, StateView
 } from "components.slint";
+import { LiveSettingsSection } from "screens-phase4.slint";
 
 // Focus info strip: transparent, text over the scrimmed background.
 export component InfoStrip inherits Rectangle {
@@ -1249,6 +1250,32 @@ export component SettingsScreen inherits Rectangle {
     callback play-local();
     callback text-edit-requested(string);
     in property <string> account;
+    // Live-TV management (dedicated section, owner direction)
+    in property <[LinkItem]> live-playlists;
+    in property <bool> live-enabled: false;
+    in property <bool> health-enabled: false;
+    in property <bool> catchup-enabled: true;
+    in property <bool> recording-enabled: true;
+    in property <bool> vod-enabled: true;
+    in property <bool> record-armed: false;
+    in property <bool> options-open: false;
+    in property <[LinkItem]> option-items;
+    in property <[LinkItem]> live-recordings;
+    in property <string> live-account-line;
+    callback live-add(string);
+    callback live-playlist-selected(string);
+    callback live-playlist-remove();
+    callback live-enabled-toggled(bool);
+    callback health-toggled(bool);
+    callback live-health();
+    callback catchup-toggled(bool);
+    callback recording-toggled(bool);
+    callback live-vod-enabled-toggled(bool);
+    callback live-record-armed-toggled(bool);
+    callback live-options-toggle();
+    callback live-option-selected(string);
+    callback live-recording-selected(string);
+    callback live-recording-delete(string);
 
     Flickable {
         width: parent.width; height: parent.height;
@@ -1392,6 +1419,34 @@ export component SettingsScreen inherits Rectangle {
                 save(k) => { root.omdb-save(k); }
                 remove => { root.omdb-remove(); }
                 text-edit-requested(id) => { root.text-edit-requested(id); }
+            }
+
+            LiveSettingsSection {
+                playlists: root.live-playlists;
+                live-enabled: root.live-enabled;
+                health-enabled: root.health-enabled;
+                catchup-enabled: root.catchup-enabled;
+                recording-enabled: root.recording-enabled;
+                vod-enabled: root.vod-enabled;
+                record-armed: root.record-armed;
+                options-open: root.options-open;
+                option-items: root.option-items;
+                recordings: root.live-recordings;
+                account-line: root.live-account-line;
+                add(kind) => { root.live-add(kind); }
+                playlist-selected(id) => { root.live-playlist-selected(id); }
+                playlist-remove => { root.live-playlist-remove(); }
+                live-enabled-toggled(on) => { root.live-enabled-toggled(on); }
+                health-toggled(on) => { root.health-toggled(on); }
+                health => { root.live-health(); }
+                catchup-toggled(on) => { root.catchup-toggled(on); }
+                recording-toggled(on) => { root.recording-toggled(on); }
+                vod-enabled-toggled(on) => { root.live-vod-enabled-toggled(on); }
+                record-armed-toggled(on) => { root.live-record-armed-toggled(on); }
+                options-toggle => { root.live-options-toggle(); }
+                option-selected(id) => { root.live-option-selected(id); }
+                recording-selected(id) => { root.live-recording-selected(id); }
+                recording-delete(id) => { root.live-recording-delete(id); }
             }
 
             SettingsSection {
