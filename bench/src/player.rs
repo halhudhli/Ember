@@ -5450,7 +5450,7 @@ fn on_logo_done(
 fn publish_live(ui: &PlayerWindow, state: &Shared) {
     let (groups, channels, playlists, st, note, fav_only, query, enabled, health,
          logo_jobs, has_more, more_label, account_line, recents, recordings,
-         sort_label, catchup_on, recording_on, recording_note, recording_busy) = {
+         sort_label, catchup_on, recording_on, recording_note, recording_busy, offline_now) = {
         let mut s = state.lock().unwrap();
         s.live_logo_last_publish = Some(Instant::now());
         s.live_logo_dirty = false;
@@ -5633,7 +5633,7 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
          s.prefs.health_enabled, logo_jobs, has_more, more_label,
          s.live_account_line.clone(), recents, recordings, sort_label,
          s.prefs.catchup_enabled, s.prefs.recording_enabled,
-         s.recording_note.clone(), s.recording_busy)
+         s.recording_note.clone(), s.recording_busy, s.offline)
     };
     ui.set_live_groups(ModelRc::new(VecModel::from(groups)));
     ui.set_live_channels(ModelRc::new(VecModel::from(channels)));
@@ -5656,6 +5656,7 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
     ui.set_recording_enabled(recording_on);
     ui.set_recording_note(recording_note.into());
     ui.set_recording_busy(recording_busy);
+    ui.set_offline(offline_now);
     publish_transfer(ui, state);
     publish_guide(ui, state);
     if !logo_jobs.is_empty() {
@@ -6912,6 +6913,9 @@ fn refresh_live_mode(ui: &PlayerWindow, state: &Shared, manual: bool) {
                     }
                     s.live_playlist_gen += 1;
                     s.live_snapshot_only = false;
+                    // A successful live fetch proves connectivity:
+                    // clear any stale offline banner from home sync.
+                    s.offline = false;
                     s.live_state = if n == 0 { LoadState::Empty } else { LoadState::Ready };
                 }
                 Err(e) => {
