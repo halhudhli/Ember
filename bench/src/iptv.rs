@@ -493,7 +493,23 @@ fn jarray<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a Vec<serde_j
             return Some(a);
         }
     }
+    for key in ["result", "items", "movies", "vod_streams", "series_list"] {
+        if let Some(a) = v.get(key).and_then(|x| x.as_array()) {
+            return Some(a);
+        }
+    }
     v.get("js").and_then(|js| js.as_array())
+}
+
+/// Rows from array/wrapper or object-map shape (parity with live).
+fn jrows<'a>(v: &'a serde_json::Value, keys: &[&str], id_keys: &[&str]) -> Vec<&'a serde_json::Value> {
+    if let Some(arr) = jarray(v, keys) {
+        return arr.iter().collect();
+    }
+    match v.as_object() {
+        Some(map) => map.values().filter(|row| id_keys.iter().any(|k| jid(row, k).is_some())).collect(),
+        None => Vec::new(),
+    }
 }
 
 // --------------------------------------------------------------- structs
@@ -4881,13 +4897,11 @@ pub fn parse_xtream_vod_streams(
     config: Option<&XtreamConfig>,
     categories: &[Group],
 ) -> Vec<VodItem> {
-    let Some(rows) = jarray(v, &["streams", "data"]) else {
-        return Vec::new();
-    };
+    let rows = jrows(v, &["streams", "data"], &["stream_id", "id", "vod_id"]);
     let name_by_id = category_name_map(categories);
     let mut items = Vec::with_capacity(rows.len().min(MAX_VOD_ITEMS));
-    for row in rows.iter().take(MAX_VOD_ITEMS) {
-        let Some(stream_id) = jid(row, "stream_id") else {
+    for row in rows.into_iter().take(MAX_VOD_ITEMS) {
+        let Some(stream_id) = jid(row, "stream_id").or_else(|| jid(row, "id")).or_else(|| jid(row, "vod_id")) else {
             continue;
         };
         let mut item = VodItem::new(
@@ -4925,13 +4939,11 @@ pub fn parse_xtream_series_list(
     v: &serde_json::Value,
     categories: &[Group],
 ) -> Vec<VodItem> {
-    let Some(rows) = jarray(v, &["series", "data"]) else {
-        return Vec::new();
-    };
+    let rows = jrows(v, &["series", "data"], &["series_id", "id"]);
     let name_by_id = category_name_map(categories);
     let mut items = Vec::with_capacity(rows.len().min(MAX_VOD_ITEMS));
-    for row in rows.iter().take(MAX_VOD_ITEMS) {
-        let Some(series_id) = jid(row, "series_id") else {
+    for row in rows.into_iter().take(MAX_VOD_ITEMS) {
+        let Some(series_id) = jid(row, "series_id").or_else(|| jid(row, "id")) else {
             continue;
         };
         let mut item = VodItem::new(
@@ -4952,6 +4964,96 @@ pub fn parse_xtream_series_list(
         items.push(item);
     }
     items
+}
+
+
+/// Typed VOD/series row: unknown fields (plot/cast/backdrops on
+/// fat series rows) are skipped without allocating, so a huge
+/// section never builds a whole-document Value tree.
+#[derive(Deserialize)]
+struct VodRow {
+    #[serde(default)] stream_id: Option<serde_json::Value>,
+    #[serde(default)] series_id: Option<serde_json::Value>,
+    #[serde(default)] id: Option<serde_json::Value>,
+    #[serde(default)] vod_id: Option<serde_json::Value>,
+    #[serde(default)] name: Option<serde_json::Value>,
+    #[serde(default)] category_id: Option<serde_json::Value>,
+    #[serde(default)] category_name: Option<serde_json::Value>,
+    #[serde(default)] stream_icon: Option<serde_json::Value>,
+    #[serde(default)] cover: Option<serde_json::Value>,
+    #[serde(default)] rating: Option<serde_json::Value>,
+    #[serde(default)] rating_imdb: Option<serde_json::Value>,
+    #[serde(default)] year: Option<serde_json::Value>,
+    #[serde(default)] release_date: Option<serde_json::Value>,
+    #[serde(default)] plot: Option<serde_json::Value>,
+    #[serde(default)] container_extension: Option<serde_json::Value>,
+    #[serde(default)] direct_source: Option<serde_json::Value>,
+}
+
+/// Bytes-first VOD/series parse. `None` = exotic shape, caller
+/// falls back to the Value parsers above.
+pub fn parse_xtream_vod_bytes(
+    bytes: &[u8],
+    kind: VodKind,
+    config: Option<&XtreamConfig>,
+    categories: &[Group],
+) -> Option<Vec<VodItem>> {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        #[serde(default)] streams: Option<Vec<VodRow>>,
+        #[serde(default)] series: Option<Vec<VodRow>>,
+        #[serde(default)] data: Option<Vec<VodRow>>,
+        #[serde(default)] result: Option<Vec<VodRow>>,
+        #[serde(default)] items: Option<Vec<VodRow>>,
+    }
+    let rows: Vec<VodRow> = match serde_json::from_slice::<Vec<VodRow>>(bytes) {
+        Ok(rows) => rows,
+        Err(_) => {
+            let w: Wrapper = serde_json::from_slice(bytes).ok()?;
+            w.streams.or(w.series).or(w.data).or(w.result).or(w.items)?
+        }
+    };
+    let name_by_id = category_name_map(categories);
+    let mut items = Vec::with_capacity(rows.len().min(MAX_VOD_ITEMS));
+    for row in rows.into_iter().take(MAX_VOD_ITEMS) {
+        let raw_id = match kind {
+            VodKind::Movie => row.stream_id.as_ref().or(row.id.as_ref()).or(row.vod_id.as_ref()),
+            VodKind::Series => row.series_id.as_ref().or(row.id.as_ref()),
+        };
+        let Some(provider_id) = raw_id.and_then(value_to_id) else { continue };
+        let prefix = match kind { VodKind::Movie => "xtream-vod", VodKind::Series => "xtream-series" };
+        let fallback = match kind {
+            VodKind::Movie => format!("فيلم {provider_id}"),
+            VodKind::Series => format!("مسلسل {provider_id}"),
+        };
+        let mut item = VodItem::new(
+            format!("{prefix}:{provider_id}"), kind,
+            value_string(row.name).unwrap_or(fallback),
+        );
+        item.group_id = row.category_id.as_ref().and_then(value_to_id);
+        item.group = item.group_id.as_deref()
+            .and_then(|gid| name_by_id.get(gid).map(|n| (*n).to_string()))
+            .or_else(|| value_string(row.category_name));
+        item.poster_url = value_string(row.stream_icon).or_else(|| value_string(row.cover));
+        item.rating = value_string(row.rating).or_else(|| value_string(row.rating_imdb))
+            .and_then(|r| r.parse::<f64>().ok()).filter(|v| *v > 0.0)
+            .map(|v| format!("{v:.1}"));
+        item.year = value_string(row.year).or_else(|| value_string(row.release_date))
+            .map(|y| y.chars().take(4).collect::<String>())
+            .filter(|y| y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()));
+        item.plot = value_string(row.plot);
+        item.container_ext = clean_ext(value_string(row.container_extension));
+        if kind == VodKind::Movie {
+            if let Some(config) = config {
+                item.url = Some(match value_string(row.direct_source) {
+                    Some(direct) if direct.starts_with("http") => direct,
+                    _ => config.movie_url(&provider_id, item.container_ext.as_deref().unwrap_or("mp4")),
+                });
+            }
+        }
+        items.push(item);
+    }
+    Some(items)
 }
 
 /// `get_vod_info` detail merged onto a list item: plot, poster,
@@ -6739,6 +6841,32 @@ mod tests {
         assert_eq!((episodes[0].season, episodes[0].number), (1, 1));
         assert!(episodes[0].url.as_deref().unwrap().contains("/series/"));
         assert!(!serde_json::to_string(&episodes[0]).unwrap().contains("/series/"));
+    }
+
+
+    #[test]
+    fn xtream_vod_shape_variants_and_typed_bytes() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "u", "p").unwrap();
+        // Object-map + id fallback (silent-empty before).
+        let movies = parse_xtream_vod_streams(
+            &json!({"42": {"id": 42, "name": "فيلم", "container_extension": "mkv"}}),
+            Some(&cfg), &[],
+        );
+        assert_eq!(movies.len(), 1);
+        let series = parse_xtream_series_list(
+            &json!({"result": [{"id": 9, "name": "مسلسل"}]}), &[],
+        );
+        assert_eq!(series.len(), 1);
+        // Typed bytes: wrapper + fat unknown fields skipped.
+        let body = br#"{"data":[{"stream_id":"7","name":"M","category_id":5,"cast":"x","backdrop_path":["a"],"container_extension":"mp4"}]}"#;
+        let items = parse_xtream_vod_bytes(body, VodKind::Movie, Some(&cfg), &[]).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].url.as_deref().unwrap().ends_with("/7.mp4"));
+        let body = br#"[{"series_id":3,"name":"S","cover":"http://i/s.jpg","plot":"p"}]"#;
+        let items = parse_xtream_vod_bytes(body, VodKind::Series, Some(&cfg), &[]).unwrap();
+        assert_eq!(items[0].kind, VodKind::Series);
+        // Auth wrapper is not a typed section.
+        assert!(parse_xtream_vod_bytes(br#"{"user_info":{"auth":0}}"#, VodKind::Movie, Some(&cfg), &[]).is_none());
     }
 
     #[test]

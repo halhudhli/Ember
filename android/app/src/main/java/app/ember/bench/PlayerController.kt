@@ -112,6 +112,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     /** Playback identity JSON from :player (profile/kind/id/…).
      *  Drives per-series memory + local progress; never logged. */
     @Volatile var streamIdentityJson: String = ""
+    @Volatile private var isLive: Boolean = false
         private set
     private var retriesLeft: Int = 0
     // Freeze/reconnect policy mirror (policy.rs FreezePolicy):
@@ -156,7 +157,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
                 player.setPropertyString("vo", "mediacodec_embed")
                 surfaceAttached = true
                 Breadcrumbs.mark("mpv-attach-done")
-                if (pendingPlay || loadedPath != null) {
+                if (pendingPlay) {
                     // First play queued before attach, or surface
                     // regained: (re)open at saved spot, playing state
                     // preserved (queued first play wants playing).
@@ -171,6 +172,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     fun onSurfaceDestroyed() {
         polling = false
         surfaceAttached = false
+        if (loadedPath != null && streamMode) pendingPlay = true
         val player = mpv
         if (player == null) {
             surface = null
@@ -180,7 +182,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         // queued first play must keep its startSecs + wantPlaying.
         val pos = player.getPropertyDouble("time-pos") ?: 0.0
         val dur = player.getPropertyDouble("duration") ?: 0.0
-        if (dur > 0 && pos > 0.5) resumePositionSeconds = pos
+        if (dur > 0 && pos > 0.5 && !isLive) resumePositionSeconds = pos
         saveLocalProgress(finishedOverride = null)
         if (dur > 0) wantPlaying = player.getPropertyBoolean("pause") == false
         // Stop the VO before detaching so libmpv is done with the surface.
@@ -288,8 +290,9 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         val path = loadedPath ?: return
         applyHeaders(player, currentHeaders)
         applyMemoryBeforeLoad(player)
-        val start = if (resumePositionSeconds > 1.0) resumePositionSeconds else 0.0
-        player.setPropertyDouble("start", start)
+        val start = if (!isLive && resumePositionSeconds > 1.0) resumePositionSeconds else 0.0
+        if (start > 1.0) player.setPropertyDouble("start", start)
+        else player.setPropertyString("start", "none")
         Breadcrumbs.mark(
             "stream-load host=" + runCatching { java.net.URI(path).host }.getOrNull(),
         )
@@ -324,6 +327,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         resumePositionSeconds = 0.0
         streamTitle = displayName
         streamIdentityJson = ""
+        isLive = false
         streamMode = false
         finished = false
         pushChrome()
@@ -363,6 +367,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             fallbacks = fallbackList
             streamTitle = title
             streamIdentityJson = identityJson
+            isLive = identityJson.contains("\"live\":true")
             streamMode = true
             finished = false
             lastEmbeddedSub = "\u0000"
@@ -456,6 +461,10 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             return
         }
         lastRecoverMs = System.currentTimeMillis()
+        val log = logTailText()
+        if ((log.contains("403") || log.contains("404")) && fallbacks.isNotEmpty()) {
+            retriesLeft = 0
+        }
         if (retriesLeft > 0 && loadedPath != null) {
             retriesLeft--
             reconnectsDone++
@@ -1245,7 +1254,10 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
 
     override fun eventEndFile(reason: Int, error: Int) {
         // mpv_end_file_reason: EOF=0, STOP=2, QUIT=3, ERROR=4.
-        if (reason == 0) {
+        if (reason == 0 && isLive && streamMode) {
+            Breadcrumbs.mark("mpv-live-eof-recover")
+            handler.post { recover("انقطع البث") }
+        } else if (reason == 0) {
             handler.post { onPlaybackFinished() }
         } else if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR) {
             Breadcrumbs.mark("mpv-end-file-error code=$error")
@@ -1272,7 +1284,7 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         val position = player.getPropertyDouble("time-pos") ?: 0.0
         val duration = player.getPropertyDouble("duration") ?: 0.0
         val playing = player.getPropertyBoolean("pause") == false
-        if (position > 0) resumePositionSeconds = position
+        if (position > 0 && !isLive) resumePositionSeconds = position
         val buffering = player.getPropertyBoolean("paused-for-cache") == true
         val cachePct = player.getPropertyLong("cache-buffering-state") ?: -1
         if (buffering) {

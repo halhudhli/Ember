@@ -54,6 +54,14 @@ pub type UpcomingLibraryItem = (String, String, String, Option<String>);
 
 pub const M3U_CAP: usize = 32 * 1024 * 1024;
 pub const XTREAM_STREAMS_CAP: usize = 32 * 1024 * 1024;
+/// VOD/series sections are far fatter than live (icons, plots,
+/// cast): a big panel's movies JSON easily exceeds the live cap.
+/// Typed parsing keeps the bigger cap memory-safe.
+pub const XTREAM_VOD_CAP: usize = 128 * 1024 * 1024;
+/// Xtream panels commonly whitelist player user-agents on /live/
+/// and 403 browsers; catalog APIs accept anyone. Default stream
+/// requests to a player UA unless the owner set one per playlist.
+pub const IPTV_PLAYER_UA: &str = "VLC/3.0.20 LibVLC/3.0.20";
 pub const XMLTV_CAP: usize = 64 * 1024 * 1024;
 pub const JSON_CAP: usize = 4 * 1024 * 1024;
 /// Saudi Arabia fixed offset; EMBER's home timezone for labels.
@@ -1634,6 +1642,10 @@ pub fn apply_playlist_ua(
     if !ua.is_empty() {
         headers.retain(|(k, _)| !k.eq_ignore_ascii_case("user-agent"));
         headers.push(("User-Agent".into(), ua.to_string()));
+    } else if matches!(config.kind, PlaylistKind::Xtream | PlaylistKind::M3u)
+        && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+    {
+        headers.push(("User-Agent".into(), IPTV_PLAYER_UA.into()));
     }
     headers
 }
@@ -2750,7 +2762,7 @@ fn fetch_xtream_vod(
         iptv::VodKind::Movie => xc.vod_categories_url(),
         iptv::VodKind::Series => xc.series_categories_url(),
     };
-    let categories = match get_json_bytes_status(&categories_url, JSON_CAP, 20) {
+    let categories = match get_json_bytes_status(&categories_url, JSON_CAP, 6) {
         Ok((status, bytes)) if (200..=299).contains(&status) => {
             serde_json::from_slice::<serde_json::Value>(&bytes)
                 .map(|v| iptv::parse_xtream_categories(&v))
@@ -2769,7 +2781,7 @@ fn fetch_xtream_vod(
     };
     let (status, bytes, headers_ms, body_ms) = get_bytes_status_timed(
         &items_url,
-        XTREAM_STREAMS_CAP,
+        XTREAM_VOD_CAP,
         &[("Accept", "application/json")],
         LoadStage::Vod.deadline_secs(),
     )?;
@@ -2779,15 +2791,30 @@ fn fetch_xtream_vod(
         return Err(arabic_http_error(status));
     }
     let parse_started = Instant::now();
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "رد غير متوقع من مزود القنوات. حاول مجددًا".to_string())?;
-    drop(bytes);
-    let items = match kind {
-        iptv::VodKind::Movie => {
-            iptv::parse_xtream_vod_streams(&value, Some(&xc), &categories)
+    let body_len = bytes.len();
+    let items = match iptv::parse_xtream_vod_bytes(&bytes, kind, Some(&xc), &categories) {
+        Some(items) => items,
+        None => {
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "رد غير متوقع من مزود القنوات. حاول مجددًا".to_string())?;
+            // Auth/bouquet wrapper is an honest error, not empty.
+            if value.get("user_info").is_some() {
+                return Err("رفض المزود قراءة هذا القسم لهذا الحساب".into());
+            }
+            match kind {
+                iptv::VodKind::Movie => {
+                    iptv::parse_xtream_vod_streams(&value, Some(&xc), &categories)
+                }
+                iptv::VodKind::Series => iptv::parse_xtream_series_list(&value, &categories),
+            }
         }
-        iptv::VodKind::Series => iptv::parse_xtream_series_list(&value, &categories),
     };
+    drop(bytes);
+    if items.is_empty() && body_len > 2 {
+        warnings.push(format!(
+            "وصل رد القسم ({body_len} بايت) دون أعمال مقروءة — شكل غير متوقع من المزود"
+        ));
+    }
     timings.parse_ms = Some(parse_started.elapsed().as_millis() as u64);
     let index_started = Instant::now();
     let groups = iptv::vod_groups(&items, &categories);

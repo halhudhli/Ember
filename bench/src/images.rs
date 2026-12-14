@@ -413,6 +413,11 @@ fn thumb_file(dir: &Path, url: &str, max_w: u32, max_h: u32) -> PathBuf {
 
 /// Final-size thumbnail on disk (raw RGBA + 8-byte header): warm
 /// starts skip JPEG decode + downscale entirely (Claude batch B).
+/// Disk thumbnail only, no network: the instant-poster fast lane.
+pub fn cached_thumb(dir: &Path, url: &str, max_w: u32, max_h: u32) -> Option<DecodedImage> {
+    read_thumb(dir, url, max_w, max_h)
+}
+
 fn read_thumb(dir: &Path, url: &str, max_w: u32, max_h: u32) -> Option<DecodedImage> {
     let bytes = std::fs::read(thumb_file(dir, url, max_w, max_h)).ok()?;
     if bytes.len() < 8 {

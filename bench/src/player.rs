@@ -497,7 +497,8 @@ struct AppState {
     vod_note: String,
     vod_group: String,
     vod_limit: usize,
-    vod_generation: u64,
+    vod_generation_movie: u64,
+    vod_generation_series: u64,
     vod_filter_key: String,
     vod_filter_indices: Vec<usize>,
     vod_detail_open: bool,
@@ -618,7 +619,7 @@ impl Default for AppState {
             live_options_open: false, guide_mapping_open: false,
             vod_movies: None, vod_series: None, vod_state: LoadState::Empty,
             vod_note: String::new(), vod_group: String::new(),
-            vod_limit: LIVE_PAGE_SIZE, vod_generation: 0,
+            vod_limit: LIVE_PAGE_SIZE, vod_generation_movie: 0, vod_generation_series: 0,
             vod_filter_key: String::new(), vod_filter_indices: Vec::new(),
             vod_detail_open: false, vod_detail_item: None,
             vod_detail_episodes: Vec::new(), vod_detail_state: LoadState::Ready,
@@ -1356,7 +1357,7 @@ fn poster_jobs(state: &Shared) -> Vec<(usize, usize, String, Vec<String>, bool)>
                         .map(|u| core::tmdb_resize(u, "w780"))
                         .or_else(|| t.poster.clone())
                 } else {
-                    t.poster.clone()
+                    t.poster.as_ref().map(|u| core::tmdb_resize(u, "w342"))
                 };
                 if let Some(url) = url {
                     out.push((row_idx, idx, storage_key, url, wide));
@@ -1369,7 +1370,7 @@ fn poster_jobs(state: &Shared) -> Vec<(usize, usize, String, Vec<String>, bool)>
                 continue;
             }
             if let Some(url) = &t.poster {
-                out.push((library_row, idx, t.key.clone(), url.clone(), false));
+                out.push((library_row, idx, t.key.clone(), core::tmdb_resize(url, "w342"), false));
             }
         }
         out
@@ -1404,6 +1405,40 @@ fn spawn_poster_loading(state: Shared, generation: u64) {
     let jobs = poster_jobs(&state);
     if jobs.is_empty() {
         return;
+    }
+    // Instant cached posters (mawj/Coil memory+disk hit feel):
+    // thumbnail-cache hits must never queue behind network
+    // downloads on the 6 scheduler workers. One short thread
+    // walks the visible-first jobs, paints every cache hit, and
+    // only misses go to the scheduler below via dedupe-safe
+    // re-check (posters map) at insert time.
+    {
+        let state = state.clone();
+        let jobs = jobs.clone();
+        std::thread::spawn(move || {
+            let dir = artwork_dir();
+            let mut sorted = jobs;
+            sorted.sort_by_key(|(distance, idx, _, _, _)| (*distance, *idx));
+            for (_, _, url, keys, wide) in sorted {
+                if SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let (bucket_w, bucket_h) = if wide { (640, 360) } else { (280, 420) };
+                let Some(img) = images::cached_thumb(&dir, &url, bucket_w, bucket_h) else {
+                    continue;
+                };
+                let mut s = state.lock().unwrap();
+                for key in &keys {
+                    if !s.posters.contains_key(key) {
+                        s.posters.insert(key.clone(), img.clone());
+                        poster_touch(&mut s, key);
+                        if !s.dirty_posters.contains(key) {
+                            s.dirty_posters.push_back(key.clone());
+                        }
+                    }
+                }
+            }
+        });
     }
     bridge::stage(&format!("posters-queued-{}", jobs.len()));
     for (distance, idx, url, keys, wide) in jobs {
@@ -5951,6 +5986,7 @@ fn publish_transfer(ui: &PlayerWindow, state: &Shared) {
         )
     };
     ui.set_live_groups(ModelRc::new(VecModel::from(groups)));
+    ui.set_live_selected_group(state.lock().unwrap().vod_group.clone().into());
     ui.set_live_channels(ModelRc::new(VecModel::from(tiles)));
     ui.set_live_state(vod_state);
     ui.set_live_note(vod_note.into());
@@ -7144,10 +7180,10 @@ fn play_channel(state: &Shared, channel_id: &str) {
                 let fallbacks_json = if config.kind
                     == crate::iptv::PlaylistKind::Xtream
                 {
-                    let alt = if url.contains(".m3u8") {
-                        Some(url.replace(".m3u8", ".ts"))
-                    } else if url.contains(".ts") {
-                        Some(url.replace(".ts", ".m3u8"))
+                    let alt = if let Some(base) = url.strip_suffix(".m3u8") {
+                        Some(format!("{base}.ts"))
+                    } else if let Some(base) = url.strip_suffix(".ts") {
+                        Some(format!("{base}.m3u8"))
                     } else {
                         None
                     };
@@ -7175,7 +7211,7 @@ fn play_channel(state: &Shared, channel_id: &str) {
                     &headers_json,
                     &fallbacks_json,
                     0.0,
-                    "",
+                    "{\"live\":true}",
                     &record_path,
                 );
             }
@@ -7462,6 +7498,14 @@ fn select_live_section(ui: &PlayerWindow, state: &Shared, section: &str) {
         if kind.is_some() && !s.prefs.vod_enabled {
             return;
         }
+        if s.live_section != section {
+            // A movie group/query/favourites filter must never
+            // silently hide the series section (or vice versa).
+            s.vod_group.clear();
+            s.live_query.clear();
+            s.live_favorites_only = false;
+            s.vod_filter_key.clear();
+        }
         s.live_section = section.to_string();
         s.vod_limit = LIVE_PAGE_SIZE;
         s.live_limit = LIVE_PAGE_SIZE;
@@ -7496,7 +7540,10 @@ fn fetch_vod_section_ui(ui: &PlayerWindow, state: &Shared, kind: crate::iptv::Vo
     };
     let generation = {
         let mut s = state.lock().unwrap();
-        s.vod_generation += 1;
+        match kind {
+            crate::iptv::VodKind::Movie => s.vod_generation_movie += 1,
+            crate::iptv::VodKind::Series => s.vod_generation_series += 1,
+        }
         let has_cache = match kind {
             crate::iptv::VodKind::Movie => s.vod_movies.is_some(),
             crate::iptv::VodKind::Series => s.vod_series.is_some(),
@@ -7505,7 +7552,10 @@ fn fetch_vod_section_ui(ui: &PlayerWindow, state: &Shared, kind: crate::iptv::Vo
             s.vod_state = LoadState::Loading;
             s.vod_note = format!("يُحمَّل قسم {}…", kind.arabic());
         }
-        s.vod_generation
+        match kind {
+            crate::iptv::VodKind::Movie => s.vod_generation_movie,
+            crate::iptv::VodKind::Series => s.vod_generation_series,
+        }
     };
     publish_live(ui, state);
     crate::perf::mark(&format!("live-vod-fetch-{}", kind.key()));
@@ -7515,7 +7565,11 @@ fn fetch_vod_section_ui(ui: &PlayerWindow, state: &Shared, kind: crate::iptv::Vo
         let result = crate::phase4::fetch_vod_section(&config, kind);
         {
             let mut s = state.lock().unwrap();
-            if s.vod_generation != generation {
+            let current_generation = match kind {
+                crate::iptv::VodKind::Movie => s.vod_generation_movie,
+                crate::iptv::VodKind::Series => s.vod_generation_series,
+            };
+            if current_generation != generation || s.live_current != config.id {
                 return;
             }
             match result {
@@ -7875,7 +7929,10 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_live_playlist_selected(move |id| {
             if let Some(ui) = weak.upgrade() {
-                {
+                if state.lock().unwrap().live_current == id.as_str() {
+                    return;
+                }
+                let section = {
                     let mut s = state.lock().unwrap();
                     s.live_current = id.to_string();
                     s.live_group.clear();
@@ -7886,8 +7943,16 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
                     s.vod_series = None;
                     s.vod_filter_key.clear();
                     s.live_catchup_channel.clear();
-                }
+                    s.vod_state = LoadState::Empty;
+                    s.vod_note.clear();
+                    s.live_section.clone()
+                };
                 refresh_live(&ui, &state);
+                match section.as_str() {
+                    "movie" => fetch_vod_section_ui(&ui, &state, crate::iptv::VodKind::Movie),
+                    "series" => fetch_vod_section_ui(&ui, &state, crate::iptv::VodKind::Series),
+                    _ => {}
+                }
             }
         });
     }

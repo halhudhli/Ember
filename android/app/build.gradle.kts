@@ -11,8 +11,8 @@ android {
         applicationId = "app.ember.player"
         minSdk = 35
         targetSdk = 37
-        versionCode = 124
-        versionName = "0.5.7-phase4"
+        versionCode = 125
+        versionName = "0.5.8-phase4"
         ndk {
             abiFilters += "arm64-v8a"
         }
