@@ -525,8 +525,10 @@ export component LiveScreen inherits Rectangle {
                 }
             }
         }
+        // Top bar (owner): RTL reading بحث - تحديث - قنوات -
+        // أفلام - مسلسلات ... المفضلة at the far end. Layouts are
+        // physically LTR, so code order is the reverse.
         if root.live-enabled: HorizontalLayout {
-            alignment: end;
             spacing: 12px;
             SmallButton {
                 label: Strings.live-favorites;
@@ -534,50 +536,7 @@ export component LiveScreen inherits Rectangle {
                 active: root.favorites-only;
                 clicked => { root.favorites-toggled(!root.favorites-only); }
             }
-            SmallButton {
-                label: root.query == "" ? Strings.live-search
-                    : Strings.live-search + ": " + root.query;
-                icon: "search";
-                active: root.query != "";
-                clicked => { root.search(); }
-            }
-            SmallButton {
-                label: Strings.live-refresh;
-                icon: "refresh";
-                active: true;
-                clicked => { root.refresh(); }
-            }
-        }
-        if root.live-enabled: HorizontalLayout {
-            alignment: end;
-            spacing: 12px;
-            SmallButton {
-                label: Strings.live-zap-next;
-                clicked => { root.zap(1); }
-            }
-            SmallButton {
-                label: Strings.live-zap-prev;
-                clicked => { root.zap(-1); }
-            }
-            SmallButton {
-                label: root.live-sort-label;
-                clicked => { root.sort-toggle(); }
-            }
-        }
-        if root.live-enabled: HorizontalLayout {
-            alignment: end;
-            spacing: 12px;
-            if root.return-live-visible: SmallButton {
-                label: Strings.live-return-live;
-                icon: "tv";
-                active: true;
-                clicked => { root.return-live(); }
-            }
-            if root.live-section == "live": SmallButton {
-                label: Strings.live-archive-only;
-                active: root.archive-only;
-                clicked => { root.archive-toggled(!root.archive-only); }
-            }
+            Rectangle { horizontal-stretch: 1; }
             if root.vod-enabled: SmallButton {
                 label: Strings.live-section-series;
                 active: root.live-section == "series";
@@ -592,6 +551,46 @@ export component LiveScreen inherits Rectangle {
                 label: Strings.live-section-channels;
                 active: root.live-section == "live";
                 clicked => { root.section-selected("live"); }
+            }
+            SmallButton {
+                label: Strings.live-refresh;
+                icon: "refresh";
+                clicked => { root.refresh(); }
+            }
+            SmallButton {
+                label: root.query == "" ? Strings.live-search
+                    : Strings.live-search + ": " + root.query;
+                icon: "search";
+                active: root.query != "";
+                clicked => { root.search(); }
+            }
+        }
+        // Secondary row: sort/archive/zap/return-live clutter.
+        if root.live-enabled: HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
+            if root.return-live-visible: SmallButton {
+                label: Strings.live-return-live;
+                icon: "tv";
+                active: true;
+                clicked => { root.return-live(); }
+            }
+            SmallButton {
+                label: Strings.live-zap-next;
+                clicked => { root.zap(1); }
+            }
+            SmallButton {
+                label: Strings.live-zap-prev;
+                clicked => { root.zap(-1); }
+            }
+            if root.live-section == "live": SmallButton {
+                label: Strings.live-archive-only;
+                active: root.archive-only;
+                clicked => { root.archive-toggled(!root.archive-only); }
+            }
+            SmallButton {
+                label: root.live-sort-label;
+                clicked => { root.sort-toggle(); }
             }
         }
         if root.live-enabled && root.stage-line != "": Text {

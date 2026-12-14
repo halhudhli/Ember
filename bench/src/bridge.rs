@@ -889,7 +889,8 @@ mod android {
 #[cfg(target_os = "android")]
 pub use android::{
     cache_dir_path, cycle_audio, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
-    init, open_bench, open_diagnostics, play_stream, pick_subtitle, pick_video,
+    init, open_bench, open_diagnostics, play_stream, play_stream_with_record,
+    pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
     adjust_brightness, adjust_subtitle_offset, adjust_volume, close_player, copy_text, enter_pip, open_url,
     replay, select_track, set_reconnect_trial, set_speed, share_text, notify_release, add_calendar_event,
@@ -928,6 +929,7 @@ pub fn open_bench() {}
 pub fn open_diagnostics() {}
 #[cfg(not(target_os = "android"))]
 pub fn play_stream(_u: &str, _t: &str, _s: &str, _h: &str, _f: &str, _start: f64, _id: &str) {}
+#[cfg(not(target_os = "android"))]
 pub fn play_stream_with_record(
     _u: &str,
     _t: &str,
