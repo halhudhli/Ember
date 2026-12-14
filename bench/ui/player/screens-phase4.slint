@@ -187,7 +187,7 @@ component ChannelRow inherits SmokePanel {
     callback selected();
     callback favorite-toggle();
     callback guide();
-    height: 88px;
+    height: 96px;
     tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
     row-touch := TouchArea { clicked => { root.selected(); } }
     HorizontalLayout {
@@ -251,7 +251,7 @@ component ChannelRow inherits SmokePanel {
                 Text {
                     text: root.item.title;
                     color: Theme.text;
-                    font-size: 19px;
+                    font-size: 21px;
                     font-weight: 600;
                     horizontal-alignment: right;
                     overflow: elide;
@@ -266,7 +266,7 @@ component ChannelRow inherits SmokePanel {
             }
         }
         Rectangle {
-            width: 80px; height: 60px;
+            width: 96px; height: 68px;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-card;
             background: #ffffff10;
@@ -364,6 +364,7 @@ component ProgrammeRow inherits SmokePanel {
 
 export component LiveScreen inherits Rectangle {
     in property <[LinkItem]> groups;
+    in property <string> selected-group;
     in property <[TileItem]> channels;
     in property <[LinkItem]> playlists;
     in property <LoadState> state: LoadState.loading;
@@ -631,70 +632,128 @@ export component LiveScreen inherits Rectangle {
                 wrap: word-wrap;
             }
         }
-        if root.live-enabled && root.groups.length > 0: VerticalLayout {
-            spacing: 8px;
-            SectionLabel { text: Strings.live-groups; }
-            ChipRow {
-                items: root.groups;
-                selected(id) => { root.group-selected(id); }
+        // Browsing (owner): groups rail at the right in landscape,
+        // chips in portrait; channel list is the stage. Large
+        // targets, now/next on every row, selected group lit.
+        if root.live-enabled && root.portrait && root.groups.length > 0: ChipRow {
+            items: root.groups;
+            selected(id) => { root.group-selected(id); }
+        }
+        if root.live-enabled: HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 14px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                if root.state == LoadState.loading: StateView {
+                    vertical-stretch: 1;
+                    state: LoadState.loading;
+                    title: Strings.live-loading;
+                    body: "";
+                }
+                if root.state == LoadState.error: StateView {
+                    vertical-stretch: 1;
+                    state: LoadState.error;
+                    title: Strings.state-error-title;
+                    body: root.note == "" ? Strings.live-error-body : root.note;
+                    retry => { root.refresh(); }
+                }
+                if root.state == LoadState.empty: StateView {
+                    vertical-stretch: 1;
+                    state: LoadState.empty;
+                    title: Strings.live-empty-title;
+                    body: Strings.live-empty-body;
+                    retry => { root.refresh(); }
+                }
+                if root.state == LoadState.ready
+                        && root.channels.length == 0: Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.favorites-only ? Strings.live-no-favorites
+                            : root.query != "" ? Strings.live-no-results
+                            : root.live-section != "live" ? Strings.live-vod-empty
+                            : Strings.live-no-channels;
+                        color: Theme.text-dim;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.state == LoadState.ready
+                        && root.channels.length > 0: chan-flick := Flickable {
+                    vertical-stretch: 1;
+                    content-height: root.channels.length * 106px - 10px;
+                    for channel[idx] in root.channels: Rectangle {
+                        y: idx * 106px;
+                        width: parent.width;
+                        height: 96px;
+                        if self.y + 106px > -chan-flick.content-y - 318px
+                                && self.y < -chan-flick.content-y
+                                    + chan-flick.height + 318px: ChannelRow {
+                            width: parent.width;
+                            item: channel;
+                            show-guide: root.live-section == "live";
+                            selected => { root.channel-selected(channel.id); }
+                            favorite-toggle => { root.favorite-toggle(channel.id); }
+                            guide => { root.guide-selected(channel.id); }
+                        }
+                    }
+                }
             }
-        }
-        if root.live-enabled && root.state == LoadState.loading: StateView {
-            vertical-stretch: 1;
-            state: LoadState.loading;
-            title: Strings.live-loading;
-            body: "";
-        }
-        if root.live-enabled && root.state == LoadState.error: StateView {
-            vertical-stretch: 1;
-            state: LoadState.error;
-            title: Strings.state-error-title;
-            body: root.note == "" ? Strings.live-error-body : root.note;
-            retry => { root.refresh(); }
-        }
-        if root.live-enabled && root.state == LoadState.empty: StateView {
-            vertical-stretch: 1;
-            state: LoadState.empty;
-            title: Strings.live-empty-title;
-            body: Strings.live-empty-body;
-            retry => { root.refresh(); }
-        }
-        if root.live-enabled && root.state == LoadState.ready
-                && root.channels.length == 0: Rectangle {
-            vertical-stretch: 1;
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.favorites-only ? Strings.live-no-favorites
-                    : root.query != "" ? Strings.live-no-results
-                    : root.live-section != "live" ? Strings.live-vod-empty
-                    : Strings.live-no-channels;
-                color: Theme.text-dim;
-                font-size: 18px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                wrap: word-wrap;
-            }
-        }
-        if root.live-enabled && root.state == LoadState.ready
-                && root.channels.length > 0: chan-flick := Flickable {
-            vertical-stretch: 1;
-            content-height: root.channels.length * 98px - 10px;
-            // Windowed: only rows near the viewport (+1 buffer row)
-            // instantiate, however many channels the playlist has.
-            for channel[idx] in root.channels: Rectangle {
-                y: idx * 98px;
-                width: parent.width;
-                height: 88px;
-                if self.y + 98px > -chan-flick.content-y - 294px
-                        && self.y < -chan-flick.content-y
-                            + chan-flick.height + 294px: ChannelRow {
-                    width: parent.width;
-                    item: channel;
-                    show-guide: root.live-section == "live";
-                    selected => { root.channel-selected(channel.id); }
-                    favorite-toggle => { root.favorite-toggle(channel.id); }
-                    guide => { root.guide-selected(channel.id); }
+            if !root.portrait && root.groups.length > 0: SmokePanel {
+                width: 300px;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    SectionLabel { text: Strings.live-groups; }
+                    grp-flick := Flickable {
+                        vertical-stretch: 1;
+                        content-height: root.groups.length * 62px - 8px;
+                        for group[idx] in root.groups: Rectangle {
+                            y: idx * 62px;
+                            width: parent.width;
+                            height: 54px;
+                            if self.y + 62px > -grp-flick.content-y - 186px
+                                    && self.y < -grp-flick.content-y
+                                        + grp-flick.height + 186px: Rectangle {
+                                width: parent.width;
+                                height: 54px;
+                                border-radius: 14px;
+                                background: group.id == root.selected-group
+                                    ? Theme.accent-dim : Theme.smoke-soft;
+                                border-color: group.id == root.selected-group
+                                    ? Theme.accent : Theme.hairline;
+                                border-width: 1px;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: group.detail;
+                                        color: Theme.text-faint;
+                                        font-size: 14px;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Text {
+                                        text: group.label;
+                                        color: group.id == root.selected-group
+                                            ? Theme.accent : Theme.text;
+                                        font-size: 17px;
+                                        font-weight: group.id == root.selected-group ? 700 : 500;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                TouchArea {
+                                    clicked => { root.group-selected(group.id); }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

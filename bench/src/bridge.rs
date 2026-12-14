@@ -562,6 +562,12 @@ mod android {
         call_bridge("adjustSubtitleOffset", "(D)V", &[JValue::Double(delta)]);
     }
     pub fn enter_pip() { call_bridge("enterPip", "()V", &[]); }
+    pub fn adjust_brightness(delta: f64) {
+        call_bridge("adjustBrightness", "(D)V", &[JValue::Double(delta)]);
+    }
+    pub fn adjust_volume(delta: f64) {
+        call_bridge("adjustVolume", "(D)V", &[JValue::Double(delta)]);
+    }
     pub fn replay() { call_bridge("replay", "()V", &[]); }
     pub fn close_player() { call_bridge("closePlayer", "()V", &[]); }
     pub fn cycle_audio() { call_bridge("cycleAudio", "()V", &[]); }
@@ -885,7 +891,7 @@ pub use android::{
     cache_dir_path, cycle_audio, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
     init, open_bench, open_diagnostics, play_stream, pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
-    adjust_subtitle_offset, close_player, copy_text, enter_pip, open_url,
+    adjust_brightness, adjust_subtitle_offset, adjust_volume, close_player, copy_text, enter_pip, open_url,
     replay, select_track, set_reconnect_trial, set_speed, share_text, notify_release, add_calendar_event,
     set_files_dir, set_secure_window, show_text_entry, stage, toggle_play, version_name,
 };
@@ -935,6 +941,10 @@ pub fn play_stream_with_record(
 }
 #[cfg(not(target_os = "android"))]
 pub fn open_url(_url: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn adjust_brightness(_delta: f64) {}
+#[cfg(not(target_os = "android"))]
+pub fn adjust_volume(_delta: f64) {}
 #[cfg(not(target_os = "android"))]
 pub fn cycle_speed() {}
 #[cfg(not(target_os = "android"))]

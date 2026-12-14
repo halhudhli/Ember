@@ -5636,6 +5636,7 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
          s.recording_note.clone(), s.recording_busy, s.offline)
     };
     ui.set_live_groups(ModelRc::new(VecModel::from(groups)));
+    ui.set_live_selected_group(state.lock().unwrap().live_group.clone().into());
     ui.set_live_channels(ModelRc::new(VecModel::from(channels)));
     ui.set_live_playlists(ModelRc::new(VecModel::from(playlists)));
     ui.set_live_state(st);

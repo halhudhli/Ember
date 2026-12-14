@@ -177,6 +177,8 @@ fn run_bench_ui() {
     ui.on_speed_selected(|speed| bridge::set_speed(speed as f64));
     ui.on_subtitle_offset(|delta| bridge::adjust_subtitle_offset(delta as f64));
     ui.on_enter_pip(bridge::enter_pip);
+    ui.on_adjust_brightness(|d| bridge::adjust_brightness(d as f64));
+    ui.on_adjust_volume(|d| bridge::adjust_volume(d as f64));
     ui.on_replay(bridge::replay);
     ui.on_close_player(bridge::close_player);
     {

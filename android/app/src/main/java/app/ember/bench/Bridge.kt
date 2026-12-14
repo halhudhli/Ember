@@ -138,6 +138,35 @@ object Bridge {
         activity()?.runOnUiThread { activity()?.enterPipMode() }
     }
     @JvmStatic fun replay() { PlayerController.replay() }
+
+    /** Vertical-swipe brightness (player gesture): window-level,
+     *  clamped, never touches system settings. */
+    @JvmStatic fun adjustBrightness(delta: Double) {
+        val act = activity() ?: return
+        act.runOnUiThread {
+            val attrs = act.window.attributes
+            val current = if (attrs.screenBrightness < 0f) 0.6f
+                else attrs.screenBrightness
+            attrs.screenBrightness =
+                (current + delta.toFloat()).coerceIn(0.05f, 1f)
+            act.window.attributes = attrs
+        }
+    }
+
+    /** Vertical-swipe volume (player gesture): music stream. */
+    @JvmStatic fun adjustVolume(delta: Double) {
+        val ctx = appContext ?: return
+        val audio = ctx.getSystemService(
+            android.media.AudioManager::class.java) ?: return
+        val max = audio.getStreamMaxVolume(
+            android.media.AudioManager.STREAM_MUSIC)
+        val current = audio.getStreamVolume(
+            android.media.AudioManager.STREAM_MUSIC)
+        val next = (current + (delta * max).toInt())
+            .coerceIn(0, max)
+        audio.setStreamVolume(
+            android.media.AudioManager.STREAM_MUSIC, next, 0)
+    }
     @JvmStatic fun closePlayer() {
         activity()?.runOnUiThread { activity()?.finish() }
     }
