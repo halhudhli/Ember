@@ -102,6 +102,9 @@ fn refresh_track_models(ui: &MainWindow) {
                     ui.set_subtitle_label(format!("الترجمة: {label}").into());
                 }
             }
+            if let Some(end_time) = value.get("end_time").and_then(|v| v.as_str()) {
+                ui.set_end_time_text(end_time.into());
+            }
             let items: Vec<TrackItem> = value
                 .get("tracks")
                 .and_then(|v| v.as_array())
@@ -157,6 +160,18 @@ fn run_bench_ui() {
         256,
     );
     ui.set_splash_icon(slint::Image::from_rgba8(icon));
+    // Saved subtitle style (size, color, opacity, outline, bold,
+    // font) restored before first frame.
+    if let Some((size, color, opacity, outline, bold, font)) =
+        bridge::load_subtitle_style()
+    {
+        ui.set_sub_size(size);
+        ui.set_sub_color_index(color);
+        ui.set_sub_opacity(opacity);
+        ui.set_sub_outline(outline);
+        ui.set_sub_bold(bold);
+        ui.set_sub_font_index(font);
+    }
 
     ui.on_pick_video(bridge::pick_video);
     ui.on_pick_subtitle(bridge::pick_subtitle);
@@ -164,8 +179,9 @@ fn run_bench_ui() {
     ui.on_export_log(bridge::export_log);
     ui.on_seek_by(|seconds| {
         bridge::set_status(format!(
-            "{} 10 ثوانٍ",
-            if seconds >= 0.0 { "تقديم" } else { "إرجاع" }
+            "{} {} ثانية",
+            if seconds >= 0.0 { "تقديم" } else { "إرجاع" },
+            seconds.abs().round() as i32
         ));
         bridge::seek_by(seconds as f64);
     });
@@ -181,6 +197,32 @@ fn run_bench_ui() {
     ui.on_adjust_volume(|d| bridge::adjust_volume(d as f64));
     ui.on_replay(bridge::replay);
     ui.on_close_player(bridge::close_player);
+    ui.on_next_episode(|| {
+        bridge::request_next_episode();
+        bridge::close_player();
+    });
+    ui.on_cycle_aspect(bridge::cycle_aspect);
+    ui.on_cycle_sleep(bridge::cycle_sleep);
+    ui.on_mark_moment(|| {
+        bridge::mark_moment(bridge::player_state().position_s);
+    });
+    ui.on_sync_subtitle(|| {
+        bridge::sync_subtitle_by_ear(bridge::player_state().position_s);
+    });
+    {
+        let weak = ui.as_weak();
+        ui.on_subtitle_style_changed(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            bridge::save_subtitle_style(
+                ui.get_sub_size(),
+                ui.get_sub_color_index(),
+                ui.get_sub_opacity(),
+                ui.get_sub_outline(),
+                ui.get_sub_bold(),
+                ui.get_sub_font_index(),
+            );
+        });
+    }
     {
         // Seek preview bubble: timestamp + delta from current
         // position (no thumbnails — frame copy is banned).
@@ -276,6 +318,14 @@ fn run_bench_ui() {
                 });
                 ui.set_subtitle_text(bridge::display_subtitle(state.position_s).into());
                 ui.set_stream_mode(bridge::stream_mode());
+                let (title, live, next_episode) = bridge::player_meta();
+                ui.set_title_text(title.into());
+                ui.set_live_mode(live);
+                ui.set_next_episode_label(next_episode.into());
+                ui.set_aspect_label(bridge::aspect_label().into());
+                ui.set_sleep_label(bridge::sleep_label().into());
+                ui.set_brightness_pct(bridge::brightness_pct());
+                ui.set_volume_pct(bridge::volume_pct());
                 ui.set_pip_mode(bridge::pip_mode());
                 ui.set_finished(bridge::finished());
                 let offset = bridge::subtitle_offset();

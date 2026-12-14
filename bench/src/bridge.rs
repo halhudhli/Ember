@@ -41,6 +41,17 @@ static CHAPTER_JSON: Mutex<String> = Mutex::new(String::new());
 static STREAM_MODE: Mutex<bool> = Mutex::new(false);
 static PIP_MODE: Mutex<bool> = Mutex::new(false);
 static FINISHED: Mutex<bool> = Mutex::new(false);
+// Player batch 1: now-playing meta (title/live/next episode) shared
+// cross-process via player-meta.txt, aspect/sleep labels pushed by
+// Kotlin, gesture percentages (brightness/volume, -1 = untouched).
+static PLAYER_META: Mutex<(String, bool, String, String)> =
+    Mutex::new((String::new(), false, String::new(), String::new()));
+static ASPECT_LABEL: Mutex<String> = Mutex::new(String::new());
+static SLEEP_LABEL: Mutex<String> = Mutex::new(String::new());
+static BRIGHTNESS_PCT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+static VOLUME_PCT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
 
 // ---- Cross-process sidecar store ----
 // UI runs in :player, playback UI in :bench: Rust statics do NOT
@@ -49,6 +60,7 @@ static FINISHED: Mutex<bool> = Mutex::new(false);
 // are the IPC; the bench side polls mtimes at its 10 Hz refresh.
 static SHARED_SUB_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
 static SHARED_INTRO_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+static SHARED_META_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
 
 fn shared_write(name: &str, contents: &str) {
     let Some(dir) = files_dir_path() else { return };
@@ -100,6 +112,20 @@ fn refresh_shared() {
                 }
             });
         *INTRO.lock().unwrap() = seg;
+    }
+    let meta_mtime = shared_mtime("player-meta.txt");
+    if meta_mtime != *SHARED_META_MTIME.lock().unwrap() {
+        *SHARED_META_MTIME.lock().unwrap() = meta_mtime;
+        if let Some(raw) =
+            files_dir_path().and_then(|d| std::fs::read_to_string(d.join("player-meta.txt")).ok())
+        {
+            let mut lines = raw.lines();
+            let title = lines.next().unwrap_or_default().to_string();
+            let live = lines.next() == Some("1");
+            let next_label = lines.next().unwrap_or_default().to_string();
+            let next_id = lines.next().unwrap_or_default().to_string();
+            *PLAYER_META.lock().unwrap() = (title, live, next_label, next_id);
+        }
     }
 }
 
@@ -272,11 +298,224 @@ pub fn cue_count() -> usize {
     CUES.lock().unwrap().len()
 }
 
+// ---- Player batch 1 contract ----
+
+/// Record now-playing meta for the player UI (other process):
+/// title + live/next-episode pulled from the identity JSON the
+/// shell already builds. Written to player-meta.txt
+/// (title\nlive 0/1\nnext_label\nnext_id) and mirrored locally.
+pub fn write_player_meta(title: &str, identity_json: &str) {
+    let identity: serde_json::Value =
+        serde_json::from_str(identity_json).unwrap_or(serde_json::Value::Null);
+    let live = identity.get("live").and_then(|v| v.as_bool()).unwrap_or(false);
+    let next_label = identity
+        .get("next_label")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .replace('\n', " ");
+    let next_id = identity
+        .get("next_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .replace('\n', " ");
+    let title = title.replace('\n', " ");
+    shared_write(
+        "player-meta.txt",
+        &format!("{title}\n{}\n{next_label}\n{next_id}", u8::from(live)),
+    );
+    *SHARED_META_MTIME.lock().unwrap() = shared_mtime("player-meta.txt");
+    *PLAYER_META.lock().unwrap() = (title, live, next_label, next_id);
+}
+
+/// (title, live, next_episode_label) for the player chrome.
+pub fn player_meta() -> (String, bool, String) {
+    refresh_shared();
+    let (title, live, next_label, _) = PLAYER_META.lock().unwrap().clone();
+    (title, live, next_label)
+}
+
+/// Ask the shell process to play the next episode: the request
+/// file carries next_id (series episode id or "vod:<id>"); the
+/// shell tick polls and consumes it via take_next_episode_request.
+pub fn request_next_episode() {
+    refresh_shared();
+    let next_id = PLAYER_META.lock().unwrap().3.clone();
+    if next_id.is_empty() {
+        set_status("لا توجد حلقة قادمة".into());
+        return;
+    }
+    shared_write("next-episode-request.txt", &next_id);
+    set_status("جارٍ تجهيز الحلقة القادمة…".into());
+}
+
+/// Consume a pending next-episode request (read + delete).
+pub fn take_next_episode_request() -> Option<String> {
+    let dir = files_dir_path()?;
+    let path = dir.join("next-episode-request.txt");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let id = raw.trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+pub fn set_aspect_label(label: String) {
+    *ASPECT_LABEL.lock().unwrap() = label;
+}
+pub fn aspect_label() -> String {
+    let label = ASPECT_LABEL.lock().unwrap().clone();
+    if label.is_empty() { "تلقائي".into() } else { label }
+}
+pub fn set_sleep_label(label: String) {
+    *SLEEP_LABEL.lock().unwrap() = label;
+}
+pub fn sleep_label() -> String {
+    let label = SLEEP_LABEL.lock().unwrap().clone();
+    if label.is_empty() { "بدون مؤقت".into() } else { label }
+}
+pub fn set_gesture_pct(kind: &str, pct: i32) {
+    let pct = pct.clamp(0, 100);
+    match kind {
+        "brightness" => BRIGHTNESS_PCT.store(pct, std::sync::atomic::Ordering::SeqCst),
+        "volume" => VOLUME_PCT.store(pct, std::sync::atomic::Ordering::SeqCst),
+        _ => {}
+    }
+}
+pub fn brightness_pct() -> i32 {
+    BRIGHTNESS_PCT.load(std::sync::atomic::Ordering::SeqCst)
+}
+pub fn volume_pct() -> i32 {
+    VOLUME_PCT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn fmt_clock(position_s: f64) -> String {
+    let total = position_s.max(0.0) as u64;
+    format!("{:02}:{:02}:{:02}", total / 3600, (total / 60) % 60, total % 60)
+}
+
+/// Bookmark the current moment: append "title\thh:mm:ss" to the
+/// shared moments.txt (both processes see the same file).
+pub fn mark_moment(position_s: f64) {
+    refresh_shared();
+    let title = PLAYER_META.lock().unwrap().0.clone();
+    let title = if title.is_empty() { "EMBER".to_string() } else { title };
+    let clock = fmt_clock(position_s);
+    let written = files_dir_path().is_some_and(|dir| {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("moments.txt"))
+            .and_then(|mut f| writeln!(f, "{title}\t{clock}"))
+            .is_ok()
+    });
+    set_status(if written {
+        format!("حُفظت اللحظة عند {clock}")
+    } else {
+        "تعذر حفظ اللحظة".into()
+    });
+}
+
+/// Nearest sidecar cue start (seconds) within 10s of position.
+fn nearest_cue_start(cues: &[Cue], position_s: f64) -> Option<f64> {
+    cues.iter()
+        .map(|c| c.start_ms as f64 / 1000.0)
+        .filter(|start| (start - position_s).abs() <= 10.0)
+        .min_by(|a, b| {
+            (a - position_s)
+                .abs()
+                .partial_cmp(&(b - position_s).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+/// Sync by ear: the user taps when they hear a line start; the
+/// nearest sidecar cue is aligned to that instant by setting the
+/// subtitle offset to position - cue_start (same offset semantics
+/// as subtitle_at), routed through the existing Kotlin adjust path
+/// so mpv sub-delay + per-series memory stay in step.
+pub fn sync_subtitle_by_ear(position_s: f64) {
+    refresh_shared();
+    let cues = CUES.lock().unwrap().clone();
+    if cues.is_empty() {
+        set_status("لا ترجمة جانبية محملة للمزامنة بالسمع".into());
+        return;
+    }
+    let Some(cue_start) = nearest_cue_start(&cues, position_s) else {
+        set_status("لا سطر ترجمة قريب من هذا الموضع".into());
+        return;
+    };
+    let new_offset = (position_s - cue_start).clamp(-30.0, 30.0);
+    let delta = new_offset - subtitle_offset();
+    set_subtitle_offset(new_offset);
+    adjust_subtitle_offset(delta);
+    set_status(format!("ضُبطت الترجمة بالسمع: إزاحة {new_offset:+.1}ث"));
+}
+
+/// Subtitle style (size, color, opacity, outline, bold, font)
+/// persisted shared so both processes render it identically.
+pub fn save_subtitle_style(
+    size: f32,
+    color: i32,
+    opacity: f32,
+    outline: f32,
+    bold: bool,
+    font: i32,
+) {
+    shared_write(
+        "subtitle-style.txt",
+        &format!("{size} {color} {opacity} {outline} {} {font}", u8::from(bold)),
+    );
+}
+
+fn parse_subtitle_style(raw: &str) -> Option<(f32, i32, f32, f32, bool, i32)> {
+    let mut it = raw.split_whitespace();
+    Some((
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()? == "1",
+        it.next()?.parse().ok()?,
+    ))
+}
+
+pub fn load_subtitle_style() -> Option<(f32, i32, f32, f32, bool, i32)> {
+    let raw = files_dir_path()
+        .and_then(|d| std::fs::read_to_string(d.join("subtitle-style.txt")).ok())?;
+    parse_subtitle_style(&raw)
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_style_round_trip() {
+        let parsed = parse_subtitle_style("28 2 0.9 1.5 1 3").unwrap();
+        assert_eq!(parsed, (28.0, 2, 0.9, 1.5, true, 3));
+        assert!(parse_subtitle_style("28 2").is_none());
+        assert!(parse_subtitle_style("").is_none());
+        assert_eq!(parse_subtitle_style("20 0 1 0 0 0").unwrap().4, false);
+    }
+
+    #[test]
+    fn nearest_cue_within_window() {
+        let cues = vec![
+            Cue { start_ms: 5_000, end_ms: 7_000, text: "أ".into() },
+            Cue { start_ms: 20_000, end_ms: 22_000, text: "ب".into() },
+        ];
+        assert_eq!(nearest_cue_start(&cues, 18.0), Some(20.0));
+        assert_eq!(nearest_cue_start(&cues, 12.0), Some(5.0));
+        assert_eq!(nearest_cue_start(&cues, 40.0), None);
+        assert_eq!(nearest_cue_start(&[], 1.0), None);
+    }
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use super::*;
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-    use jni::sys::{jboolean, jdouble, jobject};
+    use jni::sys::{jboolean, jdouble, jint, jobject};
     use jni::{JNIEnv, JavaVM};
     use std::path::PathBuf;
     use std::sync::OnceLock;
@@ -513,6 +752,8 @@ mod android {
         identity_json: &str,
         record_path: &str,
     ) {
+        // Player chrome meta crosses to :bench via shared file.
+        super::write_player_meta(title, identity_json);
         let Some(vm) = VM.get() else { return };
         let Ok(mut env) = vm.attach_current_thread() else { return };
         let Some(class) = bridge_class(&mut env) else { return };
@@ -571,6 +812,8 @@ mod android {
     pub fn replay() { call_bridge("replay", "()V", &[]); }
     pub fn close_player() { call_bridge("closePlayer", "()V", &[]); }
     pub fn cycle_audio() { call_bridge("cycleAudio", "()V", &[]); }
+    pub fn cycle_aspect() { call_bridge("cycleAspect", "()V", &[]); }
+    pub fn cycle_sleep() { call_bridge("cycleSleep", "()V", &[]); }
     pub fn cycle_subtitle_track() { call_bridge("cycleSubtitleTrack", "()V", &[]); }
     /// Open the native EditText entry sheet for one field.
     pub fn show_text_entry(
@@ -881,6 +1124,37 @@ mod android {
         super::set_finished(finished != 0);
     }
 
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeAspectLabel(
+        mut env: JNIEnv,
+        _class: JClass,
+        label: JString,
+    ) {
+        let label: String = env.get_string(&label).map(Into::into).unwrap_or_default();
+        super::set_aspect_label(label);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeSleepLabel(
+        mut env: JNIEnv,
+        _class: JClass,
+        label: JString,
+    ) {
+        let label: String = env.get_string(&label).map(Into::into).unwrap_or_default();
+        super::set_sleep_label(label);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeGesturePct(
+        mut env: JNIEnv,
+        _class: JClass,
+        kind: JString,
+        pct: jint,
+    ) {
+        let kind: String = env.get_string(&kind).map(Into::into).unwrap_or_default();
+        super::set_gesture_pct(&kind, pct);
+    }
+
     // Keep jobject import used across jni versions.
     #[allow(dead_code)]
     fn _unused(_: jobject) {}
@@ -888,7 +1162,7 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{
-    cache_dir_path, cycle_audio, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
+    cache_dir_path, cycle_aspect, cycle_audio, cycle_sleep, cycle_speed, cycle_subtitle_track, export_log, files_dir_path,
     init, open_bench, open_diagnostics, play_stream, play_stream_with_record,
     pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
@@ -940,6 +1214,7 @@ pub fn play_stream_with_record(
     _id: &str,
     _record: &str,
 ) {
+    write_player_meta(_t, _id);
 }
 #[cfg(not(target_os = "android"))]
 pub fn open_url(_url: &str) {}
@@ -997,3 +1272,7 @@ pub fn enter_pip() {}
 pub fn replay() {}
 #[cfg(not(target_os = "android"))]
 pub fn close_player() {}
+#[cfg(not(target_os = "android"))]
+pub fn cycle_aspect() {}
+#[cfg(not(target_os = "android"))]
+pub fn cycle_sleep() {}

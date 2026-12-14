@@ -4,6 +4,13 @@
 // and chrome are Slint. Stream mode hides bench tools/HUD branding;
 // local-file mode keeps them. No frame-copy thumbnails anywhere:
 // seek preview is timestamp + delta + chapter ticks only.
+//
+// Batch A (mawj method, EMBER smoke design): title/back top-right,
+// lock/PiP chips top-left, LIVE badge in live mode, center pause
+// with ±30 (hidden live), bottom smoke panel with progress, end
+// time and Arabic chips, unified subtitle sheet with live style
+// preview, and a categorized tools grid. Live mode is the same
+// player: no seek/progress/speed/next-episode.
 import "../assets/IBMPlexSansArabic.ttf";
 
 export struct TrackItem {
@@ -46,6 +53,132 @@ component PlayerButton inherits Rectangle {
     }
 }
 
+// Smoke chip: translucent dark pill, amber edge when primary.
+component ChipButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    callback clicked();
+    min-width: 96px;
+    max-width: 320px;
+    height: 44px;
+    border-radius: 22px;
+    background: root.primary ? #f5a623 : #ffffff1a;
+    border-color: root.primary ? #f5a623 : #f5a62355;
+    border-width: 1px;
+    Text {
+        x: 12px; width: parent.width - 24px;
+        text: root.label;
+        color: root.primary ? #1a1206 : #f3ead8;
+        font-size: 16px;
+        font-weight: root.primary ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+component SectionTitle inherits Text {
+    color: #f5a623;
+    font-size: 18px;
+    font-weight: 700;
+    horizontal-alignment: right;
+}
+
+component TrackRow inherits Rectangle {
+    in property <TrackItem> track;
+    // shown=false collapses the row (subtitle sheet filters audio
+    // out; Slint has no if inside for). padded adds the list gap
+    // inside the row so collapsed rows leave no spacing behind.
+    in property <bool> shown: true;
+    in property <bool> padded: false;
+    callback clicked();
+    height: !root.shown ? 0px : root.padded ? 74px : 64px;
+    visible: root.shown;
+    Rectangle {
+    height: 64px;
+    border-radius: 12px;
+    background: root.track.selected ? #f5a62333 : #ffffff14;
+    border-color: root.track.selected ? #f5a623 : #ffffff26;
+    border-width: 1px;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        Text {
+            text: root.track.selected ? "✓" : "";
+            color: #f5a623;
+            font-size: 20px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.track.label;
+                color: #f3ead8;
+                font-size: 17px;
+                font-weight: 600;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.track.detail != "": Text {
+                text: root.track.detail;
+                color: #f3ead880;
+                font-size: 14px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.track.kind == "audio" ? "صوت" : "ترجمة";
+            color: #f5a623;
+            font-size: 15px;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+    }
+}
+
+// Style stepper row: [+ value −] left, Arabic label right.
+component StyleRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    callback inc();
+    callback dec();
+    spacing: 10px;
+    PlayerButton {
+        label: "+";
+        min-width: 64px;
+        clicked => { root.inc(); }
+    }
+    Text {
+        width: 110px;
+        text: root.value;
+        color: #f3ead8;
+        font-size: 17px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    PlayerButton {
+        label: "−";
+        min-width: 64px;
+        clicked => { root.dec(); }
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.label;
+        color: #f3ead8;
+        font-size: 17px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
 export component MainWindow inherits Window {
     title: "EMBER";
     background: transparent;
@@ -73,6 +206,8 @@ export component MainWindow inherits Window {
     in property <[TrackItem]> tracks;
     in property <[ChapterItem]> chapters;
     in-out property <bool> sheet-visible: false;
+    // tracks | subtitles | tools
+    in-out property <string> sheet-mode: "tracks";
     in property <string> seek-preview-label: "";
     property <float> seek-preview: -1;
     // Mawj-shaped chrome, EMBER smoke: lock, auto-hide, gesture
@@ -80,6 +215,23 @@ export component MainWindow inherits Window {
     in-out property <bool> locked: false;
     property <string> gesture-label: "";
     property <length> swipe-start-y: -1px;
+    in property <bool> skip-intro-visible: false;
+
+    // Batch A contract.
+    in property <string> title-text: "";
+    in property <bool> live-mode: false;
+    in property <string> next-episode-label: "";
+    in property <string> end-time-text: "";
+    in property <string> aspect-label: "";
+    in property <string> sleep-label: "";
+    in property <int> brightness-pct: -1;
+    in property <int> volume-pct: -1;
+    in-out property <float> sub-size: 30;
+    in-out property <int> sub-color-index: 0;
+    in-out property <float> sub-opacity: 1;
+    in-out property <float> sub-outline: 2;
+    in-out property <bool> sub-bold: false;
+    in-out property <int> sub-font-index: 0;
 
     callback pick-video();
     callback pick-subtitle();
@@ -100,18 +252,52 @@ export component MainWindow inherits Window {
     callback adjust-volume(float);
     callback replay();
     callback close-player();
-    in property <bool> skip-intro-visible: false;
+    callback next-episode();
+    callback cycle-aspect();
+    callback cycle-sleep();
+    callback mark-moment();
+    callback sync-subtitle();
+    callback subtitle-style-changed();
+
+    function sub-color() -> color {
+        return root.sub-color-index == 1 ? #f5a623
+            : root.sub-color-index == 2 ? #ffe45e
+            : root.sub-color-index == 3 ? #7ee0ff
+            : root.sub-color-index == 4 ? #ffb3d9
+            : #fff8ec;
+    }
+    function sub-color-name() -> string {
+        return root.sub-color-index == 1 ? "كهرماني"
+            : root.sub-color-index == 2 ? "أصفر"
+            : root.sub-color-index == 3 ? "سماوي"
+            : root.sub-color-index == 4 ? "وردي"
+            : "أبيض دافئ";
+    }
+    function sub-font() -> string {
+        return root.sub-font-index == 1 ? "sans-serif"
+            : root.sub-font-index == 2 ? "serif"
+            : root.sub-font-index == 3 ? "monospace"
+            : "IBM Plex Sans Arabic";
+    }
+    function sub-font-name() -> string {
+        return root.sub-font-index == 1 ? "بدون زوائد"
+            : root.sub-font-index == 2 ? "بزوائد"
+            : root.sub-font-index == 3 ? "أحادي العرض"
+            : "الافتراضي";
+    }
 
     // Gesture zones (mawj-shaped, EMBER smoke): double-tap seek
-    // ±10s, single tap chrome, vertical swipe right=volume
-    // left=brightness. Locked swallows everything but unlock.
+    // ±30s (never live), single tap chrome, vertical swipe
+    // right=volume left=brightness. Locked swallows but unlock.
     Rectangle {
         x: 0; y: 0; width: parent.width * 1 / 3; height: parent.height;
         TouchArea {
             enabled: !root.locked && !root.pip-mode;
             double-clicked => {
-                root.seek-by(-10);
-                root.gesture-label = "إرجاع 10 ثوانٍ";
+                if (!root.live-mode) {
+                    root.seek-by(-30);
+                    root.gesture-label = "إرجاع 30 ثانية";
+                }
             }
             clicked => { root.controls-visible = !root.controls-visible; }
             pointer-event(event) => {
@@ -125,7 +311,7 @@ export component MainWindow inherits Window {
                 if (root.swipe-start-y >= 0px) {
                     root.adjust-brightness(
                         (root.swipe-start-y - self.mouse-y) / 900px);
-                    root.gesture-label = "السطوع";
+                    root.gesture-label = "";
                     root.swipe-start-y = self.mouse-y;
                 }
             }
@@ -136,8 +322,10 @@ export component MainWindow inherits Window {
         TouchArea {
             enabled: !root.locked && !root.pip-mode;
             double-clicked => {
-                root.seek-by(10);
-                root.gesture-label = "تقديم 10 ثوانٍ";
+                if (!root.live-mode) {
+                    root.seek-by(30);
+                    root.gesture-label = "تقديم 30 ثانية";
+                }
             }
             clicked => { root.controls-visible = !root.controls-visible; }
             pointer-event(event) => {
@@ -151,7 +339,7 @@ export component MainWindow inherits Window {
                 if (root.swipe-start-y >= 0px) {
                     root.adjust-volume(
                         (root.swipe-start-y - self.mouse-y) / 900px);
-                    root.gesture-label = "الصوت";
+                    root.gesture-label = "";
                     root.swipe-start-y = self.mouse-y;
                 }
             }
@@ -165,8 +353,10 @@ export component MainWindow inherits Window {
             double-clicked => { root.toggle-play(); }
         }
     }
-    // Gesture feedback pill + auto-clear.
-    if root.gesture-label != "": Rectangle {
+    // Gesture feedback pill: seek label, else brightness/volume
+    // percentage while the bridge reports one (>= 0).
+    if root.gesture-label != "" || root.brightness-pct >= 0
+            || root.volume-pct >= 0: Rectangle {
         x: (parent.width - self.width) / 2;
         y: parent.height * 18%;
         width: gesture-text.preferred-width + 44px;
@@ -176,7 +366,10 @@ export component MainWindow inherits Window {
         border-color: #f5a62388;
         border-width: 1px;
         gesture-text := Text {
-            text: root.gesture-label;
+            text: root.gesture-label != "" ? root.gesture-label
+                : root.brightness-pct >= 0
+                    ? "السطوع " + root.brightness-pct + "٪"
+                    : "الصوت " + root.volume-pct + "٪";
             color: #f5a623;
             font-size: 19px;
             font-weight: 700;
@@ -214,29 +407,146 @@ export component MainWindow inherits Window {
         }
         TouchArea { clicked => { root.locked = false; } }
     }
-    // Center play/pause ember when chrome is up.
+
+    // Top smoke bar: lock/PiP chips left; LIVE badge, title with
+    // status below it, and back on the right (RTL start).
     if root.controls-visible && !root.pip-mode && !root.sheet-visible
             && !root.locked: Rectangle {
+        x: 16px; y: 16px;
+        width: parent.width - 32px;
+        height: 88px;
+        background: #101014c9;
+        border-color: #f5a62355;
+        border-width: 1px;
+        border-radius: 18px;
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 12px;
+            ChipButton {
+                label: "قفل";
+                min-width: 84px;
+                clicked => {
+                    root.locked = true;
+                    root.controls-visible = false;
+                }
+            }
+            ChipButton {
+                label: "PiP";
+                min-width: 84px;
+                clicked => { root.enter-pip(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.live-mode: Rectangle {
+                width: 118px; height: 40px;
+                border-radius: 20px;
+                background: #b3261e;
+                Text {
+                    text: "مباشر LIVE";
+                    color: #fff8ec;
+                    font-size: 15px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 2;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.title-text != "" ? root.title-text : "EMBER";
+                    color: #f3ead8;
+                    font-size: 22px;
+                    font-weight: 700;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.status-text;
+                    color: #f3ead8b3;
+                    font-size: 14px;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+            ChipButton {
+                label: "رجوع";
+                min-width: 84px;
+                clicked => { root.close-player(); }
+            }
+        }
+    }
+
+    // Center: pause ember flanked by ±30 (seek hidden live).
+    if root.controls-visible && !root.pip-mode && !root.sheet-visible
+            && !root.locked: HorizontalLayout {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 - 40px;
-        width: 96px; height: 96px;
-        border-radius: 48px;
-        background: #101014b8;
-        border-color: #f5a62388;
-        border-width: 1px;
-        Text {
-            text: root.playing ? "❚❚" : "▶";
-            color: #f5a623;
-            font-size: 34px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        width: 340px; height: 96px;
+        spacing: 24px;
+        alignment: center;
+        if !root.live-mode: Rectangle {
+            width: 72px; height: 72px;
+            border-radius: 36px;
+            background: #101014b8;
+            border-color: #f5a62355;
+            border-width: 1px;
+            Text {
+                text: "−30ث";
+                color: #f3ead8;
+                font-size: 19px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                clicked => {
+                    root.seek-by(-30);
+                    root.gesture-label = "إرجاع 30 ثانية";
+                }
+            }
         }
-        TouchArea { clicked => { root.toggle-play(); } }
+        Rectangle {
+            width: 96px; height: 96px;
+            border-radius: 48px;
+            background: #101014b8;
+            border-color: #f5a62388;
+            border-width: 1px;
+            Text {
+                text: root.playing ? "❚❚" : "▶";
+                color: #f5a623;
+                font-size: 34px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea { clicked => { root.toggle-play(); } }
+        }
+        if !root.live-mode: Rectangle {
+            width: 72px; height: 72px;
+            border-radius: 36px;
+            background: #101014b8;
+            border-color: #f5a62355;
+            border-width: 1px;
+            Text {
+                text: "+30ث";
+                color: #f3ead8;
+                font-size: 19px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                clicked => {
+                    root.seek-by(30);
+                    root.gesture-label = "تقديم 30 ثانية";
+                }
+            }
+        }
     }
 
     // HUD: local bench mode only, never over stream playback.
     if root.hud-visible && !root.stream-mode && !root.pip-mode: Rectangle {
-        x: 16px; y: 16px;
+        x: 16px; y: 120px;
         width: min(parent.width - 32px, 760px);
         height: hud-label.preferred-height + 24px;
         background: #101014b8;
@@ -254,12 +564,14 @@ export component MainWindow inherits Window {
     }
 
     // Subtitle: sidecar cue or embedded sub-text, rendered by Slint
-    // (mpv sub-visibility=no keeps the video plane clean).
+    // (mpv sub-visibility=no keeps the video plane clean), styled
+    // by the subtitle sheet props.
     if root.subtitle-text != "": Rectangle {
         x: parent.width * 8%;
         width: parent.width * 84%;
         y: parent.height - self.height
-            - (root.controls-visible && !root.pip-mode ? 176px : 48px);
+            - (root.controls-visible && !root.pip-mode
+                ? (root.stream-mode ? 176px : 232px) : 48px);
         height: subtitle-label.preferred-height + 20px;
         background: #00000099;
         border-radius: 10px;
@@ -267,19 +579,27 @@ export component MainWindow inherits Window {
             x: 16px; y: 10px;
             width: parent.width - 32px;
             text: root.subtitle-text;
-            color: #fff8ec;
-            font-size: root.pip-mode ? 20px : 30px;
+            color: root.sub-color();
+            opacity: root.sub-opacity;
+            font-family: root.sub-font();
+            font-size: (root.pip-mode ? root.sub-size * 0.66
+                : root.sub-size) * 1px;
+            font-weight: root.sub-bold ? 700 : 400;
+            stroke: #000000;
+            stroke-width: root.sub-outline * 1px;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
     }
 
-    // Controls.
+    // Bottom smoke panel: progress + chapter ticks, time and end
+    // time, Arabic chips. Live: no seek/progress/speed/next.
     if root.controls-visible && !root.pip-mode && !root.sheet-visible && !root.locked: Rectangle {
         x: 16px;
         y: parent.height - self.height - 16px;
         width: parent.width - 32px;
-        height: root.stream-mode ? 132px : 188px;
+        height: root.live-mode ? 100px
+            : root.stream-mode ? 148px : 204px;
         background: #101014c9;
         border-color: #f5a62355;
         border-width: 1px;
@@ -287,7 +607,7 @@ export component MainWindow inherits Window {
 
         // Seek bar with chapter ticks + preview bubble (timestamp
         // and delta; no screenshot thumbnails — frame copy banned).
-        Rectangle {
+        if !root.live-mode: Rectangle {
             x: 20px; y: 8px;
             width: parent.width - 40px;
             height: 48px;
@@ -347,74 +667,75 @@ export component MainWindow inherits Window {
         }
 
         VerticalLayout {
-            x: 16px; y: 58px;
+            x: 16px;
+            y: root.live-mode ? 12px : 58px;
             width: parent.width - 32px;
             spacing: 8px;
             HorizontalLayout {
-                spacing: 10px;
-                alignment: center;
-                PlayerButton {
-                    label: "قفل";
-                    clicked => {
-                        root.locked = true;
-                        root.controls-visible = false;
-                    }
+                spacing: 12px;
+                if !root.live-mode && root.end-time-text != "": Text {
+                    text: root.end-time-text;
+                    color: #f3ead8b3;
+                    font-size: 15px;
+                    vertical-alignment: center;
                 }
-                PlayerButton {
-                    label: "رجوع";
-                    clicked => { root.close-player(); }
-                }
-                PlayerButton {
-                    label: "صورة داخل صورة";
-                    clicked => { root.enter-pip(); }
-                }
-                PlayerButton {
-                    label: root.offset-label + " +";
-                    clicked => { root.subtitle-offset(0.5); }
-                }
-                PlayerButton {
-                    label: "إزاحة −0.5ث";
-                    clicked => { root.subtitle-offset(-0.5); }
-                }
-                PlayerButton {
-                    label: root.subtitle-label;
-                    clicked => { root.sheet-visible = true; }
-                }
-                PlayerButton {
-                    label: root.audio-label;
-                    clicked => { root.sheet-visible = true; }
-                }
-                PlayerButton {
-                    label: "السرعة " + root.speed-label;
-                    clicked => { root.sheet-visible = true; }
-                }
-                PlayerButton {
-                    label: "المسارات والفصول";
-                    clicked => { root.sheet-visible = true; }
-                }
-                PlayerButton {
-                    label: "+10ث";
-                    clicked => { root.seek-by(10); }
-                }
-                PlayerButton {
-                    label: root.playing ? "إيقاف مؤقت" : "تشغيل";
-                    primary: true;
-                    clicked => { root.toggle-play(); }
-                }
-                PlayerButton {
-                    label: "−10ث";
-                    clicked => { root.seek-by(-10); }
-                }
-                if root.skip-intro-visible: PlayerButton {
-                    label: "تخطي المقدمة";
-                    primary: true;
-                    clicked => { root.skip-intro(); }
-                }
+                Rectangle { horizontal-stretch: 1; }
                 Text {
                     text: root.time-text;
                     color: #f3ead8;
                     font-size: 17px;
+                    font-weight: 600;
                     vertical-alignment: center;
+                }
+            }
+            // Chips listed left-to-right so RTL priority reads
+            // right-to-left: next/skip, subtitles, audio, speed,
+            // aspect, more.
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                ChipButton {
+                    label: "المزيد";
+                    clicked => {
+                        root.sheet-mode = "tools";
+                        root.sheet-visible = true;
+                    }
+                }
+                ChipButton {
+                    label: root.aspect-label != ""
+                        ? "الأبعاد: " + root.aspect-label : "الأبعاد";
+                    clicked => { root.cycle-aspect(); }
+                }
+                if !root.live-mode: ChipButton {
+                    label: "السرعة " + root.speed-label;
+                    clicked => {
+                        root.sheet-mode = "tracks";
+                        root.sheet-visible = true;
+                    }
+                }
+                ChipButton {
+                    label: "الصوت";
+                    clicked => {
+                        root.sheet-mode = "tracks";
+                        root.sheet-visible = true;
+                    }
+                }
+                ChipButton {
+                    label: "الترجمات";
+                    clicked => {
+                        root.sheet-mode = "subtitles";
+                        root.sheet-visible = true;
+                    }
+                }
+                if !root.live-mode && root.next-episode-label != "": ChipButton {
+                    label: "الحلقة القادمة: " + root.next-episode-label;
+                    primary: true;
+                    clicked => { root.next-episode(); }
+                }
+                if root.skip-intro-visible: ChipButton {
+                    label: "تخطي المقدمة";
+                    primary: true;
+                    clicked => { root.skip-intro(); }
                 }
             }
             if !root.stream-mode: HorizontalLayout {
@@ -440,7 +761,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Track / speed / chapter sheet.
+    // Sheet: tracks | subtitles | tools over continuing video.
     if root.sheet-visible && !root.pip-mode: Rectangle {
         x: parent.width * 12%;
         y: 48px;
@@ -465,7 +786,9 @@ export component MainWindow inherits Window {
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: "المسارات والسرعة والفصول";
+                        text: root.sheet-mode == "subtitles" ? "الترجمات"
+                            : root.sheet-mode == "tools" ? "المزيد"
+                            : "المسارات والسرعة والفصول";
                         color: #f3ead8;
                         font-size: 26px;
                         font-weight: 700;
@@ -473,123 +796,353 @@ export component MainWindow inherits Window {
                         vertical-alignment: center;
                     }
                 }
-                Text {
-                    text: "السرعة الحالية: " + root.speed-label;
-                    color: #f5a623;
-                    font-size: 18px;
-                    font-weight: 700;
-                    horizontal-alignment: right;
-                }
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-                    for speed in [2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5]: PlayerButton {
-                        label: speed == 1.0 ? "1× (إعادة)" : speed + "×";
-                        clicked => { root.speed-selected(speed); }
-                    }
-                }
-                Text {
-                    text: "مسارات الصوت والترجمة";
-                    color: #f5a623;
-                    font-size: 18px;
-                    font-weight: 700;
-                    horizontal-alignment: right;
-                }
-                if root.tracks.length == 0: Text {
-                    text: "لا مسارات بعد — شغّل ملفًا أولًا";
-                    color: #f3ead8b3;
-                    font-size: 16px;
-                    horizontal-alignment: right;
-                }
-                for track in root.tracks: Rectangle {
-                    height: 64px;
-                    border-radius: 12px;
-                    background: track.selected ? #f5a62333 : #ffffff14;
-                    border-color: track.selected ? #f5a623 : #ffffff26;
-                    border-width: 1px;
-                    HorizontalLayout {
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        spacing: 12px;
+
+                // ---- Tracks: speed, audio/sub tracks, chapters.
+                if root.sheet-mode == "tracks": VerticalLayout {
+                    spacing: 14px;
+                    if !root.live-mode: VerticalLayout {
+                        spacing: 10px;
                         Text {
-                            text: track.selected ? "✓" : "";
+                            text: "السرعة الحالية: " + root.speed-label;
                             color: #f5a623;
-                            font-size: 20px;
-                            vertical-alignment: center;
+                            font-size: 18px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
                         }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            alignment: center;
-                            spacing: 2px;
-                            Text {
-                                text: track.label;
-                                color: #f3ead8;
-                                font-size: 17px;
-                                font-weight: 600;
-                                horizontal-alignment: right;
-                                overflow: elide;
-                            }
-                            if track.detail != "": Text {
-                                text: track.detail;
-                                color: #f3ead880;
-                                font-size: 14px;
-                                horizontal-alignment: right;
-                                overflow: elide;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+                            for speed in [2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5]: PlayerButton {
+                                label: speed == 1.0 ? "1× (إعادة)" : speed + "×";
+                                clicked => { root.speed-selected(speed); }
                             }
                         }
-                        Text {
-                            text: track.kind == "audio" ? "صوت" : "ترجمة";
-                            color: #f5a623;
-                            font-size: 15px;
-                            vertical-alignment: center;
+                    }
+                    SectionTitle { text: "مسارات الصوت والترجمة"; }
+                    if root.tracks.length == 0: Text {
+                        text: "لا مسارات بعد — شغّل ملفًا أولًا";
+                        color: #f3ead8b3;
+                        font-size: 16px;
+                        horizontal-alignment: right;
+                    }
+                    for track in root.tracks: TrackRow {
+                        track: track;
+                        clicked => { root.track-selected(track.id); }
+                    }
+                    if !root.live-mode && root.chapters.length > 0: SectionTitle {
+                        text: "الفصول";
+                    }
+                    if !root.live-mode: VerticalLayout {
+                        spacing: 10px;
+                        for chapter in root.chapters: Rectangle {
+                            height: 56px;
+                            border-radius: 12px;
+                            background: #ffffff14;
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                spacing: 12px;
+                                Text {
+                                    text: chapter.label;
+                                    color: #f5a623;
+                                    font-size: 15px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: chapter.title;
+                                    color: #f3ead8;
+                                    font-size: 16px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            TouchArea {
+                                clicked => {
+                                    root.seek-fraction(chapter.fraction);
+                                    root.sheet-visible = false;
+                                }
+                            }
                         }
                     }
-                    TouchArea { clicked => { root.track-selected(track.id); } }
+                    Text {
+                        text: "معاينة التقديم تُظهر الوقت والفصول فقط — لا لقطات مصغّرة لأن مسار الفيديو لا ينسخ الإطارات أبدًا (mediacodec_embed).";
+                        color: #f3ead880;
+                        font-size: 14px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
                 }
-                if root.chapters.length > 0: Text {
-                    text: "الفصول";
-                    color: #f5a623;
-                    font-size: 18px;
-                    font-weight: 700;
-                    horizontal-alignment: right;
-                }
-                for chapter in root.chapters: Rectangle {
-                    height: 56px;
-                    border-radius: 12px;
-                    background: #ffffff14;
-                    HorizontalLayout {
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        spacing: 12px;
+
+                // ---- Subtitles: tracks, offset, sync, style.
+                if root.sheet-mode == "subtitles": VerticalLayout {
+                    spacing: 14px;
+                    // Live style preview.
+                    Rectangle {
+                        height: 96px;
+                        border-radius: 14px;
+                        background: #000000cc;
+                        border-color: #f5a62355;
+                        border-width: 1px;
                         Text {
-                            text: chapter.label;
-                            color: #f5a623;
-                            font-size: 15px;
+                            x: 16px; width: parent.width - 32px;
+                            text: "هكذا تظهر الترجمة على الشاشة";
+                            color: root.sub-color();
+                            opacity: root.sub-opacity;
+                            font-family: root.sub-font();
+                            font-size: root.sub-size * 1px;
+                            font-weight: root.sub-bold ? 700 : 400;
+                            stroke: #000000;
+                            stroke-width: root.sub-outline * 1px;
+                            horizontal-alignment: center;
                             vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                    SectionTitle { text: "مسارات الترجمة"; }
+                    if root.tracks.length == 0: Text {
+                        text: "لا مسارات بعد — شغّل ملفًا أولًا";
+                        color: #f3ead8b3;
+                        font-size: 16px;
+                        horizontal-alignment: right;
+                    }
+                    VerticalLayout {
+                        spacing: 0px;
+                        for track in root.tracks: TrackRow {
+                            track: track;
+                            shown: track.kind == "sub";
+                            padded: true;
+                            clicked => { root.track-selected(track.id); }
+                        }
+                    }
+                    SectionTitle { text: "الإزاحة والمزامنة"; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+                        PlayerButton {
+                            label: "ملف ترجمة";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.pick-subtitle();
+                            }
+                        }
+                        PlayerButton {
+                            label: "مزامنة بالسمع";
+                            primary: true;
+                            clicked => { root.sync-subtitle(); }
+                        }
+                        PlayerButton {
+                            label: "إزاحة +0.5ث";
+                            clicked => { root.subtitle-offset(0.5); }
                         }
                         Text {
-                            horizontal-stretch: 1;
-                            text: chapter.title;
+                            text: root.offset-label;
                             color: #f3ead8;
                             font-size: 16px;
-                            horizontal-alignment: right;
                             vertical-alignment: center;
-                            overflow: elide;
+                        }
+                        PlayerButton {
+                            label: "إزاحة −0.5ث";
+                            clicked => { root.subtitle-offset(-0.5); }
                         }
                     }
-                    TouchArea {
-                        clicked => {
-                            root.seek-fraction(chapter.fraction);
-                            root.sheet-visible = false;
+                    SectionTitle { text: "أسلوب الترجمة"; }
+                    StyleRow {
+                        label: "الحجم";
+                        value: round(root.sub-size) + "";
+                        inc => {
+                            root.sub-size = clamp(root.sub-size + 2, 16, 56);
+                            root.subtitle-style-changed();
+                        }
+                        dec => {
+                            root.sub-size = clamp(root.sub-size - 2, 16, 56);
+                            root.subtitle-style-changed();
+                        }
+                    }
+                    StyleRow {
+                        label: "الشفافية";
+                        value: round(root.sub-opacity * 100) + "٪";
+                        inc => {
+                            root.sub-opacity = clamp(root.sub-opacity + 0.1, 0.2, 1);
+                            root.subtitle-style-changed();
+                        }
+                        dec => {
+                            root.sub-opacity = clamp(root.sub-opacity - 0.1, 0.2, 1);
+                            root.subtitle-style-changed();
+                        }
+                    }
+                    StyleRow {
+                        label: "الحدود";
+                        value: root.sub-outline + "";
+                        inc => {
+                            root.sub-outline = clamp(root.sub-outline + 0.5, 0, 6);
+                            root.subtitle-style-changed();
+                        }
+                        dec => {
+                            root.sub-outline = clamp(root.sub-outline - 0.5, 0, 6);
+                            root.subtitle-style-changed();
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "الخط: " + root.sub-font-name();
+                            clicked => {
+                                root.sub-font-index = mod(root.sub-font-index + 1, 4);
+                                root.subtitle-style-changed();
+                            }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: root.sub-bold ? "عريض: مفعّل" : "عريض: مطفأ";
+                            clicked => {
+                                root.sub-bold = !root.sub-bold;
+                                root.subtitle-style-changed();
+                            }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "اللون: " + root.sub-color-name();
+                            clicked => {
+                                root.sub-color-index = mod(root.sub-color-index + 1, 5);
+                                root.subtitle-style-changed();
+                            }
                         }
                     }
                 }
-                Text {
-                    text: "معاينة التقديم تُظهر الوقت والفصول فقط — لا لقطات مصغّرة لأن مسار الفيديو لا ينسخ الإطارات أبدًا (mediacodec_embed).";
-                    color: #f3ead880;
-                    font-size: 14px;
-                    horizontal-alignment: right;
-                    wrap: word-wrap;
+
+                // ---- Tools grid by category. No dead buttons.
+                if root.sheet-mode == "tools": VerticalLayout {
+                    spacing: 14px;
+                    SectionTitle { text: "الترجمة"; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "مزامنة";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.sync-subtitle();
+                            }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "إزاحة";
+                            clicked => { root.sheet-mode = "subtitles"; }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "أسلوب";
+                            clicked => { root.sheet-mode = "subtitles"; }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "ملف ترجمة";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.pick-subtitle();
+                            }
+                        }
+                    }
+                    SectionTitle { text: "الصوت والصورة"; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "PiP";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.enter-pip();
+                            }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: root.aspect-label != ""
+                                ? "الأبعاد: " + root.aspect-label : "الأبعاد";
+                            clicked => { root.cycle-aspect(); }
+                        }
+                        if !root.live-mode: PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "السرعة " + root.speed-label;
+                            clicked => { root.sheet-mode = "tracks"; }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "الصوت";
+                            clicked => { root.sheet-mode = "tracks"; }
+                        }
+                    }
+                    SectionTitle { text: "اللحظة"; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "إعادة";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.replay();
+                            }
+                        }
+                        if !root.live-mode && root.next-episode-label != "": PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "الحلقة القادمة";
+                            primary: true;
+                            clicked => { root.next-episode(); }
+                        }
+                        if root.skip-intro-visible: PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "تخطي مقدمة";
+                            primary: true;
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.skip-intro();
+                            }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "علامة هنا";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.mark-moment();
+                            }
+                        }
+                    }
+                    SectionTitle { text: "نظام"; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "رجوع";
+                            clicked => { root.close-player(); }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "تصدير سجل";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.export-log();
+                            }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: root.sleep-label != ""
+                                ? "مؤقت نوم: " + root.sleep-label
+                                : "مؤقت نوم";
+                            clicked => { root.cycle-sleep(); }
+                        }
+                        PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "قفل";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.locked = true;
+                                root.controls-visible = false;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -628,23 +1181,6 @@ export component MainWindow inherits Window {
                     clicked => { root.replay(); }
                 }
             }
-        }
-    }
-
-    // Status line (hidden in PiP; stream mode keeps it minimal).
-    if !root.pip-mode && root.controls-visible: Rectangle {
-        x: parent.width - self.width - 16px; y: 16px;
-        width: min(status-label.preferred-width + 28px, parent.width - 32px);
-        height: 40px;
-        background: #101014b8;
-        border-radius: 20px;
-        status-label := Text {
-            x: 14px; y: 0; height: parent.height;
-            text: root.status-text;
-            color: #f3ead8;
-            font-size: 15px;
-            vertical-alignment: center;
-            overflow: elide;
         }
     }
 

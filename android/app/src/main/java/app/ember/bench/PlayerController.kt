@@ -128,7 +128,22 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     private var lastPosition: Double = -1.0
     private var stalledSinceMs: Long = 0L
     private var speedIndex: Int = 2
+    // Player batch 1: aspect override + sleep timer state.
+    private var aspectIndex: Int = 0
+    private var aspectLabel: String = "تلقائي"
+    private var sleepIndex: Int = 0
+    private var sleepLabel: String = "بدون مؤقت"
     private val handler = Handler(Looper.getMainLooper())
+    private val sleepRunnable = Runnable {
+        sleepIndex = 0
+        sleepLabel = "بدون مؤقت"
+        Bridge.nativeSleepLabel(sleepLabel)
+        mpv?.setPropertyBoolean("pause", true)
+        wantPlaying = false
+        saveLocalProgress(finishedOverride = null)
+        Bridge.nativeStatus("انتهى مؤقت النوم — أُوقف التشغيل")
+        mpv?.let { publishTracks(it) }
+    }
     private var polling = false
 
     /**
@@ -550,6 +565,33 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         setSpeed(speeds[speedIndex])
     }
 
+    /** Cycle mpv video-aspect-override: auto/16:9/4:3/21:9. */
+    fun cycleAspect() {
+        val values = listOf("-1", "16:9", "4:3", "21:9")
+        val labels = listOf("تلقائي", "16:9", "4:3", "21:9")
+        aspectIndex = (aspectIndex + 1) % values.size
+        aspectLabel = labels[aspectIndex]
+        mpv?.setPropertyString("video-aspect-override", values[aspectIndex])
+        Bridge.nativeAspectLabel(aspectLabel)
+        Bridge.nativeStatus("نسبة العرض: $aspectLabel")
+        mpv?.let { publishTracks(it) }
+    }
+
+    /** Cycle sleep timer: off/15/30/60 min; pauses at expiry. */
+    fun cycleSleep() {
+        val minutes = listOf(0, 15, 30, 60)
+        sleepIndex = (sleepIndex + 1) % minutes.size
+        val mins = minutes[sleepIndex]
+        handler.removeCallbacks(sleepRunnable)
+        if (mins > 0) {
+            handler.postDelayed(sleepRunnable, mins * 60_000L)
+        }
+        sleepLabel = if (mins == 0) "بدون مؤقت" else "$mins دقيقة"
+        Bridge.nativeSleepLabel(sleepLabel)
+        Bridge.nativeStatus("مؤقت النوم: $sleepLabel")
+        mpv?.let { publishTracks(it) }
+    }
+
     fun cycleAudio() {
         mpv?.command(arrayOf("cycle", "audio"))
         handler.postDelayed({ mpv?.let { publishTracks(it) } }, 300)
@@ -807,8 +849,26 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             "embedded" -> sub?.let { trackLabel(it) } ?: "مضمّنة"
             else -> sub?.let { trackLabel(it) } ?: "تلقائي"
         }
+        // Clock time playback ends at current speed (VOD only).
+        val duration = player.getPropertyDouble("duration") ?: 0.0
+        val position = player.getPropertyDouble("time-pos") ?: 0.0
+        val endTime = if (isLive || duration <= 0 || position >= duration) {
+            ""
+        } else {
+            val remaining = (duration - position) / speed.coerceAtLeast(0.25)
+            val cal = java.util.Calendar.getInstance()
+            cal.add(java.util.Calendar.SECOND, remaining.toInt())
+            String.format(
+                Locale.US, "ينتهي %02d:%02d",
+                cal.get(java.util.Calendar.HOUR_OF_DAY),
+                cal.get(java.util.Calendar.MINUTE),
+            )
+        }
         val json = org.json.JSONObject()
             .put("speed", speed)
+            .put("aspect_label", aspectLabel)
+            .put("sleep_label", sleepLabel)
+            .put("end_time", endTime)
             .put("audio_label", audio?.let { trackLabel(it) } ?: "")
             .put("subtitle_label", subtitleLabel)
             .put("tracks", arr)

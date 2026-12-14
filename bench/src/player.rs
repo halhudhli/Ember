@@ -2851,12 +2851,38 @@ fn publish_sources(ui: &PlayerWindow, state: &Shared, done: bool, pending: usize
 /// Fetch streams mawj-style: all addons in parallel, each addon's
 /// sources appear the moment they land, P2P excluded while the
 /// toggle is off (default), stale fetches never overwrite newer.
-fn fetch_sources(state: Shared, weak: slint::Weak<PlayerWindow>, kind: String, item_id: String) {
+fn next_episode_label(season: u32, episode: u32) -> String {
+    format!("الحلقة القادمة: الموسم {season} الحلقة {episode}")
+}
+
+/// Next episode after `current_id` in (season, episode) order:
+/// (next_id, label). None when current is last/unknown.
+fn next_series_episode(
+    videos: &[core::Video],
+    current_id: &str,
+) -> Option<(String, String)> {
+    let mut sorted: Vec<&core::Video> = videos.iter().filter(|v| !v.id.is_empty()).collect();
+    sorted.sort_by_key(|v| (v.season.unwrap_or(0), v.episode.unwrap_or(0)));
+    let pos = sorted.iter().position(|v| v.id == current_id)?;
+    let next = sorted.get(pos + 1)?;
+    Some((
+        next.id.clone(),
+        next_episode_label(next.season.unwrap_or(0), next.episode.unwrap_or(0)),
+    ))
+}
+
+fn fetch_sources(
+    state: Shared,
+    weak: slint::Weak<PlayerWindow>,
+    kind: String,
+    item_id: String,
+    autoplay: bool,
+) {
     let generation = {
         let mut s = state.lock().unwrap();
         s.sources_generation += 1;
         s.sources.clear();
-        s.autoplay_armed = false;
+        s.autoplay_armed = autoplay;
         s.sources_for = item_id.clone();
         s.sources_diag.clear();
         SOURCE_FIRST_MS.store(0, Ordering::SeqCst);
@@ -3033,7 +3059,17 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
                 (0, 0)
             }
         };
+        let (next_id, next_label) = if title.as_ref().map(|t| t.kind.as_str()) == Some("series") {
+            s.title_detail
+                .as_ref()
+                .and_then(|d| next_series_episode(&d.videos, &s.sources_for))
+                .unwrap_or_default()
+        } else {
+            (String::new(), String::new())
+        };
         let identity_json = serde_json::json!({
+            "next_id": next_id,
+            "next_label": next_label,
             "profile": s.profile.as_ref().map(|p| p.profile_index).unwrap_or(0),
             "key": s.title_key.clone().unwrap_or_default(),
             "kind": title.as_ref().map(|t| t.kind.clone()).unwrap_or_default(),
@@ -3721,7 +3757,7 @@ fn open_title_inner(ui: &PlayerWindow, state: &Shared, key: &str, push: bool) {
     }
     publish_title_sections(ui, state);
     if title.kind != "series" {
-        fetch_sources(state.clone(), ui.as_weak(), title.kind.clone(), title.id.clone());
+        fetch_sources(state.clone(), ui.as_weak(), title.kind.clone(), title.id.clone(), false);
     }
     focus_title(ui, state, key);
 
@@ -4574,6 +4610,25 @@ pub fn run_player() {
             if ticks % 12_000 == 0 && ui.get_screen() == Screen::Live {
                 if state.lock().unwrap().prefs.live_enabled {
                     refresh_live_mode(&ui, &state, false);
+                }
+            }
+            if ticks % 20 == 0 {
+                if let Some(next_id) = bridge::take_next_episode_request() {
+                    if let Some(episode_id) = next_id.strip_prefix("vod:") {
+                        if !episode_id.is_empty() {
+                            play_vod_episode(&state, episode_id);
+                        }
+                    } else {
+                        ui.set_sources_state(LoadState::Loading);
+                        ui.set_sources_note("جارٍ جلب مصادر الحلقة القادمة…".into());
+                        fetch_sources(
+                            state.clone(),
+                            ui.as_weak(),
+                            "series".into(),
+                            next_id,
+                            true,
+                        );
+                    }
                 }
             }
             if ticks % 200 == 0 {
@@ -6367,7 +6422,7 @@ fn play_catchup(state: &Shared, programme_id: &str) {
                     &headers_json,
                     &fallbacks_json,
                     0.0,
-                    "",
+                    "{\"live\":true}",
                 );
             }
             Err(e) => bridge::set_status(e),
@@ -7740,8 +7795,18 @@ fn play_vod_movie(state: &Shared) {
 }
 
 fn play_vod_episode(state: &Shared, episode_id: &str) {
-    let (config, episode, title) = {
+    let (config, episode, title, identity_json) = {
         let s = state.lock().unwrap();
+        let pos = s.vod_detail_episodes.iter().position(|e| e.id == episode_id);
+        let (next_id, next_label) = pos
+            .and_then(|i| s.vod_detail_episodes.get(i + 1))
+            .map(|next| {
+                (
+                    format!("vod:{}", next.id),
+                    next_episode_label(next.season, next.number),
+                )
+            })
+            .unwrap_or_default();
         (
             s.playlists
                 .iter()
@@ -7755,6 +7820,7 @@ fn play_vod_episode(state: &Shared, episode_id: &str) {
                 .as_ref()
                 .map(|item| item.name.clone())
                 .unwrap_or_default(),
+            serde_json::json!({ "next_id": next_id, "next_label": next_label }).to_string(),
         )
     };
     let (Some(config), Some(episode)) = (config, episode) else {
@@ -7772,7 +7838,7 @@ fn play_vod_episode(state: &Shared, episode_id: &str) {
                     &headers_json(&headers),
                     "[]",
                     0.0,
-                    "",
+                    &identity_json,
                 );
             }
             Err(e) => bridge::set_status(e),
@@ -8919,6 +8985,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     ui.as_weak(),
                     "series".into(),
                     episode_id.to_string(),
+                    false,
                 );
             }
         });
@@ -9336,6 +9403,23 @@ mod smoothness_tests {
         let b = mk("Comet", "https://example.invalid/b");
         assert_eq!(stable_source_id(&a), stable_source_id(&a.clone()));
         assert_ne!(stable_source_id(&a), stable_source_id(&b));
+    }
+
+    #[test]
+    fn next_episode_follows_season_episode_order() {
+        let mk = |id: &str, season: u32, episode: u32| core::Video {
+            id: id.into(),
+            season: Some(season),
+            episode: Some(episode),
+            ..Default::default()
+        };
+        let videos = vec![mk("tt1:2:1", 2, 1), mk("tt1:1:2", 1, 2), mk("tt1:1:1", 1, 1)];
+        assert_eq!(
+            next_series_episode(&videos, "tt1:1:2"),
+            Some(("tt1:2:1".into(), "الحلقة القادمة: الموسم 2 الحلقة 1".into()))
+        );
+        assert!(next_series_episode(&videos, "tt1:2:1").is_none());
+        assert!(next_series_episode(&videos, "tt1:9:9").is_none());
     }
 
     #[test]

@@ -127,6 +127,8 @@ object Bridge {
     }
 
     @JvmStatic fun cycleSpeed() { PlayerController.cycleSpeed() }
+    @JvmStatic fun cycleAspect() { PlayerController.cycleAspect() }
+    @JvmStatic fun cycleSleep() { PlayerController.cycleSleep() }
     @JvmStatic fun cycleAudio() { PlayerController.cycleAudio() }
     @JvmStatic fun cycleSubtitleTrack() { PlayerController.cycleSubtitleTrack() }
     @JvmStatic fun selectTrack(id: String) { PlayerController.selectTrack(id) }
@@ -150,6 +152,8 @@ object Bridge {
             attrs.screenBrightness =
                 (current + delta.toFloat()).coerceIn(0.05f, 1f)
             act.window.attributes = attrs
+            nativeGesturePct(
+                "brightness", (attrs.screenBrightness * 100).toInt())
         }
     }
 
@@ -166,6 +170,7 @@ object Bridge {
             .coerceIn(0, max)
         audio.setStreamVolume(
             android.media.AudioManager.STREAM_MUSIC, next, 0)
+        if (max > 0) nativeGesturePct("volume", next * 100 / max)
     }
     @JvmStatic fun closePlayer() {
         activity()?.runOnUiThread { activity()?.finish() }
@@ -328,6 +333,15 @@ object Bridge {
 
     @JvmStatic
     external fun nativeChapterList(json: String)
+
+    @JvmStatic
+    external fun nativeAspectLabel(label: String)
+
+    @JvmStatic
+    external fun nativeSleepLabel(label: String)
+
+    @JvmStatic
+    external fun nativeGesturePct(kind: String, pct: Int)
 
     @JvmStatic
     external fun nativePlayerChrome(
