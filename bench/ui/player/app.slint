@@ -6,7 +6,7 @@ import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import {
     Screen, LoadState, LoginMode, CatalogRow, PosterItem, ProfileItem,
-    TitleMeta, SeasonGroup, TmdbState, SourceItem, TileItem, LinkItem
+    TitleMeta, SeasonGroup, TmdbState, SourceItem, TileItem, LinkItem, ProgrammeItem
 } from "types.slint";
 import { SmokePanel, Icon, Chrome } from "components.slint";
 import { LoginScreen, ProfilesScreen, PinPad } from "screens-auth.slint";
@@ -16,7 +16,7 @@ import {
 import { LiveScreen, UpcomingScreen } from "screens-phase4.slint";
 
 export { Screen, LoadState, LoginMode, RowKind, TmdbState } from "types.slint";
-export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem, TileItem, LinkItem } from "types.slint";
+export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem, TileItem, LinkItem, ProgrammeItem } from "types.slint";
 export { Theme } from "theme.slint";
 export { Strings } from "strings.slint";
 export { Chrome } from "components.slint";
@@ -212,6 +212,20 @@ export component PlayerWindow inherits Window {
     in property <bool> live-has-more: false;
     in property <string> live-more-label;
     in property <bool> health-enabled: false;
+    in property <string> live-account-line;
+    in property <[LinkItem]> live-recents;
+    in property <[LinkItem]> live-recordings;
+    in property <string> live-sort-label;
+    in property <bool> catchup-enabled: true;
+    in property <bool> recording-enabled: true;
+    in property <string> recording-note;
+    in property <bool> recording-busy: false;
+    in property <bool> guide-open: false;
+    in property <string> guide-channel-name;
+    in property <[ProgrammeItem]> guide-programmes;
+    in property <LoadState> guide-state: LoadState.loading;
+    in property <string> guide-note;
+    in property <string> guide-detail;
     callback live-refresh();
     callback live-add(string);
     callback live-group-selected(string);
@@ -225,6 +239,19 @@ export component PlayerWindow inherits Window {
     callback live-enabled-toggled(bool);
     callback live-more();
     callback health-toggled(bool);
+    callback live-sort-toggle();
+    callback live-zap(int);
+    callback live-recent-selected(string);
+    callback live-recording-selected(string);
+    callback live-guide-selected(string);
+    callback live-guide-close();
+    callback live-guide-retry();
+    callback live-guide-programme-selected(string);
+    callback live-guide-programme-play(string);
+    callback live-guide-programme-record(string);
+    callback live-record-cancel();
+    callback catchup-toggled(bool);
+    callback recording-toggled(bool);
 
     // --- upcoming (Phase 4) ---
     in property <[LinkItem]> upcoming-items;
@@ -489,6 +516,20 @@ export component PlayerWindow inherits Window {
                 live-has-more: root.live-has-more;
                 live-more-label: root.live-more-label;
                 health-enabled: root.health-enabled;
+                live-account-line: root.live-account-line;
+                live-recents: root.live-recents;
+                live-recordings: root.live-recordings;
+                live-sort-label: root.live-sort-label;
+                catchup-enabled: root.catchup-enabled;
+                recording-enabled: root.recording-enabled;
+                recording-note: root.recording-note;
+                recording-busy: root.recording-busy;
+                guide-open: root.guide-open;
+                guide-channel-name: root.guide-channel-name;
+                guide-programmes: root.guide-programmes;
+                guide-state: root.guide-state;
+                guide-note: root.guide-note;
+                guide-detail: root.guide-detail;
                 refresh => { root.live-refresh(); }
                 add(kind) => { root.live-add(kind); }
                 group-selected(id) => { root.live-group-selected(id); }
@@ -502,6 +543,19 @@ export component PlayerWindow inherits Window {
                 live-enabled-toggled(on) => { root.live-enabled-toggled(on); }
                 live-more => { root.live-more(); }
                 health-toggled(on) => { root.health-toggled(on); }
+                sort-toggle => { root.live-sort-toggle(); }
+                zap(delta) => { root.live-zap(delta); }
+                recent-selected(id) => { root.live-recent-selected(id); }
+                recording-selected(id) => { root.live-recording-selected(id); }
+                guide-selected(id) => { root.live-guide-selected(id); }
+                guide-close => { root.live-guide-close(); }
+                guide-retry => { root.live-guide-retry(); }
+                guide-programme-selected(id) => { root.live-guide-programme-selected(id); }
+                guide-programme-play(id) => { root.live-guide-programme-play(id); }
+                guide-programme-record(id) => { root.live-guide-programme-record(id); }
+                record-cancel => { root.live-record-cancel(); }
+                catchup-toggled(on) => { root.catchup-toggled(on); }
+                recording-toggled(on) => { root.recording-toggled(on); }
             }
             if root.screen == Screen.upcoming: UpcomingScreen {
                 width: parent.width; height: parent.height;

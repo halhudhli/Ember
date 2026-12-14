@@ -18,7 +18,7 @@
 //   countdown text). Ids are opaque; Rust routes every tap.
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
-import { LoadState, TileItem, LinkItem } from "types.slint";
+import { LoadState, TileItem, LinkItem, ProgrammeItem } from "types.slint";
 import { SmokePanel, EmberButton, Icon, StateView } from "components.slint";
 
 // Compact action button (EmberButton's 150px floor is too wide for the
@@ -185,6 +185,7 @@ component ChannelRow inherits SmokePanel {
     in property <TileItem> item;
     callback selected();
     callback favorite-toggle();
+    callback guide();
     height: 88px;
     tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
     row-touch := TouchArea { clicked => { root.selected(); } }
@@ -204,6 +205,23 @@ component ChannelRow inherits SmokePanel {
                 tint: root.item.wide ? Theme.accent : Theme.text-faint;
             }
             TouchArea { clicked => { root.favorite-toggle(); } }
+        }
+        // Guide button: its own TouchArea, never triggers playback.
+        Rectangle {
+            width: 52px; height: 52px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: Theme.smoke-soft;
+            border-color: Theme.hairline;
+            border-width: 1px;
+            Icon {
+                name: "calendar";
+                width: 26px; height: 26px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                tint: Theme.accent;
+            }
+            TouchArea { clicked => { root.guide(); } }
         }
         VerticalLayout {
             horizontal-stretch: 1;
@@ -247,6 +265,80 @@ component ChannelRow inherits SmokePanel {
     }
 }
 
+// One programme in the guide panel: time + state chip at the
+// right, title/description, live progress ember-line, and — for
+// past archive programmes — play-from-archive and save buttons
+// with their own TouchAreas. Row tap selects (detail text).
+component ProgrammeRow inherits SmokePanel {
+    in property <ProgrammeItem> item;
+    callback selected();
+    callback play();
+    callback record();
+    height: 104px;
+    tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
+    row-touch := TouchArea { clicked => { root.selected(); } }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 5px;
+        HorizontalLayout {
+            spacing: 10px;
+            if root.item.can-record: SmallButton {
+                label: Strings.live-record;
+                clicked => { root.record(); }
+            }
+            if root.item.can-play: SmallButton {
+                label: Strings.live-catchup-play;
+                icon: "play";
+                active: true;
+                clicked => { root.play(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.item.state-label != "": Text {
+                text: root.item.state-label;
+                color: Theme.accent;
+                font-size: 14.5px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.item.time-label;
+                color: Theme.text-dim;
+                font-size: 14.5px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+        Text {
+            text: root.item.title;
+            color: Theme.text;
+            font-size: 18px;
+            font-weight: 600;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        if root.item.description != "": Text {
+            text: root.item.description;
+            color: Theme.text-dim;
+            font-size: 14.5px;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        if root.item.progress >= 0: Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: #ffffff1a;
+            Rectangle {
+                // RTL: progress fills from the right edge.
+                x: parent.width * (1 - root.item.progress);
+                width: parent.width * root.item.progress;
+                height: parent.height;
+                border-radius: 2px;
+                background: Theme.accent;
+            }
+        }
+    }
+}
+
 export component LiveScreen inherits Rectangle {
     in property <[LinkItem]> groups;
     in property <[TileItem]> channels;
@@ -263,7 +355,37 @@ export component LiveScreen inherits Rectangle {
     // "عرض المزيد من القنوات (200 من 20464)".
     in property <bool> live-has-more: false;
     in property <string> live-more-label: Strings.live-more;
+    // Account line (Xtream status/expiry/connections), recents and
+    // saved recordings chip rows, sort label, feature toggles.
+    in property <string> live-account-line;
+    in property <[LinkItem]> live-recents;
+    in property <[LinkItem]> live-recordings;
+    in property <string> live-sort-label;
+    in property <bool> catchup-enabled: true;
+    in property <bool> recording-enabled: true;
+    in property <string> recording-note;
+    in property <bool> recording-busy: false;
+    // Guide panel (one channel): programmes past/now/next.
+    in property <bool> guide-open: false;
+    in property <string> guide-channel-name;
+    in property <[ProgrammeItem]> guide-programmes;
+    in property <LoadState> guide-state: LoadState.loading;
+    in property <string> guide-note;
+    in property <string> guide-detail;
     callback live-more();
+    callback sort-toggle();
+    callback zap(int);
+    callback recent-selected(string);
+    callback recording-selected(string);
+    callback guide-selected(string);
+    callback guide-close();
+    callback guide-retry();
+    callback guide-programme-selected(string);
+    callback guide-programme-play(string);
+    callback guide-programme-record(string);
+    callback record-cancel();
+    callback catchup-toggled(bool);
+    callback recording-toggled(bool);
     callback refresh();
     callback add(string);
     callback group-selected(string);
@@ -288,24 +410,50 @@ export component LiveScreen inherits Rectangle {
             horizontal-alignment: right;
             wrap: word-wrap;
         }
+        if root.live-account-line != "": Text {
+            text: root.live-account-line;
+            color: Theme.accent;
+            font-size: 15.5px;
+            horizontal-alignment: right;
+            wrap: word-wrap;
+        }
         // Feature toggles live here (SettingsScreen is Phase 1/3-owned):
-        // master live switch + automatic health checks.
+        // master live switch, health checks, catch-up archive and
+        // saving programmes to the device (manual only).
         SmokePanel {
-            height: 64px;
-            HorizontalLayout {
+            height: 116px;
+            VerticalLayout {
                 padding-left: 20px;
                 padding-right: 20px;
-                alignment: end;
-                spacing: 40px;
-                ToggleRow {
-                    label: Strings.live-health-enabled;
-                    on: root.health-enabled;
-                    toggled(on) => { root.health-toggled(on); }
+                alignment: center;
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 40px;
+                    ToggleRow {
+                        label: Strings.live-health-enabled;
+                        on: root.health-enabled;
+                        toggled(on) => { root.health-toggled(on); }
+                    }
+                    ToggleRow {
+                        label: Strings.live-enabled;
+                        on: root.live-enabled;
+                        toggled(on) => { root.live-enabled-toggled(on); }
+                    }
                 }
-                ToggleRow {
-                    label: Strings.live-enabled;
-                    on: root.live-enabled;
-                    toggled(on) => { root.live-enabled-toggled(on); }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 40px;
+                    ToggleRow {
+                        label: Strings.live-recording-enabled;
+                        on: root.recording-enabled;
+                        toggled(on) => { root.recording-toggled(on); }
+                    }
+                    ToggleRow {
+                        label: Strings.live-catchup-enabled;
+                        on: root.catchup-enabled;
+                        toggled(on) => { root.catchup-toggled(on); }
+                    }
                 }
             }
         }
@@ -348,6 +496,18 @@ export component LiveScreen inherits Rectangle {
         if root.live-enabled: HorizontalLayout {
             alignment: end;
             spacing: 12px;
+            SmallButton {
+                label: Strings.live-zap-next;
+                clicked => { root.zap(1); }
+            }
+            SmallButton {
+                label: Strings.live-zap-prev;
+                clicked => { root.zap(-1); }
+            }
+            SmallButton {
+                label: root.live-sort-label;
+                clicked => { root.sort-toggle(); }
+            }
             SmallButton {
                 label: Strings.live-health;
                 icon: "check";
@@ -413,6 +573,38 @@ export component LiveScreen inherits Rectangle {
                 selected(id) => { root.playlist-selected(id); }
             }
         }
+        if root.live-enabled && root.live-recents.length > 0: VerticalLayout {
+            spacing: 8px;
+            SectionLabel { text: Strings.live-recents; }
+            ChipRow {
+                items: root.live-recents;
+                selected(id) => { root.recent-selected(id); }
+            }
+        }
+        if root.live-enabled && root.live-recordings.length > 0: VerticalLayout {
+            spacing: 8px;
+            SectionLabel { text: Strings.live-recordings; }
+            ChipRow {
+                items: root.live-recordings;
+                selected(id) => { root.recording-selected(id); }
+            }
+        }
+        if root.recording-note != "": HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
+            if root.recording-busy: SmallButton {
+                label: Strings.live-record-cancel;
+                clicked => { root.record-cancel(); }
+            }
+            Text {
+                text: root.recording-note;
+                color: Theme.accent;
+                font-size: 15.5px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+            }
+        }
         if root.live-enabled && root.groups.length > 0: VerticalLayout {
             spacing: 8px;
             SectionLabel { text: Strings.live-groups; }
@@ -474,6 +666,7 @@ export component LiveScreen inherits Rectangle {
                     item: channel;
                     selected => { root.channel-selected(channel.id); }
                     favorite-toggle => { root.favorite-toggle(channel.id); }
+                    guide => { root.guide-selected(channel.id); }
                 }
             }
         }
@@ -488,6 +681,142 @@ export component LiveScreen inherits Rectangle {
                 icon: "tv";
                 active: true;
                 clicked => { root.live-more(); }
+            }
+        }
+    }
+
+    // Guide panel: a smoke sheet over the right (RTL start) half,
+    // ember ribbon on its inner edge. Backdrop tap closes.
+    if root.guide-open: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #05050699;
+        TouchArea { clicked => { root.guide-close(); } }
+        SmokePanel {
+            x: parent.width - self.width;
+            y: 0;
+            width: min(parent.width * 58%, 880px);
+            height: parent.height;
+            border-radius: 0px;
+            // Swallow taps on the panel itself (backdrop closes).
+            TouchArea { }
+            // Ember ribbon: the smoke-over-artwork signature edge.
+            Rectangle {
+                x: 0; y: 0;
+                width: 4px; height: parent.height;
+                background: @linear-gradient(180deg, transparent 0%, Theme.accent 30%, Theme.accent 70%, transparent 100%);
+            }
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    SmallButton {
+                        label: Strings.live-guide-close;
+                        icon: "close";
+                        clicked => { root.guide-close(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: Strings.live-guide;
+                            color: Theme.accent;
+                            font-size: 16px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: root.guide-channel-name;
+                            color: Theme.text;
+                            font-size: 26px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                        }
+                    }
+                }
+                if root.guide-note != "": Text {
+                    text: root.guide-note;
+                    color: Theme.text-dim;
+                    font-size: 15px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+                if root.guide-detail != "": SmokePanel {
+                    VerticalLayout {
+                        padding: 14px;
+                        Text {
+                            text: root.guide-detail;
+                            color: Theme.text;
+                            font-size: 16px;
+                            horizontal-alignment: right;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.guide-state == LoadState.loading
+                        && root.guide-programmes.length == 0: StateView {
+                    vertical-stretch: 1;
+                    state: LoadState.loading;
+                    title: Strings.live-guide-loading;
+                    body: "";
+                }
+                if root.guide-state == LoadState.error
+                        && root.guide-programmes.length == 0: StateView {
+                    vertical-stretch: 1;
+                    state: LoadState.error;
+                    title: Strings.state-error-title;
+                    body: root.guide-note == "" ? Strings.live-guide-error : root.guide-note;
+                    retry => { root.guide-retry(); }
+                }
+                if root.guide-state == LoadState.empty: Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: Strings.live-guide-empty;
+                        color: Theme.text-dim;
+                        font-size: 17px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.guide-programmes.length > 0: prog-flick := Flickable {
+                    vertical-stretch: 1;
+                    content-height: root.guide-programmes.length * 114px - 10px;
+                    for programme[idx] in root.guide-programmes: Rectangle {
+                        y: idx * 114px;
+                        width: parent.width;
+                        height: 104px;
+                        if self.y + 114px > -prog-flick.content-y - 114px
+                                && self.y < -prog-flick.content-y
+                                    + prog-flick.height + 114px: ProgrammeRow {
+                            width: parent.width;
+                            item: programme;
+                            selected => { root.guide-programme-selected(programme.id); }
+                            play => { root.guide-programme-play(programme.id); }
+                            record => { root.guide-programme-record(programme.id); }
+                        }
+                    }
+                }
+                if root.recording-note != "": HorizontalLayout {
+                    alignment: end;
+                    spacing: 12px;
+                    if root.recording-busy: SmallButton {
+                        label: Strings.live-record-cancel;
+                        clicked => { root.record-cancel(); }
+                    }
+                    Text {
+                        text: root.recording-note;
+                        color: Theme.accent;
+                        font-size: 15px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                }
             }
         }
     }

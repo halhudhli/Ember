@@ -107,3 +107,18 @@ export struct SourceItem {
     detail: string,      // release title lines, pre-formatted
     class-label: string, // ديبرد/سحابي/P2P
 }
+
+// One EPG programme in the channel guide panel. Rust pre-formats
+// every label; `progress` is 0..1 for the live programme, -1 else.
+// can-play = past archive programme (catch-up), can-record = the
+// same programme may also be saved to the device.
+export struct ProgrammeItem {
+    id: string,
+    title: string,
+    time-label: string,
+    description: string,
+    state-label: string,   // الماضي / الآن / التالي, "" hides it
+    progress: float,
+    can-play: bool,
+    can-record: bool,
+}

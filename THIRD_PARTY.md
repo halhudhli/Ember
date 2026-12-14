@@ -63,7 +63,20 @@ and secret storage is manual AES-GCM + Android Keystore — no
 deprecated androidx.security, no Coil/Glide, no new AndroidX.
 Deliberately excluded: logging frameworks, analytics, any WebView.
 
-its place by measurement — 64 w342 posters: HTTP/2 multiplexed
-2.2s vs HTTP/1.1 pooled 4.0s vs new-connection 5.9s vs sequential
-9.8s (live TMDB CDN, 2026-12-13). It is a thin byte-moving shim
-never logged or disk-cached, and ureq remains the host-test fallback.
+The HTTP/2 artwork shim earned its place by measurement — 64 w342
+posters: HTTP/2 multiplexed 2.2s vs HTTP/1.1 pooled 4.0s vs
+new-connection 5.9s vs sequential 9.8s (live TMDB CDN, 2026-12-13).
+It is a thin byte-moving shim, never logged or disk-cached, and
+ureq remains the host-test fallback.
+
+## Ideas credited
+
+- **Tuvora** (GPL-3.0) — the live-TV catch-up/recording behaviour
+  in 0.5.3-phase4 follows conventions Tuvora documents: M3U
+  catch-up schemes (`default`/`append`/`shift`/`flussonic`/`xc`
+  templates), the Xtream timeshift URL ladder with panel-clock
+  offset, `get_simple_data_table` archive flags, Stalker
+  `get_epg_info`/`get_short_epg` with fresh `create_link` links,
+  and the 12h EPG cache that keeps the old guide on failure. No
+  Tuvora code was copied; the implementation is EMBER's own
+  Rust/Slint, and EMBER is GPL-3.0-or-later like Tuvora.

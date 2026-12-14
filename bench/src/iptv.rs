@@ -290,6 +290,34 @@ fn civil_to_unix(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64
     )
 }
 
+/// Inverse of [`civil_to_unix`] (UTC): `(year, month, day, hour,
+/// minute, second)`. Used to format panel-clock dates for Xtream
+/// timeshift URLs and account expiry labels without a chrono dep.
+pub fn unix_to_civil_utc(unix: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, (secs / 3600) as u32, ((secs % 3600) / 60) as u32, (secs % 60) as u32)
+}
+
+/// `YYYY-MM-DD:HH-MM` for a unix instant read as UTC civil time —
+/// the Xtream timeshift path segment (callers add the panel clock
+/// offset first, see [`XtreamAccount::panel_offset_secs`]).
+pub fn format_timeshift_stamp(unix: i64) -> String {
+    let (y, mo, d, h, mi, _) = unix_to_civil_utc(unix);
+    format!("{y:04}-{mo:02}-{d:02}:{h:02}-{mi:02}")
+}
+
 /// XMLTV timestamp: `YYYYMMDDHHMMSS` optionally followed by a zone
 /// offset ` +0300` / `-0500`. No offset means UTC (the XMLTV spec
 /// default), which is also how most panels emit it.
@@ -526,6 +554,16 @@ pub struct Channel {
     pub number: Option<u32>,
     /// Catch-up/archive depth in days, when advertised.
     pub catchup_days: Option<u32>,
+    /// M3U catch-up URL template/suffix (`catchup-source`). May
+    /// embed a token exactly like `url`: redacted in `Debug`,
+    /// never serialized to disk or the channel snapshot.
+    #[serde(skip)]
+    pub catchup_source: Option<String>,
+    /// Catch-up scheme (`default`/`append`/`shift`/`flussonic`/
+    /// `xc` from M3U, `xtream`/`stalker` for account playlists).
+    /// A plain scheme name, safe to persist.
+    #[serde(default)]
+    pub catchup_type: Option<String>,
     /// Direct stream URL. Secret-bearing (Xtream embeds the
     /// password, M3U often a token): redacted in `Debug`, never
     /// serialized to disk.
@@ -553,6 +591,8 @@ impl Channel {
             epg_id: None,
             number: None,
             catchup_days: None,
+            catchup_source: None,
+            catchup_type: None,
             url: None,
             resolve_cmd: None,
             headers: Vec::new(),
@@ -565,6 +605,12 @@ impl Channel {
     /// Needs a Stalker `create_link` round-trip before playback.
     pub fn needs_resolve(&self) -> bool {
         !self.is_playable() && self.resolve_cmd.is_some()
+    }
+    /// Archive playback is advertised (depth, scheme or template).
+    pub fn has_catchup(&self) -> bool {
+        self.catchup_days.is_some_and(|d| d > 0)
+            || self.catchup_source.is_some()
+            || self.catchup_type.is_some()
     }
     /// Host-only label of the stream URL, safe for diagnostics/UI.
     pub fn host_label(&self) -> Option<String> {
@@ -583,6 +629,11 @@ impl fmt::Debug for Channel {
             .field("epg_id", &self.epg_id)
             .field("number", &self.number)
             .field("catchup_days", &self.catchup_days)
+            .field(
+                "catchup_source",
+                &self.catchup_source.as_deref().map(redact_url_host),
+            )
+            .field("catchup_type", &self.catchup_type)
             .field("url", &self.url.as_deref().map(redact_url_host))
             .field(
                 "resolve_cmd",
@@ -787,6 +838,8 @@ struct PendingExtinf {
     group: Option<String>,
     number: Option<u32>,
     catchup_days: Option<u32>,
+    catchup_source: Option<String>,
+    catchup_type: Option<String>,
     headers: Vec<(String, String)>,
 }
 
@@ -914,6 +967,12 @@ pub fn parse_m3u(text: &str) -> Playlist {
     let mut epg_url: Option<String> = None;
     let mut pending: Option<PendingExtinf> = None;
     let mut sticky_group: Option<String> = None;
+    // Playlist-level catch-up defaults from `#EXTM3U` (per-channel
+    // attributes win). `catchup="7"` is a depth, `catchup="shift"`
+    // a scheme — both spellings exist in the wild.
+    let mut header_catchup_days: Option<u32> = None;
+    let mut header_catchup_source: Option<String> = None;
+    let mut header_catchup_type: Option<String> = None;
     let mut seen_ids: HashMap<String, usize> = HashMap::new();
 
     let push_channel = |channels: &mut Vec<Channel>,
@@ -948,6 +1007,24 @@ pub fn parse_m3u(text: &str) -> Playlist {
                     epg_url = Some(first.to_string());
                 }
             }
+            header_catchup_source =
+                attr(&attrs, &["catchup-source"]).map(str::to_string);
+            header_catchup_type =
+                attr(&attrs, &["catchup-type"]).map(|t| t.to_ascii_lowercase());
+            header_catchup_days = attr(&attrs, &["catchup-days", "timeshift"])
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|&d| d > 0);
+            if let Some(raw) = attr(&attrs, &["catchup"]) {
+                match raw.parse::<u32>() {
+                    Ok(days) if days > 0 => {
+                        header_catchup_days.get_or_insert(days);
+                    }
+                    _ => {
+                        header_catchup_type
+                            .get_or_insert_with(|| raw.to_ascii_lowercase());
+                    }
+                }
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
@@ -967,6 +1044,15 @@ pub fn parse_m3u(text: &str) -> Playlist {
                 catchup_days: attr(&attrs, &["catchup-days", "timeshift", "catchup"])
                     .and_then(|n| n.parse::<u32>().ok())
                     .filter(|&d| d > 0),
+                catchup_source: attr(&attrs, &["catchup-source"]).map(str::to_string),
+                catchup_type: attr(&attrs, &["catchup-type"])
+                    .map(|t| t.to_ascii_lowercase())
+                    .or_else(|| {
+                        // `catchup="shift"` (non-numeric) is a scheme.
+                        attr(&attrs, &["catchup"])
+                            .filter(|v| v.parse::<u32>().is_err())
+                            .map(|t| t.to_ascii_lowercase())
+                    }),
                 headers: Vec::new(),
             });
             continue;
@@ -1039,7 +1125,9 @@ pub fn parse_m3u(text: &str) -> Playlist {
         channel.logo_url = p.logo;
         channel.epg_id = p.tvg_id;
         channel.number = p.number;
-        channel.catchup_days = p.catchup_days;
+        channel.catchup_days = p.catchup_days.or(header_catchup_days);
+        channel.catchup_source = p.catchup_source.or_else(|| header_catchup_source.clone());
+        channel.catchup_type = p.catchup_type.or_else(|| header_catchup_type.clone());
         channel.url = Some(url);
         channel.headers = p.headers;
         channel.headers.extend(pipe_headers);
@@ -1910,6 +1998,78 @@ impl XtreamConfig {
             ],
         )
     }
+    /// Simple data table for one stream: the full EPG including
+    /// past programmes with `has_archive` flags — the catch-up
+    /// guide source (short EPG only looks forward). Secret URL.
+    pub fn simple_epg_url(&self, stream_id: i64) -> String {
+        self.player_api_url(
+            Some("get_simple_data_table"),
+            &[("stream_id", &stream_id.to_string())],
+        )
+    }
+    /// Canonical Xtream timeshift (archive) URL:
+    /// `{base}/timeshift/{user}/{pass}/{minutes}/{yyyy-MM-dd:HH-mm}/{id}.{ext}`.
+    /// The stamp is panel-local time, so `panel_offset_secs`
+    /// (panel clock minus UTC, see
+    /// [`XtreamAccount::panel_offset_secs`]) is added to the UTC
+    /// start before formatting. CONTAINS THE PASSWORD.
+    pub fn timeshift_url(
+        &self,
+        stream_id: i64,
+        start_unix: i64,
+        end_unix: i64,
+        ext: &str,
+        panel_offset_secs: i64,
+    ) -> String {
+        let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let ext = if ext.is_empty() { "ts".to_string() } else { ext };
+        let minutes = ((end_unix - start_unix).max(60) + 59) / 60;
+        format!(
+            "{}/timeshift/{}/{}/{}/{}/{}.{}",
+            self.base_url,
+            percent_encode(&self.username),
+            percent_encode(&self.password),
+            minutes,
+            format_timeshift_stamp(start_unix + panel_offset_secs),
+            stream_id,
+            ext
+        )
+    }
+    /// Ordered timeshift candidates, canonical form first. The
+    /// caller tries them in order and stops at the first that
+    /// answers — a ladder, never a blind retry of the same URL:
+    /// canonical, alternate container, un-shifted stamp (when a
+    /// panel offset was applied), then the legacy
+    /// `streaming/timeshift.php` form some panels still serve.
+    pub fn timeshift_urls(
+        &self,
+        stream_id: i64,
+        start_unix: i64,
+        end_unix: i64,
+        ext: &str,
+        panel_offset_secs: i64,
+    ) -> Vec<String> {
+        let minutes = ((end_unix - start_unix).max(60) + 59) / 60;
+        let alt_ext = if ext.eq_ignore_ascii_case("m3u8") { "ts" } else { "m3u8" };
+        let mut urls = vec![
+            self.timeshift_url(stream_id, start_unix, end_unix, ext, panel_offset_secs),
+            self.timeshift_url(stream_id, start_unix, end_unix, alt_ext, panel_offset_secs),
+        ];
+        if panel_offset_secs != 0 {
+            urls.push(self.timeshift_url(stream_id, start_unix, end_unix, ext, 0));
+        }
+        urls.push(format!(
+            "{}/streaming/timeshift.php?username={}&password={}&stream={}&start={}&duration={}",
+            self.base_url,
+            percent_encode(&self.username),
+            percent_encode(&self.password),
+            stream_id,
+            format_timeshift_stamp(start_unix + panel_offset_secs).replace(':', "-"),
+            minutes
+        ));
+        urls.dedup();
+        urls
+    }
     /// Full XMLTV guide. CONTAINS CREDENTIALS, same rules as above.
     pub fn xmltv_url(&self) -> String {
         format!(
@@ -1967,6 +2127,17 @@ pub struct XtreamAccount {
     pub active_cons: Option<u32>,
     pub allowed_output_formats: Vec<String>,
     pub is_trial: bool,
+    /// Panel clock as a unix instant (`server_info.timestamp_now`),
+    /// when the panel reports it.
+    #[serde(default)]
+    pub server_time_unix: Option<i64>,
+    /// Panel wall-clock (`server_info.time_now`, zone-less) read as
+    /// civil time; with the local clock this yields the panel's
+    /// UTC offset for timeshift stamps.
+    #[serde(default)]
+    pub server_naive_unix: Option<i64>,
+    #[serde(default)]
+    pub server_timezone: Option<String>,
 }
 
 impl XtreamAccount {
@@ -1982,6 +2153,14 @@ impl XtreamAccount {
             (Some(max), Some(active)) => Some(active < max),
             _ => None,
         }
+    }
+    /// Panel clock offset from UTC in seconds, for formatting
+    /// timeshift stamps in panel-local time. From the zone-less
+    /// `time_now` when present (rounded to the nearest quarter
+    /// hour — real zone offsets are), else 0. Clamped to ±14h so
+    /// a broken panel clock cannot shift archive requests by days.
+    pub fn panel_offset_secs(&self, local_now_unix: i64) -> i64 {
+        panel_clock_offset_secs(self.server_naive_unix, local_now_unix)
     }
     /// Preferred stream extension from `allowed_output_formats`.
     pub fn preferred_ext(&self) -> &'static str {
@@ -2003,6 +2182,16 @@ impl XtreamAccount {
     }
 }
 
+/// Panel UTC offset from its zone-less wall clock: naive panel
+/// time minus local unix time, rounded to a quarter hour and
+/// clamped to ±14h. `None` (panel said nothing) means UTC.
+pub fn panel_clock_offset_secs(server_naive_unix: Option<i64>, local_now_unix: i64) -> i64 {
+    let Some(naive) = server_naive_unix else { return 0 };
+    let raw = naive - local_now_unix;
+    let rounded = (raw as f64 / 900.0).round() as i64 * 900;
+    rounded.clamp(-14 * 3600, 14 * 3600)
+}
+
 /// Parse the account response. `auth: 0` (or a missing `user_info`)
 /// is an honest [`IptvError::AuthRejected`], not an empty account.
 pub fn parse_xtream_account(v: &serde_json::Value) -> IptvResult<XtreamAccount> {
@@ -2021,6 +2210,7 @@ pub fn parse_xtream_account(v: &serde_json::Value) -> IptvResult<XtreamAccount> 
                 .collect()
         })
         .unwrap_or_default();
+    let server = v.get("server_info");
     Ok(XtreamAccount {
         status: jstr(info, "status").unwrap_or_default(),
         exp_date_unix: ji64(info, "exp_date").filter(|&t| t > 0),
@@ -2028,6 +2218,13 @@ pub fn parse_xtream_account(v: &serde_json::Value) -> IptvResult<XtreamAccount> 
         active_cons: ju32(info, "active_cons"),
         allowed_output_formats: allowed,
         is_trial: jbool(info, "is_trial"),
+        server_time_unix: server
+            .and_then(|s| ji64(s, "timestamp_now"))
+            .filter(|&t| t > 0),
+        server_naive_unix: server
+            .and_then(|s| jstr(s, "time_now"))
+            .and_then(|t| naive_datetime_to_unix(&t)),
+        server_timezone: server.and_then(|s| jstr(s, "timezone")),
     })
 }
 
@@ -2269,6 +2466,9 @@ fn channel_from_fields(
     channel.epg_id = fields.epg_id;
     channel.number = fields.number;
     channel.catchup_days = fields.catchup_days;
+    if channel.catchup_days.is_some() {
+        channel.catchup_type = Some("xtream".to_string());
+    }
     if let Some(config) = config {
         channel.url = Some(match fields.direct_source {
             Some(direct) if direct.starts_with("http") => direct,
@@ -2515,6 +2715,11 @@ pub struct EpgProgram {
     pub description: Option<String>,
     pub start_unix: i64,
     pub end_unix: i64,
+    /// The provider keeps an archive recording of this programme
+    /// (Xtream `has_archive`, Stalker `tv_archive`). Past
+    /// programmes without it are guide history only.
+    #[serde(default)]
+    pub has_archive: bool,
 }
 
 impl EpgProgram {
@@ -2582,10 +2787,30 @@ pub fn parse_xtream_short_epg(v: &serde_json::Value, channel_id: &str) -> Vec<Ep
                     .filter(|d| !d.is_empty()),
                 start_unix: start,
                 end_unix: end,
+                has_archive: jbool(row, "has_archive"),
             })
         })
         .collect();
     programs.sort_by_key(|p| p.start_unix);
+    programs
+}
+
+/// `get_simple_data_table` → programmes including the past week,
+/// each flagged with `has_archive` when the panel recorded it.
+/// Same base64 title/description convention as short EPG; rows
+/// are sorted, deduped and capped so a broken panel cannot flood
+/// the guide panel. This is the Xtream catch-up guide source.
+pub fn parse_xtream_simple_epg(v: &serde_json::Value, channel_id: &str) -> Vec<EpgProgram> {
+    let mut programs = parse_xtream_short_epg(v, channel_id);
+    programs.dedup_by(|a, b| {
+        a.start_unix == b.start_unix && a.end_unix == b.end_unix && a.title == b.title
+    });
+    // Keep the most recent slice when capped: drop oldest past
+    // first, never the upcoming tail.
+    const CAP: usize = 512;
+    if programs.len() > CAP {
+        programs.drain(..programs.len() - CAP);
+    }
     programs
 }
 
@@ -2886,6 +3111,9 @@ fn parse_xmltv_inner(text: &str, window: Option<(i64, i64)>, cap: usize) -> Xmlt
             description: pick_localized(xml_child_text(body, "desc")),
             start_unix: start,
             end_unix: end,
+            // XMLTV carries no archive flag; catch-up availability
+            // comes from the channel's advertised depth instead.
+            has_archive: false,
         });
     }
     guide
@@ -3396,6 +3624,46 @@ impl StalkerConfig {
         )
     }
 
+    /// Whole-portal guide: `type=itv&action=get_epg_info` for the
+    /// next `period_hours`. Big answer — the caller caps bytes and
+    /// prunes to the rolling window before retaining anything.
+    pub fn epg_info_request(
+        &self,
+        session: &StalkerSession,
+        period_hours: u32,
+    ) -> StalkerRequest {
+        self.request(
+            &[
+                ("type", "itv"),
+                ("action", "get_epg_info"),
+                ("period", &period_hours.clamp(1, 24 * 7).to_string()),
+                ("JsHttpRequest", "1-xml"),
+            ],
+            Some(&session.token),
+        )
+    }
+
+    /// One channel's guide: `type=itv&action=get_short_epg`
+    /// (`size` programmes around now, past ones included on
+    /// archive portals). The per-channel catch-up guide source.
+    pub fn short_epg_request(
+        &self,
+        session: &StalkerSession,
+        channel_id: &str,
+        size: u32,
+    ) -> StalkerRequest {
+        self.request(
+            &[
+                ("type", "itv"),
+                ("action", "get_short_epg"),
+                ("ch_id", channel_id),
+                ("size", &size.clamp(1, 200).to_string()),
+                ("JsHttpRequest", "1-xml"),
+            ],
+            Some(&session.token),
+        )
+    }
+
     /// Exchange a channel `cmd` for a playable (often temporary,
     /// load-balanced) URL: `type=itv&action=create_link`.
     /// The cmd may embed tokens: fetch, never log.
@@ -3637,6 +3905,9 @@ pub fn parse_stalker_channels(
         });
         channel.catchup_days = ju32(row, "tv_archive_duration")
             .filter(|&d| d > 0 && jbool(row, "enable_tv_archive"));
+        if channel.catchup_days.is_some() {
+            channel.catchup_type = Some("stalker".to_string());
+        }
         if let Some(cmd) = jstr(row, "cmd") {
             let tmp_link = jbool(row, "use_http_tmp_link") || jbool(row, "use_load_balancing");
             match stalker_cmd_url(&cmd) {
@@ -3655,6 +3926,318 @@ pub fn parse_stalker_channels(
 pub fn parse_stalker_create_link(v: &serde_json::Value) -> Option<String> {
     let js = v.get("js").unwrap_or(v);
     jstr(js, "cmd").and_then(|cmd| stalker_cmd_url(&cmd))
+}
+
+/// One Stalker EPG row → programme. Portals mix unix timestamps,
+/// zone-less `YYYY-MM-DD HH:MM:SS` strings and several title/desc
+/// key spellings; unparseable times skip the row, never guess.
+fn stalker_programme(row: &serde_json::Value, fallback_channel: &str) -> Option<EpgProgram> {
+    let time_of = |ts_key: &str, str_key: &str| -> Option<i64> {
+        ji64(row, ts_key)
+            .filter(|&t| t > 0)
+            .or_else(|| jstr(row, str_key).and_then(|s| {
+                s.trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&t| t > 0)
+                    .or_else(|| naive_datetime_to_unix(&s))
+            }))
+    };
+    let start = time_of("start_timestamp", "start")?;
+    let end = time_of("stop_timestamp", "end")
+        .or_else(|| time_of("end_timestamp", "stop"))?;
+    if end <= start {
+        return None;
+    }
+    Some(EpgProgram {
+        channel_id: jid(row, "ch_id")
+            .or_else(|| jid(row, "channel_id"))
+            .unwrap_or_else(|| fallback_channel.to_string()),
+        title: jstr(row, "name")
+            .or_else(|| jstr(row, "title"))
+            .unwrap_or_default(),
+        description: jstr(row, "descr")
+            .or_else(|| jstr(row, "description"))
+            .filter(|d| !d.is_empty()),
+        start_unix: start,
+        end_unix: end,
+        has_archive: jbool(row, "tv_archive") || jbool(row, "has_archive"),
+    })
+}
+
+/// `get_short_epg` answer (`js.data[]` / `js[]`) for one channel,
+/// sorted by start.
+pub fn parse_stalker_short_epg(v: &serde_json::Value, channel_id: &str) -> Vec<EpgProgram> {
+    let Some(rows) = jarray(v, &["data"]) else {
+        return Vec::new();
+    };
+    let mut programs: Vec<EpgProgram> = rows
+        .iter()
+        .filter_map(|row| stalker_programme(row, channel_id))
+        .collect();
+    programs.sort_by_key(|p| p.start_unix);
+    programs
+}
+
+/// `get_epg_info` answer: `js.data` is usually a map of channel
+/// id → programme rows (a flat array also occurs). Retention is
+/// capped at [`MAX_EPG_PROGRAMMES`] during the parse — the caller
+/// byte-caps the download and prunes to the rolling window, so a
+/// huge portal guide never lands whole in memory twice.
+pub fn parse_stalker_epg_info(v: &serde_json::Value) -> Vec<EpgProgram> {
+    let mut programs: Vec<EpgProgram> = Vec::new();
+    let js = v.get("js").unwrap_or(v);
+    match js.get("data") {
+        Some(serde_json::Value::Object(map)) => {
+            for (channel_id, rows) in map {
+                let Some(rows) = rows.as_array() else { continue };
+                for row in rows {
+                    if programs.len() >= MAX_EPG_PROGRAMMES {
+                        return programs;
+                    }
+                    if let Some(p) = stalker_programme(row, channel_id) {
+                        programs.push(p);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(rows) = jarray(v, &["data"]) {
+                for row in rows.iter().take(MAX_EPG_PROGRAMMES) {
+                    if let Some(p) = stalker_programme(row, "") {
+                        if !p.channel_id.is_empty() {
+                            programs.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    programs
+}
+
+// ------------------------------------------------------------- catch-up
+//
+// Archive URL construction for the schemes providers declare.
+// Ideas follow the conventions Tuvora (GPL-3.0) documents for
+// M3U/Xtream catch-up; the implementation here is EMBER's own.
+
+/// Substitute catch-up template placeholders: `{utc}`/`{start}`
+/// (programme start, unix), `{end}`, `{duration}` (seconds),
+/// `{utcend}`, `{lutc}`/`{now}` (request time). Unknown
+/// placeholders are left untouched rather than guessed.
+fn fill_catchup_template(template: &str, start: i64, end: i64, now: i64) -> String {
+    template
+        .replace("{utcend}", &end.to_string())
+        .replace("{utc}", &start.to_string())
+        .replace("{start}", &start.to_string())
+        .replace("{end}", &end.to_string())
+        .replace("{duration}", &(end - start).max(0).to_string())
+        .replace("{lutc}", &now.to_string())
+        .replace("{now}", &now.to_string())
+}
+
+/// Flussonic archive form of a live URL:
+/// `…/index.m3u8` → `…/archive-{start}-{duration}.m3u8`
+/// (query string preserved). Also used on a fresh Stalker
+/// `create_link` URL, whose portals are usually Flussonic-backed.
+pub fn flussonic_archive_url(live_url: &str, start: i64, end: i64) -> Option<String> {
+    let (base, query) = match live_url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (live_url, None),
+    };
+    let duration = (end - start).max(1);
+    let archived = if let Some(stripped) = base.strip_suffix("index.m3u8") {
+        format!("{stripped}archive-{start}-{duration}.m3u8")
+    } else if let Some(stripped) = base.strip_suffix(".m3u8") {
+        format!("{stripped}-archive-{start}-{duration}.m3u8")
+    } else {
+        return None;
+    };
+    Some(match query {
+        Some(q) if !q.is_empty() => format!("{archived}?{q}"),
+        _ => archived,
+    })
+}
+
+/// Xtream-style timeshift derived from a live URL path
+/// (`…/live/{user}/{pass}/{id}.{ext}` →
+/// `…/timeshift/{user}/{pass}/{minutes}/{stamp}/{id}.{ext}`),
+/// for M3U entries that declare `catchup-type="xc"`. The stamp is
+/// UTC here; account playlists use [`XtreamConfig::timeshift_urls`]
+/// with the panel offset instead.
+fn xc_archive_url(live_url: &str, start: i64, end: i64) -> Option<String> {
+    let (scheme, rest) = live_url.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // …/live/{user}/{pass}/{id}.{ext} — user/pass/id are the last
+    // three segments after the literal `live`.
+    let live_at = segments.iter().rposition(|s| *s == "live")?;
+    let tail = &segments[live_at + 1..];
+    if tail.len() != 3 {
+        return None;
+    }
+    let prefix = if live_at == 0 {
+        String::new()
+    } else {
+        format!("/{}", segments[..live_at].join("/"))
+    };
+    let minutes = ((end - start).max(60) + 59) / 60;
+    Some(format!(
+        "{scheme}://{authority}{prefix}/timeshift/{}/{}/{minutes}/{}/{}",
+        tail[0],
+        tail[1],
+        format_timeshift_stamp(start),
+        tail[2]
+    ))
+}
+
+/// Archive URL for one past programme on an M3U channel, by its
+/// declared scheme:
+///
+/// * `default` (or a bare `catchup-source` template): the
+///   template with `{utc}`/`{start}`/`{end}`/`{duration}` filled;
+///   without a template, `?utc={start}&lutc={now}` appended.
+/// * `append`: the filled source appended to the live URL.
+/// * `shift`: `?utc={start}&lutc={now}` on the live URL.
+/// * `flussonic`: [`flussonic_archive_url`] (or the template).
+/// * `xc`: Xtream timeshift derived from the live URL path.
+///
+/// `None` when the channel declares no catch-up at all or the
+/// programme is not in the past — never an invented URL.
+pub fn m3u_catchup_url(
+    channel: &Channel,
+    start_unix: i64,
+    end_unix: i64,
+    now_unix: i64,
+) -> Option<String> {
+    if end_unix <= start_unix || start_unix >= now_unix {
+        return None;
+    }
+    let live = channel.url.as_deref().filter(|u| !u.is_empty());
+    let source = channel
+        .catchup_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = channel
+        .catchup_type
+        .as_deref()
+        .unwrap_or(if source.is_some() { "default" } else { "" })
+        .to_ascii_lowercase();
+    if kind.is_empty() && channel.catchup_days.is_none() {
+        return None;
+    }
+    let shift_url = |live: &str| {
+        let sep = if live.contains('?') { '&' } else { '?' };
+        format!("{live}{sep}utc={start_unix}&lutc={now_unix}")
+    };
+    match kind.as_str() {
+        "append" => {
+            let live = live?;
+            match source {
+                Some(template) => Some(format!(
+                    "{live}{}",
+                    fill_catchup_template(template, start_unix, end_unix, now_unix)
+                )),
+                None => Some(shift_url(live)),
+            }
+        }
+        "shift" => live.map(shift_url),
+        "flussonic" => match source {
+            Some(template) => Some(fill_catchup_template(
+                template,
+                start_unix,
+                end_unix,
+                now_unix,
+            )),
+            None => live.and_then(|u| flussonic_archive_url(u, start_unix, end_unix)),
+        },
+        "xc" => live.and_then(|u| xc_archive_url(u, start_unix, end_unix)),
+        // "default" and anything unrecognised with a template:
+        // fill it; without one, the shift query is the de-facto
+        // default panels honour.
+        _ => match source {
+            Some(template) => Some(fill_catchup_template(
+                template,
+                start_unix,
+                end_unix,
+                now_unix,
+            )),
+            None => live.map(shift_url),
+        },
+    }
+}
+
+/// Channel list ordering chosen by the owner. `Provider` keeps
+/// playlist order (the default); the other two are stable sorts
+/// over the already-filtered index list, so pagination windows
+/// and the filter cache stay index-based.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelSort {
+    #[default]
+    Provider,
+    Number,
+    Name,
+}
+
+impl ChannelSort {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "number" => ChannelSort::Number,
+            "name" => ChannelSort::Name,
+            _ => ChannelSort::Provider,
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            ChannelSort::Provider => "provider",
+            ChannelSort::Number => "number",
+            ChannelSort::Name => "name",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            ChannelSort::Provider => ChannelSort::Number,
+            ChannelSort::Number => ChannelSort::Name,
+            ChannelSort::Name => ChannelSort::Provider,
+        }
+    }
+}
+
+/// Stable-sort filtered channel indices in place. Name keys are
+/// normalized once per index (not per comparison).
+pub fn sort_channel_indices(channels: &[Channel], indices: &mut [usize], sort: ChannelSort) {
+    match sort {
+        ChannelSort::Provider => {}
+        ChannelSort::Number => {
+            indices.sort_by_key(|&i| {
+                channels
+                    .get(i)
+                    .and_then(|c| c.number)
+                    .unwrap_or(u32::MAX)
+            });
+        }
+        ChannelSort::Name => {
+            let mut keyed: Vec<(String, usize)> = indices
+                .iter()
+                .map(|&i| {
+                    (
+                        channels
+                            .get(i)
+                            .map(|c| normalize_search(&c.name))
+                            .unwrap_or_default(),
+                        i,
+                    )
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            for (slot, (_, i)) in indices.iter_mut().zip(keyed) {
+                *slot = i;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------- health check
@@ -5073,4 +5656,193 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn m3u_catchup_attrs_header_defaults_and_secrecy() {
+        let pl = parse_m3u(
+            "#EXTM3U catchup=\"shift\" catchup-days=\"3\" x-tvg-url=\"http://e.example/g.xml\"\n\
+             #EXTINF:-1 tvg-id=\"a\" catchup-type=\"default\" catchup-source=\"http://cdn.example/a/{utc}/{duration}.ts?token=sekrit\" catchup-days=\"7\",قناة أ\n\
+             http://cdn.example/live/a.m3u8\n\
+             #EXTINF:-1 tvg-id=\"b\",قناة ب\n\
+             http://cdn.example/live/b.m3u8\n",
+        );
+        let a = &pl.channels[0];
+        assert_eq!(a.catchup_days, Some(7));
+        assert_eq!(a.catchup_type.as_deref(), Some("default"));
+        assert!(a.catchup_source.as_deref().unwrap().contains("{utc}"));
+        // Header defaults reach channels without their own attrs.
+        let b = &pl.channels[1];
+        assert_eq!(b.catchup_days, Some(3));
+        assert_eq!(b.catchup_type.as_deref(), Some("shift"));
+        // The source template may carry a token: never serialized,
+        // never in Debug.
+        let json = serde_json::to_string(&pl).unwrap();
+        assert!(!json.contains("sekrit"), "{json}");
+        assert!(!json.contains("catchup-source"));
+        assert!(!format!("{a:?}").contains("sekrit"));
+        assert!(a.has_catchup() && b.has_catchup());
+    }
+
+    #[test]
+    fn m3u_catchup_url_schemes() {
+        let (start, end, now) = (1_700_000_000, 1_700_003_600, 1_700_100_000);
+        let mut ch = Channel::new("m3u:1", "قناة");
+        ch.url = Some("http://cdn.example/live/index.m3u8?tok=x".into());
+        // No declaration -> no invented URL.
+        assert_eq!(m3u_catchup_url(&ch, start, end, now), None);
+        // Template (default).
+        ch.catchup_source =
+            Some("http://cdn.example/arch/{utc}-{end}-{duration}.ts".into());
+        assert_eq!(
+            m3u_catchup_url(&ch, start, end, now).unwrap(),
+            "http://cdn.example/arch/1700000000-1700003600-3600.ts"
+        );
+        // Append.
+        ch.catchup_type = Some("append".into());
+        ch.catchup_source = Some("?utc={start}&lutc={now}".into());
+        assert_eq!(
+            m3u_catchup_url(&ch, start, end, now).unwrap(),
+            "http://cdn.example/live/index.m3u8?tok=x?utc=1700000000&lutc=1700100000"
+        );
+        // Shift.
+        ch.catchup_type = Some("shift".into());
+        ch.catchup_source = None;
+        ch.url = Some("http://cdn.example/live/a.ts".into());
+        assert_eq!(
+            m3u_catchup_url(&ch, start, end, now).unwrap(),
+            "http://cdn.example/live/a.ts?utc=1700000000&lutc=1700100000"
+        );
+        // Flussonic.
+        ch.catchup_type = Some("flussonic".into());
+        ch.url = Some("http://cdn.example/ch/index.m3u8".into());
+        assert_eq!(
+            m3u_catchup_url(&ch, start, end, now).unwrap(),
+            "http://cdn.example/ch/archive-1700000000-3600.m3u8"
+        );
+        // XC derived from the live path.
+        ch.catchup_type = Some("xc".into());
+        ch.url = Some("http://h.example:8080/live/u/p/42.ts".into());
+        let url = m3u_catchup_url(&ch, start, end, now).unwrap();
+        assert!(url.starts_with("http://h.example:8080/timeshift/u/p/60/"), "{url}");
+        assert!(url.ends_with("/42.ts"), "{url}");
+        // Future programme -> None.
+        assert_eq!(m3u_catchup_url(&ch, now + 60, now + 3600, now), None);
+    }
+
+    #[test]
+    fn xtream_timeshift_ladder_and_panel_offset() {
+        let cfg = XtreamConfig::new("http://h.example:8080", "u", "p").unwrap();
+        // 2023-11-14 22:13:20 UTC; panel at +03:00.
+        let start = 1_700_000_000;
+        let urls = cfg.timeshift_urls(42, start, start + 3600, "ts", 3 * 3600);
+        assert_eq!(
+            urls[0],
+            "http://h.example:8080/timeshift/u/p/60/2023-11-15:01-13/42.ts"
+        );
+        assert!(urls[1].ends_with("/42.m3u8"), "{}", urls[1]);
+        assert!(urls[2].contains("/2023-11-14:22-13/"), "{}", urls[2]);
+        assert!(urls[3].contains("streaming/timeshift.php"), "{}", urls[3]);
+        // Simple-table URL carries the action, never logged.
+        assert!(cfg.simple_epg_url(42).contains("get_simple_data_table"));
+        // Panel offset: naive wall clock 3h ahead of UTC, rounded
+        // to the quarter hour and clamped.
+        assert_eq!(
+            panel_clock_offset_secs(Some(start + 3 * 3600 + 120), start),
+            3 * 3600
+        );
+        assert_eq!(panel_clock_offset_secs(None, start), 0);
+        assert_eq!(
+            panel_clock_offset_secs(Some(start + 99 * 3600), start),
+            14 * 3600
+        );
+        // Civil round-trip.
+        assert_eq!(unix_to_civil_utc(start), (2023, 11, 14, 22, 13, 20));
+        assert_eq!(format_timeshift_stamp(start), "2023-11-14:22-13");
+    }
+
+    #[test]
+    fn xtream_simple_epg_has_archive_and_account_server_clock() {
+        let v = json!({"epg_listings": [
+            {"title": "T2xk", "description": "RGVzYw==", "start_timestamp": 1700000000,
+             "stop_timestamp": 1700003600, "has_archive": 1},
+            {"title": "T2xk", "description": "RGVzYw==", "start_timestamp": 1700000000,
+             "stop_timestamp": 1700003600, "has_archive": 1},
+            {"title": "TmV3", "start_timestamp": 1700003600,
+             "stop_timestamp": 1700007200, "has_archive": 0}
+        ]});
+        let programs = parse_xtream_simple_epg(&v, "ch1");
+        assert_eq!(programs.len(), 2); // deduped
+        assert_eq!(programs[0].title, "Old");
+        assert!(programs[0].has_archive);
+        assert!(!programs[1].has_archive);
+
+        let account = parse_xtream_account(&json!({
+            "user_info": {"auth": 1, "status": "Active", "exp_date": "1893456000",
+                          "max_connections": "2", "active_cons": 1},
+            "server_info": {"time_now": "2026-12-14 15:00:00",
+                            "timestamp_now": 1797253200, "timezone": "Asia/Riyadh"}
+        }))
+        .unwrap();
+        assert_eq!(account.server_timezone.as_deref(), Some("Asia/Riyadh"));
+        assert_eq!(account.server_time_unix, Some(1797253200));
+        // Naive 15:00 read as UTC minus local noon UTC = +3h.
+        let noon_utc = naive_datetime_to_unix("2026-12-14 12:00:00").unwrap();
+        assert_eq!(account.panel_offset_secs(noon_utc), 3 * 3600);
+    }
+
+    #[test]
+    fn stalker_epg_requests_and_parsers() {
+        let sc = StalkerConfig::new("http://portal.example", "00:1A:79:00:00:01").unwrap();
+        let session = StalkerSession { token: "tok".into(), random: None };
+        let info = sc.epg_info_request(&session, 48);
+        assert!(info.url.contains("action=get_epg_info"), "{}", info.url);
+        assert!(info.url.contains("period=48"));
+        let short = sc.short_epg_request(&session, "123", 50);
+        assert!(short.url.contains("action=get_short_epg"));
+        assert!(short.url.contains("ch_id=123"));
+        // Token/MAC never in Debug.
+        assert!(!format!("{info:?}").contains("tok"));
+
+        let v = json!({"js": {"data": {"123": [
+            {"name": "قديم", "descr": "وصف", "start_timestamp": 1700000000,
+             "stop_timestamp": 1700003600, "tv_archive": 1},
+            {"name": "تالف", "start": "bad", "end": "bad"}
+        ], "124": [
+            {"name": "آخر", "start": "2023-11-14 23:13:20", "end": "2023-11-15 00:13:20"}
+        ]}}});
+        let programs = parse_stalker_epg_info(&v);
+        assert_eq!(programs.len(), 2);
+        let old = programs.iter().find(|p| p.channel_id == "123").unwrap();
+        assert!(old.has_archive);
+        assert_eq!(old.description.as_deref(), Some("وصف"));
+
+        let short_v = json!({"js": {"data": [
+            {"name": "الآن", "start_timestamp": 1700003600, "stop_timestamp": 1700007200}
+        ]}});
+        let programs = parse_stalker_short_epg(&short_v, "123");
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].channel_id, "123");
+    }
+
+    #[test]
+    fn channel_sort_indices_stable() {
+        let mut channels = vec![
+            Channel::new("a", "ب قناة"),
+            Channel::new("b", "أ قناة"),
+            Channel::new("c", "ج قناة"),
+        ];
+        channels[0].number = Some(30);
+        channels[1].number = None;
+        channels[2].number = Some(10);
+        let mut idx = vec![0, 1, 2];
+        sort_channel_indices(&channels, &mut idx, ChannelSort::Provider);
+        assert_eq!(idx, [0, 1, 2]);
+        sort_channel_indices(&channels, &mut idx, ChannelSort::Number);
+        assert_eq!(idx, [2, 0, 1]); // unnumbered last
+        let mut idx = vec![0, 1, 2];
+        sort_channel_indices(&channels, &mut idx, ChannelSort::Name);
+        assert_eq!(idx, [1, 0, 2]);
+        assert_eq!(ChannelSort::from_key("name"), ChannelSort::Name);
+        assert_eq!(ChannelSort::Provider.next(), ChannelSort::Number);
+    }
 }

@@ -1,21 +1,23 @@
-EMBER Phase 4 (0.5.0-phase4, app.ember.player, arm64-v8a, minSdk 35).
+EMBER 0.5.3-phase4 (120) — Phase 4 live TV: guide, catch-up, recording
 
-Live TV: user-added M3U / Xtream / Stalker playlists (credentials only
-in the Keystore-encrypted vault, never logged or in the repo),
-channels/groups/search/favorites, XMLTV + short-EPG now/next guide,
-logos via the poster scheduler, playback on the proven
-mediacodec_embed path. Health check is opt-in: Xtream/Stalker exactly
-1 concurrent probe, never during playback, delay between probes, and
-403/429/451 refusal stops the whole run to protect the account.
+التحميل: https://github.com/halhudhli/Ember/releases/download/latest-build/ember-latest.apk
 
-Upcoming: countdown/calendar for library episodes and movies (TMDB,
-Arabic labels, finale flags), series status, release notifications
-(incl. followed actors from the actor page) via inexact alarms, tap a
-release to add it to the calendar, AniList seasonal anime. Toggles for
-live TV, health check and notifications; perf-lab marks for live and
-upcoming fetch times. No TMDB key: countdown explains itself, AniList
-still works.
+ما الذي تغيّر:
+- دليل برامج لكل قناة (الماضي/الآن/التالي مع الوصف وتقدم البرنامج الحالي) من زر التقويم بجانب القناة.
+- تشغيل البرامج الماضية من الأرشيف حيث يعلنه المزود: M3U بأنواعه، Xtream timeshift، وStalker برابط جديد كل مرة.
+- حفظ برنامج ماضٍ على الجهاز يدويًا مع التقدم والإلغاء؛ قوائم HLS تُرفض بصدق ولا تُحفظ كملف وهمي، والمحفوظة تُشغَّل من صف «المحفوظة على الجهاز».
+- دليل EPG يُحفظ على القرص (12 ساعة) ويبقى عند فشل التحديث؛ دليل Stalker صار يُجلب، وXtream يستخدم جدول البيانات الكامل للأرشيف.
+- سطر حساب Xtream (الحالة/الانتهاء/الاتصالات)، ترتيب القنوات (المزود/الرقم/الاسم)، «شوهدت مؤخرًا»، وتنقل سريع للقناة السابقة/التالية.
 
-Test on the MagicPad 3: add a playlist in البث المباشر, browse groups,
-search, favorite a channel, play it; open القادم, enable notifications,
-follow an actor, tap a release for the calendar.
+كيف يُجرَّب على التابلت:
+1. البث المباشر ← زر التقويم بجانب قناة فيها أرشيف ← المتوقع: لوحة دليل فيها برامج ماضية وحالية وقادمة.
+2. برنامج ماضٍ ← «تشغيل من الأرشيف» ← المتوقع: يبدأ التشغيل من بداية البرنامج.
+3. برنامج ماضٍ ← «حفظ على الجهاز» ← المتوقع: تقدم بالميغابايت ثم يظهر في «المحفوظة على الجهاز» ويُشغَّل بلمسة.
+4. زر الترتيب يبدّل المزود/الرقم/الاسم؛ «القناة التالية» تنقل لقناة أخرى؛ القنوات المشغّلة تظهر في «شوهدت مؤخرًا».
+5. الإعدادات ← التشخيص ← مختبر الأداء ← مشاركة التقرير (بعد الجولة).
+
+المفاتيح الجديدة: أرشيف البرامج (افتراضيًا: مفعّل)، حفظ البرامج على الجهاز (افتراضيًا: مفعّل، يدوي فقط).
+
+قيود معروفة: لا تعدد شاشات (Multiview) — سطح فيديو واحد بالتصميم؛ حفظ HLS غير ممكن كملف واحد؛ دليل M3U الماضي محدود بما يحتفظ به دليل XMLTV.
+
+تنبيه: لم يُجرَّب هذا الإصدار على التابلت بعد؛ يُعتمد بعد تجربة المالك.

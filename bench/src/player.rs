@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::core::{
 use crate::images::{self, DecodedImage};
 use crate::details::{self, RatingSet, TmdbDetails, TmdbTitle};
 use crate::{
-    CatalogRow, EpisodeItem, LinkItem, LoadState, LoginMode, PlayerWindow, PosterItem,
+    CatalogRow, EpisodeItem, LinkItem, LoadState, LoginMode, PlayerWindow, PosterItem, ProgrammeItem,
     ProfileItem, SourceItem, RowKind, Screen, SeasonGroup, TileItem, TitleMeta, TmdbState,
 };
 
@@ -204,6 +204,17 @@ struct Prefs {
     live_enabled: bool,
     #[serde(default)]
     health_enabled: bool,
+    /// Catch-up archive playback (default on; only ever offered
+    /// where the provider declares an archive).
+    #[serde(default = "default_true")]
+    catchup_enabled: bool,
+    /// Saving archive programmes to the device (default on, but
+    /// strictly manual: nothing records without a tap).
+    #[serde(default = "default_true")]
+    recording_enabled: bool,
+    /// Channel order: "provider" | "number" | "name".
+    #[serde(default)]
+    live_sort: String,
     #[serde(default)]
     notify_enabled: bool,
     #[serde(default)]
@@ -217,6 +228,7 @@ impl Default for Prefs {
         Prefs { profile_index: None, tmdb_prompt_dismissed: false, tmdb_status: String::new(),
             reconnect_trial: false, mdblist_status: String::new(), omdb_status: String::new(),
             live_enabled: true, health_enabled: false, notify_enabled: false,
+            catchup_enabled: true, recording_enabled: true, live_sort: String::new(),
             followed_actors: Vec::new(), notified: HashMap::new() }
     }
 }
@@ -276,6 +288,15 @@ struct NavEntry {
     key: String,
 }
 
+/// One recently played channel (persisted plain: ids + name only,
+/// never a stream URL).
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct RecentChannel {
+    playlist_id: String,
+    channel_id: String,
+    name: String,
+}
+
 /// Filtered live-channel indices cached across publishes. The key
 /// is everything the filter depends on; `fav_version` is folded to
 /// 0 when favourites-only is off so starring a channel does not
@@ -286,6 +307,7 @@ struct LiveFilterCache {
     query: String,
     favorites_only: bool,
     fav_version: u64,
+    sort: String,
     indices: Vec<usize>,
 }
 
@@ -429,6 +451,21 @@ struct AppState {
     /// A delayed logo repaint timer is already running.
     live_logo_publish_scheduled: bool,
     live_logo_last_publish: Option<Instant>,
+    live_account_line: String,
+    live_panel_offset_secs: i64,
+    live_recents: Vec<RecentChannel>,
+    live_recordings: Vec<crate::phase4::RecordingMeta>,
+    guide_open: bool,
+    guide_channel_id: String,
+    guide_channel_name: String,
+    guide_programmes: Vec<crate::iptv::EpgProgram>,
+    guide_state: LoadState,
+    guide_note: String,
+    guide_detail: String,
+    guide_generation: u64,
+    recording_note: String,
+    recording_busy: bool,
+    recording_cancel: Arc<AtomicBool>,
     pending_playlist_kind: String,
     pending_playlist_url: String,
     pending_playlist_user: String,
@@ -528,6 +565,13 @@ impl Default for AppState {
             live_logo_failed: HashSet::new(), live_logo_dirty: false,
             live_logo_more_pending: false,
             live_logo_publish_scheduled: false, live_logo_last_publish: None,
+            live_account_line: String::new(), live_panel_offset_secs: 0,
+            live_recents: Vec::new(), live_recordings: Vec::new(),
+            guide_open: false, guide_channel_id: String::new(), guide_channel_name: String::new(),
+            guide_programmes: Vec::new(), guide_state: LoadState::Empty,
+            guide_note: String::new(), guide_detail: String::new(), guide_generation: 0,
+            recording_note: String::new(), recording_busy: false,
+            recording_cancel: Arc::new(AtomicBool::new(false)),
             pending_playlist_kind: String::new(), pending_playlist_url: String::new(),
             pending_playlist_user: String::new(),
             upcoming_items: Vec::new(), upcoming_anime: Vec::new(),
@@ -5310,7 +5354,8 @@ fn on_logo_done(
 
 fn publish_live(ui: &PlayerWindow, state: &Shared) {
     let (groups, channels, playlists, st, note, fav_only, query, enabled, health,
-         logo_jobs, has_more, more_label) = {
+         logo_jobs, has_more, more_label, account_line, recents, recordings,
+         sort_label, catchup_on, recording_on, recording_note, recording_busy) = {
         let mut s = state.lock().unwrap();
         s.live_logo_last_publish = Some(Instant::now());
         s.live_logo_dirty = false;
@@ -5339,6 +5384,7 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
                 && c.query == s.live_query
                 && c.favorites_only == s.live_favorites_only
                 && c.fav_version == fav_version
+                && c.sort == s.prefs.live_sort
         });
         if !cache_hit {
             let indices: Vec<usize> = match &s.live_playlist {
@@ -5358,12 +5404,21 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
                 }
                 None => Vec::new(),
             };
+            let mut indices = indices;
+            if let Some(pl) = &s.live_playlist {
+                crate::iptv::sort_channel_indices(
+                    &pl.channels,
+                    &mut indices,
+                    crate::iptv::ChannelSort::from_key(&s.prefs.live_sort),
+                );
+            }
             s.live_filter_cache = Some(LiveFilterCache {
                 playlist_gen: s.live_playlist_gen,
                 group: s.live_group.clone(),
                 query: s.live_query.clone(),
                 favorites_only: s.live_favorites_only,
                 fav_version,
+                sort: s.prefs.live_sort.clone(),
                 indices,
             });
         }
@@ -5432,9 +5487,39 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
             });
         }
         s.live_logo_more_pending = logo_more_pending;
+        let recents: Vec<LinkItem> = s
+            .live_recents
+            .iter()
+            .filter(|r| r.playlist_id == s.live_current)
+            .take(12)
+            .map(|r| LinkItem {
+                id: r.channel_id.clone().into(),
+                label: r.name.clone().into(),
+                detail: "".into(),
+            })
+            .collect();
+        let recordings: Vec<LinkItem> = s
+            .live_recordings
+            .iter()
+            .take(20)
+            .map(|r| LinkItem {
+                id: r.id.clone().into(),
+                label: r.title.clone().into(),
+                detail: format!("{} ميغابايت", r.size_bytes / (1024 * 1024)).into(),
+            })
+            .collect();
+        let sort_label = match crate::iptv::ChannelSort::from_key(&s.prefs.live_sort) {
+            crate::iptv::ChannelSort::Provider => "الترتيب: المزود",
+            crate::iptv::ChannelSort::Number => "الترتيب: الرقم",
+            crate::iptv::ChannelSort::Name => "الترتيب: الاسم",
+        }
+        .to_string();
         (groups, channels, playlists, s.live_state, s.live_note.clone(),
          s.live_favorites_only, s.live_query.clone(), s.prefs.live_enabled,
-         s.prefs.health_enabled, logo_jobs, has_more, more_label)
+         s.prefs.health_enabled, logo_jobs, has_more, more_label,
+         s.live_account_line.clone(), recents, recordings, sort_label,
+         s.prefs.catchup_enabled, s.prefs.recording_enabled,
+         s.recording_note.clone(), s.recording_busy)
     };
     ui.set_live_groups(ModelRc::new(VecModel::from(groups)));
     ui.set_live_channels(ModelRc::new(VecModel::from(channels)));
@@ -5449,6 +5534,15 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
     // the live-more callback to LiveScreen (see screens-phase4).
     ui.set_live_has_more(has_more);
     ui.set_live_more_label(more_label.into());
+    ui.set_live_account_line(account_line.into());
+    ui.set_live_recents(ModelRc::new(VecModel::from(recents)));
+    ui.set_live_recordings(ModelRc::new(VecModel::from(recordings)));
+    ui.set_live_sort_label(sort_label.into());
+    ui.set_catchup_enabled(catchup_on);
+    ui.set_recording_enabled(recording_on);
+    ui.set_recording_note(recording_note.into());
+    ui.set_recording_busy(recording_busy);
+    publish_guide(ui, state);
     if !logo_jobs.is_empty() {
         let weak = ui.as_weak();
         for (idx, (key, url)) in logo_jobs.into_iter().enumerate() {
@@ -5468,6 +5562,454 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
                 state.lock().unwrap().live_logo_inflight.remove(&key);
             }
         }
+    }
+}
+
+// ------------------------------------------------ guide / catch-up
+
+fn live_epg_cache_path(playlist_id: &str) -> PathBuf {
+    let key = crate::store::hash_key(playlist_id);
+    crate::store::sibling(&artwork_dir(), &format!("live-epg-{}.json", &key[..16]))
+}
+
+fn live_recents_path() -> PathBuf {
+    crate::store::sibling(&artwork_dir(), "live-recents.json")
+}
+
+fn recordings_index_path() -> PathBuf {
+    crate::store::sibling(&artwork_dir(), "live-recordings.json")
+}
+
+fn recordings_dir() -> PathBuf {
+    if let Some(dir) = bridge::files_dir_path() {
+        return dir.join("recordings");
+    }
+    std::env::temp_dir().join("ember-recordings")
+}
+
+/// Guide panel model from state. Past archive programmes carry
+/// play/save affordances only while their toggles are on and the
+/// provider actually declares an archive for the channel.
+fn publish_guide(ui: &PlayerWindow, state: &Shared) {
+    let (open, name, items, st, note, detail) = {
+        let s = state.lock().unwrap();
+        let now = core::now_unix();
+        let channel_has_catchup = s
+            .live_playlist
+            .as_ref()
+            .and_then(|pl| pl.channel_by_id(&s.guide_channel_id))
+            .is_some_and(|ch| ch.has_catchup());
+        // Display order: live + upcoming first (chronological),
+        // then past programmes newest-first for catch-up. Item ids
+        // remain indices into guide_programmes.
+        let mut order: Vec<usize> = (0..s.guide_programmes.len()).collect();
+        order.sort_by_key(|&i| {
+            let p = &s.guide_programmes[i];
+            if p.end_unix > now {
+                (0, p.start_unix)
+            } else {
+                (1, -p.start_unix)
+            }
+        });
+        let items: Vec<ProgrammeItem> = order
+            .iter()
+            .map(|&i| {
+                let p = &s.guide_programmes[i];
+                let past = p.end_unix <= now;
+                let live = p.is_live_at(now);
+                let archive = past && (p.has_archive || channel_has_catchup);
+                ProgrammeItem {
+                    id: i.to_string().into(),
+                    title: if p.title.is_empty() {
+                        "برنامج".into()
+                    } else {
+                        p.title.clone().into()
+                    },
+                    time_label: crate::phase4::programme_time_label(p, now).into(),
+                    description: p.description.clone().unwrap_or_default().into(),
+                    state_label: if live {
+                        "الآن".into()
+                    } else if past {
+                        "الماضي".into()
+                    } else {
+                        "التالي".into()
+                    },
+                    progress: p.progress_fraction(now).unwrap_or(-1.0),
+                    can_play: archive && s.prefs.catchup_enabled,
+                    can_record: archive && s.prefs.recording_enabled && !s.recording_busy,
+                }
+            })
+            .collect();
+        (
+            s.guide_open,
+            s.guide_channel_name.clone(),
+            items,
+            s.guide_state,
+            s.guide_note.clone(),
+            s.guide_detail.clone(),
+        )
+    };
+    ui.set_guide_open(open);
+    ui.set_guide_channel_name(name.into());
+    ui.set_guide_programmes(ModelRc::new(VecModel::from(items)));
+    ui.set_guide_state(st);
+    ui.set_guide_note(note.into());
+    ui.set_guide_detail(detail.into());
+}
+
+/// Open the guide panel for one channel: cached/bulk programmes
+/// paint immediately, the per-channel catch-up guide (Xtream
+/// simple table / Stalker short EPG) refreshes behind them.
+/// Failure keeps whatever is already shown.
+fn open_guide(ui: &PlayerWindow, state: &Shared, channel_id: &str) {
+    crate::perf::mark("live-guide-open");
+    let (config, channel, generation) = {
+        let mut s = state.lock().unwrap();
+        let config = s
+            .playlists
+            .iter()
+            .find(|p| p.id == s.live_current)
+            .cloned();
+        let channel = s
+            .live_playlist
+            .as_ref()
+            .and_then(|pl| pl.channel_by_id(channel_id).cloned());
+        let Some(channel) = channel else {
+            return;
+        };
+        s.guide_open = true;
+        s.guide_channel_id = channel.id.clone();
+        s.guide_channel_name = channel.name.clone();
+        s.guide_programmes = crate::phase4::guide_programmes_for(&s.live_guide, &channel);
+        s.guide_detail = s
+            .guide_programmes
+            .iter()
+            .find(|p| p.is_live_at(core::now_unix()))
+            .and_then(|p| p.description.clone())
+            .unwrap_or_default();
+        s.guide_note = String::new();
+        s.guide_generation += 1;
+        let fetchable = config
+            .as_ref()
+            .is_some_and(|c| c.kind != crate::iptv::PlaylistKind::M3u);
+        s.guide_state = if fetchable {
+            LoadState::Loading
+        } else if s.guide_programmes.is_empty() {
+            LoadState::Empty
+        } else {
+            LoadState::Ready
+        };
+        (config, channel, s.guide_generation)
+    };
+    publish_live(ui, state);
+    let Some(config) = config else { return };
+    if config.kind == crate::iptv::PlaylistKind::M3u {
+        return;
+    }
+    let state = state.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let result = crate::phase4::fetch_channel_guide(&config, &channel, core::now_unix());
+        {
+            let mut s = state.lock().unwrap();
+            if s.guide_generation != generation || !s.guide_open {
+                return;
+            }
+            match result {
+                Ok(rows) if !rows.is_empty() => {
+                    s.guide_programmes = rows;
+                    s.guide_state = LoadState::Ready;
+                    s.guide_note = String::new();
+                }
+                Ok(_) => {
+                    s.guide_state = if s.guide_programmes.is_empty() {
+                        LoadState::Empty
+                    } else {
+                        LoadState::Ready
+                    };
+                }
+                Err(e) => {
+                    if s.guide_programmes.is_empty() {
+                        s.guide_state = LoadState::Error;
+                        s.guide_note = e;
+                    } else {
+                        // Offline/error with a cached guide: keep it.
+                        s.guide_state = LoadState::Ready;
+                        s.guide_note =
+                            "لا يوجد اتصال — يُعرض الدليل المحفوظ".into();
+                    }
+                }
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                publish_live(&ui, &state);
+            }
+        });
+    });
+}
+
+fn guide_programme_at(
+    state: &Shared,
+    programme_id: &str,
+) -> Option<(
+    crate::phase4::PlaylistConfig,
+    crate::iptv::Channel,
+    crate::iptv::EpgProgram,
+    i64,
+)> {
+    let s = state.lock().unwrap();
+    let index: usize = programme_id.parse().ok()?;
+    let programme = s.guide_programmes.get(index)?.clone();
+    let config = s
+        .playlists
+        .iter()
+        .find(|p| p.id == s.live_current)
+        .cloned()?;
+    let channel = s
+        .live_playlist
+        .as_ref()?
+        .channel_by_id(&s.guide_channel_id)?
+        .clone();
+    Some((config, channel, programme, s.live_panel_offset_secs))
+}
+
+/// Play a past programme from the archive (first ladder URL;
+/// recording is the path that walks the ladder on failure).
+fn play_catchup(state: &Shared, programme_id: &str) {
+    if !state.lock().unwrap().prefs.catchup_enabled {
+        bridge::set_status("أرشيف البرامج متوقف من المفتاح أعلاه".into());
+        return;
+    }
+    let Some((config, channel, programme, offset)) = guide_programme_at(state, programme_id)
+    else {
+        return;
+    };
+    crate::perf::mark("live-catchup-play");
+    std::thread::spawn(move || {
+        match crate::phase4::resolve_catchup_urls(
+            &config,
+            &channel,
+            &programme,
+            offset,
+            core::now_unix(),
+        ) {
+            Ok((urls, headers)) => {
+                let Some(url) = urls.first() else {
+                    bridge::set_status("لا يوجد أرشيف لهذا البرنامج".into());
+                    return;
+                };
+                let headers_json = serde_json::Value::Object(
+                    headers
+                        .into_iter()
+                        .map(|(k, v)| (k, serde_json::Value::String(v)))
+                        .collect(),
+                )
+                .to_string();
+                bridge::clear_sidecar();
+                let title = if programme.title.is_empty() {
+                    channel.name.clone()
+                } else {
+                    format!("{} — {}", channel.name, programme.title)
+                };
+                bridge::play_stream(url, &title, "", &headers_json, "[]", 0.0, "");
+            }
+            Err(e) => bridge::set_status(e),
+        }
+    });
+}
+
+/// Save a past programme to the device (manual only, one at a
+/// time, cancellable, progress in the recording note).
+fn record_programme(ui: &PlayerWindow, state: &Shared, programme_id: &str) {
+    let Some((config, channel, programme, offset)) = guide_programme_at(state, programme_id)
+    else {
+        return;
+    };
+    let cancel = {
+        let mut s = state.lock().unwrap();
+        if !s.prefs.recording_enabled {
+            s.recording_note = "حفظ البرامج متوقف من المفتاح أعلاه".into();
+            drop(s);
+            publish_live(ui, state);
+            return;
+        }
+        if s.recording_busy {
+            return;
+        }
+        s.recording_busy = true;
+        s.recording_cancel = Arc::new(AtomicBool::new(false));
+        s.recording_note = "يُحفظ البرنامج على الجهاز…".into();
+        s.recording_cancel.clone()
+    };
+    crate::perf::mark("live-record-start");
+    publish_live(ui, state);
+    let state = state.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let file_name =
+            crate::phase4::recording_file_name(&programme.title, programme.start_unix);
+        let dest = recordings_dir().join(&file_name);
+        // Record beside the final name; rename only on success so
+        // a failed re-record never destroys the saved copy.
+        let dest_part = dest.with_extension("ts.part");
+        let outcome = crate::phase4::resolve_catchup_urls(
+            &config,
+            &channel,
+            &programme,
+            offset,
+            core::now_unix(),
+        )
+        .map_err(|e| crate::phase4::RecordError {
+            message: e,
+            cancelled: false,
+        })
+        .and_then(|(urls, headers)| {
+            let mut last_mb = u64::MAX;
+            let state2 = state.clone();
+            let weak2 = weak.clone();
+            crate::phase4::record_archive(
+                &urls,
+                &headers,
+                &dest_part,
+                &cancel,
+                &mut move |done, total| {
+                    let mb = done / (1024 * 1024);
+                    if mb == last_mb {
+                        return;
+                    }
+                    last_mb = mb;
+                    {
+                        let mut s = state2.lock().unwrap();
+                        s.recording_note = match total {
+                            Some(t) if t > 0 => format!(
+                                "يُحفظ البرنامج… {} من {} ميغابايت",
+                                mb,
+                                t / (1024 * 1024)
+                            ),
+                            _ => format!("يُحفظ البرنامج… {mb} ميغابايت"),
+                        };
+                    }
+                    let weak3 = weak2.clone();
+                    let state3 = state2.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak3.upgrade() {
+                            publish_live(&ui, &state3);
+                        }
+                    });
+                },
+            )
+        });
+        {
+            let mut s = state.lock().unwrap();
+            s.recording_busy = false;
+            match outcome {
+                Ok(size) => {
+                    let _ = std::fs::rename(&dest_part, &dest);
+                    crate::perf::mark("live-record-done");
+                    let id = crate::store::hash_key(&format!(
+                        "{}:{}:{}",
+                        config.id, channel.id, programme.start_unix
+                    ))[..12]
+                        .to_string();
+                    s.live_recordings.retain(|r| r.id != id);
+                    s.live_recordings.insert(
+                        0,
+                        crate::phase4::RecordingMeta {
+                            id,
+                            title: if programme.title.is_empty() {
+                                channel.name.clone()
+                            } else {
+                                programme.title.clone()
+                            },
+                            channel_name: channel.name.clone(),
+                            playlist_id: config.id.clone(),
+                            channel_id: channel.id.clone(),
+                            start_unix: programme.start_unix,
+                            end_unix: programme.end_unix,
+                            saved_at_unix: core::now_unix(),
+                            file_name,
+                            size_bytes: size,
+                        },
+                    );
+                    s.recording_note = format!(
+                        "حُفظ البرنامج على الجهاز ({} ميغابايت)",
+                        size / (1024 * 1024)
+                    );
+                    let recordings = s.live_recordings.clone();
+                    drop(s);
+                    crate::phase4::save_recordings(&recordings_index_path(), &recordings);
+                }
+                Err(e) => {
+                    s.recording_note = e.message;
+                }
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                publish_live(&ui, &state);
+            }
+        });
+    });
+}
+
+/// Remember a played channel (ids + name only) and persist.
+fn note_recent(state: &Shared, playlist_id: &str, channel: &crate::iptv::Channel) {
+    let recents = {
+        let mut s = state.lock().unwrap();
+        s.live_recents
+            .retain(|r| !(r.playlist_id == playlist_id && r.channel_id == channel.id));
+        s.live_recents.insert(
+            0,
+            RecentChannel {
+                playlist_id: playlist_id.to_string(),
+                channel_id: channel.id.clone(),
+                name: channel.name.clone(),
+            },
+        );
+        s.live_recents.truncate(24);
+        s.live_recents.clone()
+    };
+    std::thread::spawn(move || {
+        crate::store::save_json_atomic(&live_recents_path(), &recents);
+    });
+}
+
+/// Quick zap: play the channel before/after the last played one
+/// in the current filtered+sorted order (wrapping).
+fn zap_channel(state: &Shared, delta: i32) {
+    let target = {
+        let s = state.lock().unwrap();
+        let (Some(pl), Some(cache)) = (&s.live_playlist, &s.live_filter_cache) else {
+            return;
+        };
+        if cache.indices.is_empty() {
+            return;
+        }
+        let last = s
+            .live_recents
+            .iter()
+            .find(|r| r.playlist_id == s.live_current)
+            .and_then(|r| {
+                cache
+                    .indices
+                    .iter()
+                    .position(|&i| pl.channels.get(i).is_some_and(|c| c.id == r.channel_id))
+            });
+        let next = match last {
+            Some(pos) => {
+                (pos as i64 + delta as i64).rem_euclid(cache.indices.len() as i64) as usize
+            }
+            None => 0,
+        };
+        cache
+            .indices
+            .get(next)
+            .and_then(|&i| pl.channels.get(i))
+            .map(|c| c.id.clone())
+    };
+    if let Some(id) = target {
+        play_channel(state, &id);
     }
 }
 
@@ -5505,6 +6047,12 @@ struct LiveSnapshotChannel {
     epg_id: Option<String>,
     #[serde(default)]
     number: Option<u32>,
+    /// Archive depth/scheme only — the catch-up source template
+    /// may carry a token and never lands in the snapshot.
+    #[serde(default)]
+    catchup_days: Option<u32>,
+    #[serde(default)]
+    catchup_type: Option<String>,
 }
 
 /// A logo URL is safe to persist only when it carries no userinfo
@@ -5552,6 +6100,8 @@ fn build_live_snapshot(playlist: &crate::iptv::Playlist) -> LiveSnapshot {
                 logo_url: snapshot_logo_url(&ch.logo_url),
                 epg_id: ch.epg_id.clone(),
                 number: ch.number,
+                catchup_days: ch.catchup_days,
+                catchup_type: ch.catchup_type.clone(),
             })
             .collect(),
     }
@@ -5580,7 +6130,9 @@ fn load_live_snapshot(config: &crate::phase4::PlaylistConfig) -> Option<crate::i
             logo_url: ch.logo_url,
             epg_id: ch.epg_id,
             number: ch.number,
-            catchup_days: None,
+            catchup_days: ch.catchup_days,
+            catchup_source: None,
+            catchup_type: ch.catchup_type,
             url: None,
             resolve_cmd: None,
             headers: Vec::new(),
@@ -5621,6 +6173,17 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
                         s.live_favorites = f;
                     }
                     s.live_fav_version += 1;
+                }
+                {
+                    let recents = crate::store::load_json::<Vec<RecentChannel>>(
+                        &live_recents_path(),
+                    )
+                    .unwrap_or_default();
+                    let recordings =
+                        crate::phase4::load_recordings(&recordings_index_path());
+                    let mut s = state2.lock().unwrap();
+                    s.live_recents = recents;
+                    s.live_recordings = recordings;
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() { refresh_live(&ui, &state2); }
@@ -5674,6 +6237,18 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
             s.live_generation == generation
                 && s.live_playlist.as_ref().is_none_or(|pl| pl.id != config.id)
         };
+        // Cached guide paints with the snapshot; a failed guide
+        // refresh later keeps it instead of blanking now/next.
+        if let Some((guide, _fresh)) =
+            crate::phase4::load_epg_cache(&live_epg_cache_path(&config.id), &config.id, core::now_unix())
+        {
+            let mut s = state.lock().unwrap();
+            if s.live_generation == generation
+                && s.live_playlist.as_ref().is_none_or(|pl| pl.id != config.id)
+            {
+                s.live_guide = guide;
+            }
+        }
         if needs_snapshot {
             if let Some(pl) = load_live_snapshot(&config) {
                 let n = pl.channels.len();
@@ -5683,7 +6258,6 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
                         && s.live_playlist.as_ref().is_none_or(|cur| cur.id != config.id)
                     {
                         s.live_playlist = Some(pl);
-                        s.live_guide.clear();
                         s.live_playlist_gen += 1;
                         s.live_snapshot_only = true;
                         s.live_limit = LIVE_PAGE_SIZE;
@@ -5727,8 +6301,31 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
                         s.live_limit = LIVE_PAGE_SIZE;
                     }
                     snapshot_to_save = Some(build_live_snapshot(&pl));
+                    // Account block is shown, not discarded: status,
+                    // expiry, connections + panel clock offset for
+                    // timeshift stamps.
+                    if let Some(account) = &fetched.account {
+                        s.live_account_line =
+                            crate::phase4::account_info_line(account, core::now_unix());
+                        s.live_panel_offset_secs =
+                            account.panel_offset_secs(core::now_unix());
+                    }
+                    let same_playlist = s
+                        .live_playlist
+                        .as_ref()
+                        .is_some_and(|cur| cur.id == pl.id);
                     s.live_playlist = Some(pl);
-                    s.live_guide.clear();
+                    if !same_playlist {
+                        // Another playlist's guide must not label
+                        // these channels; its own cache loads above
+                        // on the next refresh if present.
+                        s.live_guide.clear();
+                        s.live_account_line = if fetched.account.is_some() {
+                            s.live_account_line.clone()
+                        } else {
+                            String::new()
+                        };
+                    }
                     s.live_playlist_gen += 1;
                     s.live_snapshot_only = false;
                     s.live_state = if n == 0 { LoadState::Empty } else { LoadState::Ready };
@@ -5761,23 +6358,37 @@ fn refresh_live(ui: &PlayerWindow, state: &Shared) {
         });
         // EPG guide arrives behind the channel list; never gates it.
         if let Some(guide_fetch) = guide_fetch {
-            let mut guide = guide_fetch.wait();
-            let installed = {
-                let mut s = state.lock().unwrap();
-                if s.live_generation == generation {
-                    if let Some(pl) = &s.live_playlist {
-                        crate::phase4::prune_guide_to_playlist(&mut guide, pl);
+            // None = fetch failed: keep the previous/cached guide.
+            if let Some(mut guide) = guide_fetch.wait() {
+                let mut cache_to_save = None;
+                let installed = {
+                    let mut s = state.lock().unwrap();
+                    if s.live_generation == generation {
+                        if let Some(pl) = &s.live_playlist {
+                            crate::phase4::prune_guide_to_playlist(&mut guide, pl);
+                        }
+                        cache_to_save = Some(guide.clone());
+                        s.live_guide = guide;
+                        s.live_playlist_gen += 1;
+                        true
+                    } else { false }
+                };
+                if installed {
+                    crate::perf::mark("live-guide-shown");
+                    if let Some(guide) = cache_to_save {
+                        crate::phase4::save_epg_cache(
+                            &live_epg_cache_path(&config.id),
+                            &config.id,
+                            &guide,
+                            core::now_unix(),
+                        );
                     }
-                    s.live_guide = guide;
-                    s.live_playlist_gen += 1;
-                    true
-                } else { false }
-            };
-            if installed {
-                crate::perf::mark("live-guide-shown");
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade() { publish_live(&ui, &state); }
-                });
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() { publish_live(&ui, &state); }
+                    });
+                }
+            } else {
+                crate::perf::mark("live-guide-kept-cache");
             }
         }
     });
@@ -5804,6 +6415,7 @@ fn play_channel(state: &Shared, channel_id: &str) {
         );
         return;
     }
+    note_recent(state, &config.id, &channel);
     std::thread::spawn(move || {
         match crate::phase4::resolve_channel_url(&config, &channel) {
             Ok((url, headers)) => {
@@ -6078,6 +6690,8 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
             s.live_current = s.playlists.first().map(|p| p.id.clone()).unwrap_or_default();
             s.live_playlist = None;
             s.live_guide.clear();
+            s.live_account_line.clear();
+            s.guide_open = false;
             s.live_playlist_gen += 1;
             s.live_snapshot_only = false;
             s.live_limit = LIVE_PAGE_SIZE;
@@ -6088,6 +6702,7 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
             save_playlists(&st2);
             // The removed playlist's metadata snapshot goes too.
             let _ = std::fs::remove_file(live_snapshot_path(&removed));
+            let _ = std::fs::remove_file(live_epg_cache_path(&removed));
         });
         refresh_live(ui, st);
     });
@@ -6193,6 +6808,139 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
                 std::thread::spawn(move || save_prefs(&st2));
                 publish_live(&ui, &state);
                 if on { run_health_check(&ui, &state); }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_sort_toggle(move || {
+            if let Some(ui) = weak.upgrade() {
+                {
+                    let mut s = state.lock().unwrap();
+                    let next = crate::iptv::ChannelSort::from_key(&s.prefs.live_sort).next();
+                    s.prefs.live_sort = next.key().to_string();
+                    s.live_limit = LIVE_PAGE_SIZE;
+                }
+                let st2 = state.clone();
+                std::thread::spawn(move || save_prefs(&st2));
+                publish_live(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_live_zap(move |delta| zap_channel(&state, delta));
+    }
+    {
+        let state = state.clone();
+        ui.on_live_recent_selected(move |id| play_channel(&state, &id));
+    }
+    {
+        let state = state.clone();
+        ui.on_live_recording_selected(move |id| {
+            let meta = state
+                .lock()
+                .unwrap()
+                .live_recordings
+                .iter()
+                .find(|r| r.id == id.as_str())
+                .cloned();
+            if let Some(meta) = meta {
+                let path = recordings_dir().join(&meta.file_name);
+                if path.exists() {
+                    bridge::clear_sidecar();
+                    bridge::play_stream(
+                        &path.to_string_lossy(),
+                        &meta.title,
+                        "",
+                        "{}",
+                        "[]",
+                        0.0,
+                        "",
+                    );
+                } else {
+                    bridge::set_status("الملف المحفوظ غير موجود على الجهاز".into());
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_guide_selected(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                open_guide(&ui, &state, &id);
+            }
+        });
+    }
+    cb!(on_live_guide_close, |ui: &PlayerWindow, st: &Shared| {
+        st.lock().unwrap().guide_open = false;
+        publish_live(ui, st);
+    });
+    cb!(on_live_guide_retry, |ui: &PlayerWindow, st: &Shared| {
+        let channel_id = st.lock().unwrap().guide_channel_id.clone();
+        if !channel_id.is_empty() {
+            open_guide(ui, st, &channel_id);
+        }
+    });
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_guide_programme_selected(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                {
+                    let mut s = state.lock().unwrap();
+                    if let Ok(index) = id.parse::<usize>() {
+                        if let Some(p) = s.guide_programmes.get(index) {
+                            s.guide_detail = match &p.description {
+                                Some(d) if !d.is_empty() => {
+                                    format!("{}\n{d}", p.title)
+                                }
+                                _ => p.title.clone(),
+                            };
+                        }
+                    }
+                }
+                publish_live(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_live_guide_programme_play(move |id| play_catchup(&state, &id));
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_live_guide_programme_record(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                record_programme(&ui, &state, &id);
+            }
+        });
+    }
+    cb!(on_live_record_cancel, |ui: &PlayerWindow, st: &Shared| {
+        st.lock()
+            .unwrap()
+            .recording_cancel
+            .store(true, Ordering::SeqCst);
+        publish_live(ui, st);
+    });
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_catchup_toggled(move |on| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().prefs.catchup_enabled = on;
+                let st2 = state.clone();
+                std::thread::spawn(move || save_prefs(&st2));
+                publish_live(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_recording_toggled(move |on| {
+            if let Some(ui) = weak.upgrade() {
+                state.lock().unwrap().prefs.recording_enabled = on;
+                let st2 = state.clone();
+                std::thread::spawn(move || save_prefs(&st2));
+                publish_live(&ui, &state);
             }
         });
     }

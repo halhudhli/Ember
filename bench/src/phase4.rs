@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -472,7 +472,15 @@ fn guide_from_programmes(programmes: Vec<EpgProgram>, now: i64) -> EpgGuide {
         list.dedup_by(|a, b| {
             a.start_unix == b.start_unix && a.end_unix == b.end_unix && a.title == b.title
         });
-        list.truncate(MAX_PROGRAMMES_PER_CHANNEL);
+        if list.len() > MAX_PROGRAMMES_PER_CHANNEL {
+            // Drop oldest past first; truncating the tail would
+            // throw away tonight's programmes instead.
+            let excess = list.len() - MAX_PROGRAMMES_PER_CHANNEL;
+            let past = list.iter().take_while(|p| p.end_unix <= now).count();
+            let drop = excess.min(past);
+            list.drain(..drop);
+            list.truncate(MAX_PROGRAMMES_PER_CHANNEL);
+        }
     }
     guide.retain(|_, list| !list.is_empty());
     guide
@@ -495,24 +503,24 @@ pub fn prune_guide_to_playlist(guide: &mut EpgGuide, playlist: &Playlist) {
 }
 
 /// Best-effort XMLTV download+parse. Any failure (network, cap,
-/// gzip file body, empty guide) yields an empty guide — a broken
-/// EPG must never block the channel list itself. Pruning happens
-/// inside the parse, before titles/descriptions allocate.
-fn fetch_xmltv_guide(url: &str) -> EpgGuide {
-    let Ok(bytes) = get_bytes_capped(
+/// gzip file body, empty guide) yields `None` so the caller keeps
+/// the previous/disk-cached guide instead of blanking it — a
+/// broken EPG must never block the channel list itself. Pruning
+/// happens inside the parse, before titles/descriptions allocate.
+fn fetch_xmltv_guide(url: &str) -> Option<EpgGuide> {
+    let bytes = get_bytes_capped(
         url,
         XMLTV_CAP,
         &[("Accept", "application/xml,text/xml,*/*")],
         45,
-    ) else {
-        return EpgGuide::new();
-    };
+    )
+    .ok()?;
     // `.gz` file body (Content-Encoding is already decoded by
     // ureq): inflate with a hard output cap, no extra dependency.
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
         match iptv::gunzip_capped(&bytes, XMLTV_CAP) {
             Some(inflated) => inflated,
-            None => return EpgGuide::new(),
+            None => return None,
         }
     } else {
         bytes
@@ -522,7 +530,12 @@ fn fetch_xmltv_guide(url: &str) -> EpgGuide {
         iptv::parse_xmltv_pruned(&text, now_unix()).programmes
     };
     drop(bytes);
-    guide_from_programmes(programmes, now_unix())
+    let guide = guide_from_programmes(programmes, now_unix());
+    if guide.is_empty() {
+        None
+    } else {
+        Some(guide)
+    }
 }
 
 /// A guide download running on its own thread. The channel list
@@ -530,23 +543,15 @@ fn fetch_xmltv_guide(url: &str) -> EpgGuide {
 /// block with [`GuideFetch::wait`] when the caller really wants
 /// the guide before painting.
 pub struct GuideFetch {
-    rx: mpsc::Receiver<EpgGuide>,
+    rx: mpsc::Receiver<Option<EpgGuide>>,
 }
 
 impl GuideFetch {
-    /// The guide if it has landed, else `None` (still fetching,
-    /// or already taken). A failed guide lands as an empty map.
-    pub fn try_take(&mut self) -> Option<EpgGuide> {
-        self.rx.try_recv().ok()
-    }
-    /// Block until the guide lands (empty on any failure).
-    pub fn wait(self) -> EpgGuide {
-        self.rx.recv().unwrap_or_default()
-    }
-    /// Block at most `timeout`; `None` when still fetching (the
-    /// thread keeps running and its result is discarded).
-    pub fn wait_timeout(self, timeout: Duration) -> Option<EpgGuide> {
-        self.rx.recv_timeout(timeout).ok()
+    /// Block until the guide lands. `None` on any failure — the
+    /// caller keeps its previous/disk-cached guide (failure never
+    /// blanks a working guide).
+    pub fn wait(self) -> Option<EpgGuide> {
+        self.rx.recv().ok().flatten()
     }
 }
 
@@ -560,6 +565,30 @@ fn spawn_guide(url: String) -> GuideFetch {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(fetch_xmltv_guide(&url));
+    });
+    GuideFetch { rx }
+}
+
+/// Stalker whole-portal guide on its own thread (fresh handshake;
+/// tokens are never stored). Byte-capped download, programme-capped
+/// parse, pruned to the rolling window before it is retained.
+fn spawn_stalker_guide(config: PlaylistConfig) -> GuideFetch {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let guide = (|| -> Option<EpgGuide> {
+            let sc = iptv::StalkerConfig::new(&config.url, &config.mac).ok()?;
+            let handshake = stalker_get(&sc.handshake_request(), JSON_CAP).ok()?;
+            let session = iptv::parse_stalker_handshake(&handshake).ok()?;
+            let answer = stalker_get(&sc.epg_info_request(&session, 48), 16 * 1024 * 1024).ok()?;
+            let programmes = iptv::parse_stalker_epg_info(&answer);
+            let guide = guide_from_programmes(programmes, now_unix());
+            if guide.is_empty() {
+                None
+            } else {
+                Some(guide)
+            }
+        })();
+        let _ = tx.send(guide);
     });
     GuideFetch { rx }
 }
@@ -632,7 +661,7 @@ pub fn fetch_playlist_fast(config: &PlaylistConfig) -> Result<FastFetch, String>
 /// split the two yet. The guide is pruned to the playlist.
 pub fn fetch_playlist(config: &PlaylistConfig) -> Result<(Playlist, EpgGuide), String> {
     let fetched = fetch_playlist_fast(config)?;
-    let mut guide = fetched.guide.map(|g| g.wait()).unwrap_or_default();
+    let mut guide = fetched.guide.and_then(|g| g.wait()).unwrap_or_default();
     prune_guide_to_playlist(&mut guide, &fetched.playlist);
     Ok((fetched.playlist, guide))
 }
@@ -999,9 +1028,13 @@ fn fetch_stalker_fast(config: &PlaylistConfig) -> Result<FastFetch, String> {
         playlist.groups = genres;
         playlist.refresh_groups();
     }
+    // Guide behind the channel list, like the other kinds: a
+    // fresh handshake + one capped get_epg_info. Failure lands as
+    // None and the caller keeps its cached guide.
+    let guide = Some(spawn_stalker_guide(config.clone()));
     Ok(FastFetch {
         playlist: finish_playlist(config, playlist)?,
-        guide: None,
+        guide,
         warnings,
         account: None,
         elapsed_ms: 0,
@@ -1203,6 +1236,500 @@ pub fn now_next_label(guide: &EpgGuide, channel: &Channel, now_unix: i64) -> Str
         Some(programs) => now_next_label_for(programs, now_unix),
         None => String::new(),
     }
+}
+
+// ------------------------------------------- guide cache / catch-up
+
+/// Disk-cached guide lifetime. Inside it the cached guide paints
+/// instantly; past it the cache still paints but a refresh is due
+/// (stale-while-revalidate, failure keeps the old guide).
+pub const EPG_CACHE_TTL_SECS: i64 = 12 * 3600;
+/// Catch-up guide depth: past programmes are kept this far back
+/// for the per-channel guide (bounded by the channel's own
+/// advertised archive depth when smaller).
+pub const CATCHUP_GUIDE_PAST_SECS: i64 = 7 * 86_400;
+
+#[derive(Serialize, Deserialize)]
+struct EpgCacheFile {
+    v: u32,
+    playlist_id: String,
+    saved_at_unix: i64,
+    guide: EpgGuide,
+}
+
+/// Persist a guide (programmes only — titles/times/descriptions,
+/// no URLs or credentials) via the plain atomic store.
+pub fn save_epg_cache(
+    path: &std::path::Path,
+    playlist_id: &str,
+    guide: &EpgGuide,
+    now: i64,
+) -> bool {
+    if guide.is_empty() {
+        return false;
+    }
+    crate::store::save_json_atomic(
+        path,
+        &EpgCacheFile {
+            v: 1,
+            playlist_id: playlist_id.to_string(),
+            saved_at_unix: now,
+            guide: guide.clone(),
+        },
+    )
+}
+
+/// Load a cached guide for `playlist_id`, pruned to the rolling
+/// window at load time. Returns `(guide, fresh)` where `fresh`
+/// means inside [`EPG_CACHE_TTL_SECS`]; a stale cache is still
+/// returned (paint it, refresh behind it).
+pub fn load_epg_cache(
+    path: &std::path::Path,
+    playlist_id: &str,
+    now: i64,
+) -> Option<(EpgGuide, bool)> {
+    let file = crate::store::load_json::<EpgCacheFile>(path)?;
+    if file.v != 1 || file.playlist_id != playlist_id {
+        return None;
+    }
+    let programmes: Vec<EpgProgram> = file.guide.into_values().flatten().collect();
+    let guide = guide_from_programmes(programmes, now);
+    if guide.is_empty() {
+        return None;
+    }
+    Some((guide, now - file.saved_at_unix <= EPG_CACHE_TTL_SECS))
+}
+
+/// Programmes for one channel from a guide, sorted by start
+/// (guide-panel source when no on-demand fetch applies).
+pub fn guide_programmes_for(guide: &EpgGuide, channel: &Channel) -> Vec<EpgProgram> {
+    let mut list = guide_lookup(guide, channel)
+        .map(|rows| rows.to_vec())
+        .unwrap_or_default();
+    list.sort_by_key(|p| p.start_unix);
+    list
+}
+
+/// On-demand per-channel guide with catch-up depth (past week):
+///
+/// * Xtream: `get_simple_data_table` (past + `has_archive`);
+///   an empty answer falls back once to `get_short_epg`.
+/// * Stalker: fresh handshake + `get_short_epg`; empty falls
+///   back once to capped `get_epg_info` filtered to the channel.
+/// * M3U: no per-channel endpoint exists — `Ok(empty)` tells the
+///   caller to use the bulk XMLTV guide it already holds.
+///
+/// No blind retries: each endpoint is asked at most once.
+pub fn fetch_channel_guide(
+    config: &PlaylistConfig,
+    channel: &Channel,
+    now: i64,
+) -> Result<Vec<EpgProgram>, String> {
+    let config = config.normalized();
+    let past = channel
+        .catchup_days
+        .map(|d| (d as i64 * 86_400).min(CATCHUP_GUIDE_PAST_SECS))
+        .unwrap_or(CATCHUP_GUIDE_PAST_SECS);
+    let keep = |mut rows: Vec<EpgProgram>| -> Vec<EpgProgram> {
+        rows.retain(|p| p.end_unix > now - past && p.start_unix < now + 48 * 3600);
+        rows.sort_by_key(|p| p.start_unix);
+        rows
+    };
+    match config.kind {
+        PlaylistKind::M3u => Ok(Vec::new()),
+        PlaylistKind::Xtream => {
+            let stream_id = channel
+                .id
+                .strip_prefix("xtream:")
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| "لا يوجد دليل لهذه القناة".to_string())?;
+            let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
+                .map_err(|e| e.arabic())?;
+            let (status, bytes) =
+                get_json_bytes_status(&xc.simple_epg_url(stream_id), JSON_CAP, 15)?;
+            if (200..=299).contains(&status) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    let rows = keep(iptv::parse_xtream_simple_epg(&v, &channel.id));
+                    if !rows.is_empty() {
+                        return Ok(rows);
+                    }
+                }
+            }
+            // One fallback to the forward-looking short EPG.
+            let (status, bytes) =
+                get_json_bytes_status(&xc.short_epg_url(stream_id, 50), JSON_CAP, 15)?;
+            if !(200..=299).contains(&status) {
+                return Err(arabic_http_error(status));
+            }
+            let v: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "رد غير متوقع من مزود القنوات. حاول مجددًا".to_string())?;
+            Ok(keep(iptv::parse_xtream_short_epg(&v, &channel.id)))
+        }
+        PlaylistKind::Stalker => {
+            let raw_id = channel
+                .id
+                .strip_prefix("stalker:")
+                .unwrap_or(&channel.id)
+                .to_string();
+            let sc = iptv::StalkerConfig::new(&config.url, &config.mac)
+                .map_err(|e| e.arabic())?;
+            let handshake = stalker_get(&sc.handshake_request(), JSON_CAP)?;
+            let session = iptv::parse_stalker_handshake(&handshake).map_err(|e| e.arabic())?;
+            let answer = stalker_get(&sc.short_epg_request(&session, &raw_id, 100), JSON_CAP)?;
+            let rows = keep(iptv::parse_stalker_short_epg(&answer, &raw_id));
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+            let answer = stalker_get(&sc.epg_info_request(&session, 24 * 7), 16 * 1024 * 1024)?;
+            let rows: Vec<EpgProgram> = iptv::parse_stalker_epg_info(&answer)
+                .into_iter()
+                .filter(|p| p.channel_id == raw_id)
+                .collect();
+            Ok(keep(rows))
+        }
+    }
+}
+
+/// Archive URL ladder + headers for one past programme. Playback
+/// uses the first candidate; recording walks the ladder on HTTP
+/// failure. Stalker links are minted fresh via `create_link`
+/// here and never stored — the archive form is derived from that
+/// fresh URL (Flussonic layout, then an `archive=` query variant).
+pub fn resolve_catchup_urls(
+    config: &PlaylistConfig,
+    channel: &Channel,
+    programme: &EpgProgram,
+    panel_offset_secs: i64,
+    now: i64,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let config = config.normalized();
+    match config.kind {
+        PlaylistKind::Xtream => {
+            let stream_id = channel
+                .id
+                .strip_prefix("xtream:")
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| "لا يوجد أرشيف لهذه القناة".to_string())?;
+            let xc = iptv::XtreamConfig::new(&config.url, &config.username, &config.password)
+                .map_err(|e| e.arabic())?;
+            let ext = channel
+                .url
+                .as_deref()
+                .and_then(|u| u.rsplit('.').next())
+                .filter(|e| matches!(*e, "ts" | "m3u8" | "mp4"))
+                .unwrap_or("ts");
+            Ok((
+                xc.timeshift_urls(
+                    stream_id,
+                    programme.start_unix,
+                    programme.end_unix,
+                    ext,
+                    panel_offset_secs,
+                ),
+                channel.headers.clone(),
+            ))
+        }
+        PlaylistKind::M3u => {
+            let url = iptv::m3u_catchup_url(
+                channel,
+                programme.start_unix,
+                programme.end_unix,
+                now,
+            )
+            .ok_or_else(|| "لا يعلن مصدر هذه القناة عن أرشيف".to_string())?;
+            Ok((vec![url], channel.headers.clone()))
+        }
+        PlaylistKind::Stalker => {
+            let (fresh, headers) = resolve_channel_url(&config, channel)?;
+            let mut urls = Vec::new();
+            if let Some(u) =
+                iptv::flussonic_archive_url(&fresh, programme.start_unix, programme.end_unix)
+            {
+                urls.push(u);
+            }
+            let sep = if fresh.contains('?') { '&' } else { '?' };
+            urls.push(format!(
+                "{fresh}{sep}archive={}&duration={}",
+                programme.start_unix,
+                (programme.end_unix - programme.start_unix).max(1)
+            ));
+            urls.dedup();
+            Ok((urls, headers))
+        }
+    }
+}
+
+/// One Arabic account line for the live screen: status, expiry
+/// (Saudi date), connection usage. No username, no host.
+pub fn account_info_line(account: &iptv::XtreamAccount, now: i64) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(if account.is_active() {
+        "الحساب مفعّل".to_string()
+    } else if account.status.eq_ignore_ascii_case("expired") {
+        "الحساب منتهٍ".to_string()
+    } else {
+        "الحساب غير مفعّل".to_string()
+    });
+    if account.is_trial {
+        parts.push("تجريبي".to_string());
+    }
+    if let Some(exp) = account.exp_date_unix {
+        let (y, mo, d, _, _, _) = iptv::unix_to_civil_utc(exp + SA_TZ_OFFSET_SECS);
+        let days = (exp - now).div_euclid(86_400);
+        if days >= 0 {
+            parts.push(format!("ينتهي {y:04}-{mo:02}-{d:02} (بعد {days} يوم)"));
+        } else {
+            parts.push(format!("انتهى {y:04}-{mo:02}-{d:02}"));
+        }
+    }
+    if let (Some(active), Some(max)) = (account.active_cons, account.max_connections) {
+        parts.push(format!("الاتصالات {active} من {max}"));
+    }
+    parts.join(" • ")
+}
+
+/// Guide-row time label in Saudi time, e.g. `اليوم 21:00–22:30`
+/// or `قبل 3 أيام 21:00–22:30` for archive rows.
+pub fn programme_time_label(programme: &EpgProgram, now: i64) -> String {
+    let day = |unix: i64| (unix + SA_TZ_OFFSET_SECS).div_euclid(86_400);
+    let diff = day(programme.start_unix) - day(now);
+    let when = match diff {
+        0 => "اليوم".to_string(),
+        -1 => "أمس".to_string(),
+        1 => "غدًا".to_string(),
+        d if d < 0 => format!("قبل {} أيام", -d),
+        d => format!("بعد {d} أيام"),
+    };
+    format!(
+        "{when} {}–{}",
+        hhmm_sa(programme.start_unix),
+        hhmm_sa(programme.end_unix)
+    )
+}
+
+// ---------------------------------------------------------- recording
+
+/// Hard ceiling for one saved programme (a 2h HD TS archive is
+/// roughly 4–8 GiB; beyond this something is wrong).
+pub const RECORDING_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// No bytes for this long = stalled; abort instead of hanging.
+pub const RECORDING_STALL_SECS: u64 = 30;
+
+/// Saved-programme metadata. Title/channel/time only — the
+/// archive URL (credentials/token) is never persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingMeta {
+    pub id: String,
+    pub title: String,
+    pub channel_name: String,
+    pub playlist_id: String,
+    pub channel_id: String,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub saved_at_unix: i64,
+    /// File name inside the recordings directory (not a path).
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+/// Safe file name for a recording: sanitized title + start stamp.
+pub fn recording_file_name(title: &str, start_unix: i64) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim().trim_matches('_');
+    let stem: String = clean.chars().take(60).collect();
+    let stem = if stem.trim().is_empty() { "تسجيل".to_string() } else { stem };
+    format!("{stem}-{start_unix}.ts")
+}
+
+pub fn load_recordings(path: &std::path::Path) -> Vec<RecordingMeta> {
+    crate::store::load_json::<Vec<RecordingMeta>>(path).unwrap_or_default()
+}
+
+pub fn save_recordings(path: &std::path::Path, recordings: &[RecordingMeta]) -> bool {
+    crate::store::save_json_atomic(path, &recordings)
+}
+
+/// Why a recording attempt failed, in UI-ready Arabic. `cancelled`
+/// separates an owner cancel from a provider failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordError {
+    pub message: String,
+    pub cancelled: bool,
+}
+
+fn record_err(message: &str) -> RecordError {
+    RecordError {
+        message: message.to_string(),
+        cancelled: false,
+    }
+}
+
+/// Download an archive programme to `dest`, walking the URL
+/// ladder until one answers with a real media body. Streaming
+/// with a hard cap, a stall timeout and a cancel flag; progress
+/// reports `(bytes_done, content_length)`. HLS playlists are
+/// refused (a `.m3u8` is a segment list, not a recording — saving
+/// it would fake a file), as are HTML error pages. A partial file
+/// is removed on every failure path. No blind retry: each ladder
+/// URL is asked once, and once bytes flow a failure ends the job.
+pub fn record_archive(
+    urls: &[String],
+    headers: &[(String, String)],
+    dest: &std::path::Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<u64, RecordError> {
+    let mut last_error = record_err("تعذّر حفظ البرنامج من المزود");
+    for url in urls {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(RecordError {
+                message: "أُلغي الحفظ".to_string(),
+                cancelled: true,
+            });
+        }
+        match record_one(url, headers, dest, cancel, progress) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if e.cancelled => return Err(e),
+            Err(e) => last_error = e,
+        }
+    }
+    Err(last_error)
+}
+
+fn record_one(
+    url: &str,
+    headers: &[(String, String)],
+    dest: &std::path::Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<u64, RecordError> {
+    use std::io::Write;
+    if !is_http_url(url) {
+        return Err(record_err("رابط الأرشيف غير صحيح"));
+    }
+    let mut req = agent().get(url);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = req
+        .config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        // Total-body budget as a backstop; the stall watcher below
+        // is the real liveness check.
+        .timeout_recv_body(Some(Duration::from_secs(3 * 3600)))
+        .timeout_global(None)
+        .build()
+        .call()
+        .map_err(|_| record_err("تعذّر الاتصال بالمزود لحفظ البرنامج"))?;
+    let status = resp.status().as_u16();
+    if !(200..=299).contains(&status) {
+        return Err(record_err(&arabic_http_error(status)));
+    }
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("mpegurl") || content_type.contains("text/html") {
+        return Err(record_err(
+            "المزود يقدّم هذا الأرشيف كقائمة تشغيل HLS، لا كملف قابل للحفظ",
+        ));
+    }
+    let total = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if total.is_some_and(|t| t > RECORDING_CAP_BYTES) {
+        return Err(record_err("حجم البرنامج أكبر من الحد المسموح للحفظ"));
+    }
+    // Reader thread + channel so a stalled body times out instead
+    // of blocking the worker forever.
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, ()>>();
+    let mut reader = resp.into_body().into_reader();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(()));
+                    break;
+                }
+            }
+        }
+    });
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = std::fs::File::create(dest)
+        .map_err(|_| record_err("تعذّرت الكتابة على الجهاز لحفظ البرنامج"))?;
+    let mut written: u64 = 0;
+    let mut first = true;
+    let result = (|| -> Result<u64, RecordError> {
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(RecordError {
+                    message: "أُلغي الحفظ".to_string(),
+                    cancelled: true,
+                });
+            }
+            match rx.recv_timeout(Duration::from_secs(RECORDING_STALL_SECS)) {
+                Ok(Ok(chunk)) => {
+                    if first {
+                        first = false;
+                        // HLS body despite the headers: refuse.
+                        if chunk.starts_with(b"#EXTM3U") {
+                            return Err(record_err(
+                                "المزود يقدّم هذا الأرشيف كقائمة تشغيل HLS، لا كملف قابل للحفظ",
+                            ));
+                        }
+                    }
+                    written += chunk.len() as u64;
+                    if written > RECORDING_CAP_BYTES {
+                        return Err(record_err("حجم البرنامج أكبر من الحد المسموح للحفظ"));
+                    }
+                    file.write_all(&chunk)
+                        .map_err(|_| record_err("تعذّرت الكتابة على الجهاز لحفظ البرنامج"))?;
+                    progress(written, total);
+                }
+                Ok(Err(())) => {
+                    return Err(record_err("انقطع الاتصال أثناء حفظ البرنامج"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(record_err("توقف إرسال المزود أثناء حفظ البرنامج"));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if written == 0 {
+            return Err(record_err("أرسل المزود ملفًا فارغًا"));
+        }
+        file.flush()
+            .map_err(|_| record_err("تعذّرت الكتابة على الجهاز لحفظ البرنامج"))?;
+        Ok(written)
+    })();
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    result
 }
 
 // ------------------------------------------------------------ upcoming
@@ -1453,6 +1980,7 @@ mod tests {
             description: None,
             start_unix: start,
             end_unix: end,
+            has_archive: false,
         }
     }
 
@@ -1749,4 +2277,168 @@ mod tests {
         assert_eq!(index.now_next_label(&guide, &channel("m3u:2", None), now), "");
     }
 
+
+    #[test]
+    fn epg_cache_roundtrip_ttl_and_prune() {
+        let now = 1_800_000_000;
+        let dir = std::env::temp_dir().join(format!("ember-epg-test-{}", std::process::id()));
+        let path = dir.join("guide.json");
+        let mut guide: EpgGuide = HashMap::new();
+        guide.insert(
+            "a".into(),
+            vec![
+                program("a", "الآن", now - 1800, now + 1800),
+                program("a", "لاحقًا", now + 10 * 3600, now + 11 * 3600),
+                program("a", "قديم", now - 90_000, now - 80_000),
+            ],
+        );
+        assert!(save_epg_cache(&path, "pl1", &guide, now));
+        // Wrong playlist id never loads another account's guide.
+        assert!(load_epg_cache(&path, "pl2", now).is_none());
+        let (loaded, fresh) = load_epg_cache(&path, "pl1", now + 3600).unwrap();
+        assert!(fresh);
+        assert_eq!(loaded["a"].len(), 2); // out-of-window pruned
+        // Past the 12h TTL it still loads (stale-while-revalidate).
+        let (_loaded, fresh) =
+            load_epg_cache(&path, "pl1", now + EPG_CACHE_TTL_SECS + 60).unwrap();
+        assert!(!fresh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_line_and_programme_label() {
+        let now = 1_800_000_000;
+        let account = iptv::XtreamAccount {
+            status: "Active".into(),
+            exp_date_unix: Some(now + 30 * 86_400),
+            max_connections: Some(2),
+            active_cons: Some(1),
+            allowed_output_formats: vec!["ts".into()],
+            is_trial: false,
+            server_time_unix: None,
+            server_naive_unix: None,
+            server_timezone: None,
+        };
+        let line = account_info_line(&account, now);
+        assert!(line.contains("الحساب مفعّل"), "{line}");
+        assert!(line.contains("الاتصالات 1 من 2"), "{line}");
+        assert!(line.contains("بعد 30 يوم"), "{line}");
+
+        let p = program("a", "نشرة", now - 3 * 86_400, now - 3 * 86_400 + 3600);
+        assert!(programme_time_label(&p, now).starts_with("قبل 3 أيام"));
+        let p = program("a", "الآن", now - 600, now + 600);
+        assert!(programme_time_label(&p, now).starts_with("اليوم"));
+    }
+
+    #[test]
+    fn recording_names_and_metadata_hold_no_url() {
+        assert_eq!(
+            recording_file_name("فيلم: السهرة/الأخيرة", 1700000000),
+            "فيلم_ السهرة_الأخيرة-1700000000.ts"
+        );
+        assert_eq!(recording_file_name("///", 5), "تسجيل-5.ts");
+        let meta = RecordingMeta {
+            id: "abc".into(),
+            title: "فيلم".into(),
+            channel_name: "قناة".into(),
+            playlist_id: "pl".into(),
+            channel_id: "xtream:1".into(),
+            start_unix: 1,
+            end_unix: 2,
+            saved_at_unix: 3,
+            file_name: "x.ts".into(),
+            size_bytes: 10,
+        };
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(!json.contains("http"), "{json}");
+    }
+
+    /// One-shot local HTTP server for recording tests.
+    fn serve_once(response: Vec<u8>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+            }
+        });
+        format!("http://{addr}/archive.ts")
+    }
+
+    #[test]
+    fn record_archive_streams_and_refuses_hls() {
+        let dir = std::env::temp_dir().join(format!("ember-rec-test-{}", std::process::id()));
+        let dest = dir.join("out.ts");
+        let cancel = AtomicBool::new(false);
+        // HLS playlist body: refused, no fake file left behind.
+        let body = b"#EXTM3U\n#EXTINF:10,\nseg1.ts\n";
+        let url = serve_once(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect(),
+        );
+        let err = record_archive(&[url], &[], &dest, &cancel, &mut |_, _| {}).unwrap_err();
+        assert!(err.message.contains("HLS"), "{}", err.message);
+        assert!(!dest.exists());
+        // Real media body streams to disk with progress.
+        let body = vec![0x47u8; 100_000];
+        let url = serve_once(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect(),
+        );
+        let mut progress = 0u64;
+        let written = record_archive(&[url], &[], &dest, &cancel, &mut |done, _| {
+            progress = done;
+        })
+        .unwrap();
+        assert_eq!(written, 100_000);
+        assert_eq!(progress, 100_000);
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), 100_000);
+        // Cancel before starting: honest cancelled error.
+        let cancelled = AtomicBool::new(true);
+        let err = record_archive(
+            &["http://127.0.0.1:1/x.ts".to_string()],
+            &[],
+            &dest,
+            &cancelled,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catchup_ladder_xtream_and_m3u() {
+        let now = 1_800_000_000;
+        let mut p = program("a", "قديم", now - 7200, now - 3600);
+        p.has_archive = true;
+        let cfg = PlaylistConfig::new_xtream("pl", "x", "http://h.example:8080", "u", "p");
+        let ch = channel("xtream:42", None);
+        let (urls, _) = resolve_catchup_urls(&cfg, &ch, &p, 3 * 3600, now).unwrap();
+        assert!(urls[0].contains("/timeshift/u/p/60/"), "{}", urls[0]);
+        assert!(urls[0].ends_with("/42.ts"));
+        // M3U without a declared scheme: honest error, no invention.
+        let cfg = PlaylistConfig::new_m3u("pl", "x", "http://h.example/list.m3u");
+        let mut ch = channel("m3u:1", None);
+        ch.url = Some("http://cdn.example/a.ts".into());
+        assert!(resolve_catchup_urls(&cfg, &ch, &p, 0, now).is_err());
+        ch.catchup_days = Some(7);
+        let (urls, _) = resolve_catchup_urls(&cfg, &ch, &p, 0, now).unwrap();
+        assert!(urls[0].contains("utc="), "{}", urls[0]);
+    }
 }
