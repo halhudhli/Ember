@@ -1,5 +1,10 @@
-// EMBER Phase 1 — shared components. All chrome is transparent smoke;
-// only poster/backdrop artwork is solid.
+// EMBER design system components — «مجلس الجمرة».
+// Chrome is translucent smoke over artwork; only artwork is solid.
+// The coal gradient (gold→amber→ember) is spent on focus, the primary
+// action and progress only. Gradients/opacity/transforms only — no live
+// blur, no per-card shadows — so scrolling stays at refresh rate.
+// Every pre-redesign component, property and callback name is preserved;
+// new variants are additive with safe defaults.
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { PosterItem, CatalogRow, RowKind, LoadState } from "types.slint";
@@ -13,13 +18,64 @@ export global Chrome {
     in-out property <bool> blur-enabled: false;
 }
 
+// The mark: a coal with one smoke ribbon rising and curling. Drawn, not
+// an image, so it tints and scales anywhere (splash, empty states,
+// placeholders). `lit` 0..1 is the coal's heat — 1 glowing, 0 cold ash.
+export component EmberMark inherits Rectangle {
+    in property <float> lit: 1.0;
+    width: 54px;
+    height: 54px;
+    // Smoke ribbon: a single S-curve stroke, ivory, fading by heat.
+    Path {
+        x: parent.width * 18%; y: 0;
+        width: parent.width * 64%; height: parent.height * 72%;
+        viewbox-width: 40; viewbox-height: 44;
+        commands: "M20 42 C10 34 30 28 21 20 C13 13 26 9 22 2";
+        stroke: Theme.text;
+        stroke-width: 2.6px;
+        opacity: 0.16 + 0.5 * clamp(root.lit, 0, 1);
+    }
+    // Sparks: two embers carried up the ribbon.
+    Rectangle {
+        x: parent.width * 63%; y: parent.height * 30%;
+        width: 4px; height: 4px; border-radius: 2px;
+        background: Theme.gold;
+        opacity: clamp(root.lit, 0, 1);
+    }
+    Rectangle {
+        x: parent.width * 40%; y: parent.height * 12%;
+        width: 3px; height: 3px; border-radius: 1.5px;
+        background: Theme.ember;
+        opacity: 0.8 * clamp(root.lit, 0, 1);
+    }
+    // The coal: an ember-gradient mound; cold = ash grey-brown.
+    Rectangle {
+        x: parent.width * 22%; y: parent.height * 74%;
+        width: parent.width * 56%; height: parent.height * 20%;
+        border-radius: self.height / 2;
+        background: root.lit > 0.05 ? Theme.ember-gradient : Theme.ash;
+        opacity: 0.35 + 0.65 * clamp(root.lit, 0, 1);
+        drop-shadow-blur: 18px * clamp(root.lit, 0, 1);
+        drop-shadow-color: Theme.glow;
+        drop-shadow-offset-y: 2px;
+    }
+}
+
+// A sheet of smoke over the artwork: warm translucent fill, ivory sheen
+// settling from the top, and a brighter top edge where light catches it.
+// `lit` adds a faint ember under-glow for the one panel that matters
+// (dialog, focused sheet) — never on repeated tiles.
 export component SmokePanel inherits Rectangle {
     in property <color> tint: Theme.smoke;
+    in property <bool> lit: false;
     background: root.tint;
-    border-color: Theme.hairline;
+    border-color: root.lit ? Theme.hairline-strong : Theme.hairline;
     border-width: 1px;
     border-radius: Theme.radius-panel;
     clip: true;
+    drop-shadow-blur: root.lit ? 34px : 0px;
+    drop-shadow-color: Theme.glow-soft;
+    drop-shadow-offset-y: 10px;
     if Chrome.blur-enabled: Image {
         x: -root.absolute-position.x;
         y: -root.absolute-position.y;
@@ -28,6 +84,34 @@ export component SmokePanel inherits Rectangle {
         source: Chrome.blur-image;
         image-fit: fill;
         opacity: 0.55;
+    }
+    Rectangle { // sheen
+        width: parent.width; height: parent.height;
+        background: Theme.smoke-sheen;
+    }
+    Rectangle { // top edge light, inset so corners stay clean
+        x: Theme.radius-panel; y: 0;
+        width: parent.width - Theme.radius-panel * 2; height: 1px;
+        background: @linear-gradient(90deg, #fff4e000 0%, #fff4e038 50%, #fff4e000 100%);
+    }
+    if root.lit: Rectangle { // ember breath along the foot
+        x: parent.width * 18%; y: parent.height - 2px;
+        width: parent.width * 64%; height: 2px;
+        background: @linear-gradient(90deg, #ff6a1a00 0%, #f59b2e66 50%, #ff6a1a00 100%);
+    }
+}
+
+// Hairline that cools toward both ends, with one coal at its centre.
+export component EmberDivider inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        y: 4px; width: parent.width; height: 1px;
+        background: @linear-gradient(90deg, #ffe2b400 0%, #ffe2b440 50%, #ffe2b400 100%);
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2; y: 0;
+        width: 9px; height: 9px; border-radius: 4.5px;
+        background: Theme.ember-gradient;
     }
 }
 
@@ -77,6 +161,12 @@ export component Icon inherits Rectangle {
         width: parent.width; height: parent.height;
         viewbox-width: 24; viewbox-height: 24;
         commands: "M8 5 L19 12 L8 19 Z";
+        fill: root.tint;
+    }
+    if root.name == "pause": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M7 5 L10.5 5 L10.5 19 L7 19 Z M13.5 5 L17 5 L17 19 L13.5 19 Z";
         fill: root.tint;
     }
     if root.name == "lock": Rectangle {
@@ -150,28 +240,113 @@ export component Icon inherits Rectangle {
         commands: "M10.5 4 A6.5 6.5 0 1 0 10.5 17 A6.5 6.5 0 1 0 10.5 4 M15.5 15.5 L21 21";
         stroke: root.tint; stroke-width: 2.2px;
     }
+    if root.name == "flame": Path { // the coal, as an icon
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 3 C13.5 6.5 17 8.5 17 13 A5 5 0 0 1 7 13 C7 10.5 8.5 9 9.5 7 C10.3 8.6 11 9.3 11.8 9.6 C11.4 7.2 11.6 5 12 3 Z";
+        fill: root.tint;
+    }
+    if root.name == "heart": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 20 C6 16 3.5 12.8 3.5 9.4 A4.6 4.6 0 0 1 12 6.6 A4.6 4.6 0 0 1 20.5 9.4 C20.5 12.8 18 16 12 20 Z";
+        stroke: root.tint; stroke-width: 2px;
+    }
+    if root.name == "plus": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 5 L12 19 M5 12 L19 12";
+        stroke: root.tint; stroke-width: 2.4px;
+    }
+    if root.name == "info": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 4 A8 8 0 1 0 12 20 A8 8 0 1 0 12 4 M12 11 L12 16.5 M12 7.6 L12 7.7";
+        stroke: root.tint; stroke-width: 2.2px;
+    }
+    if root.name == "user": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 5.2 A3.4 3.4 0 1 0 12 11.9 A3.4 3.4 0 1 0 12 5.2 M4.8 20 C6 16.6 8.8 15 12 15 C15.2 15 18 16.6 19.2 20";
+        stroke: root.tint; stroke-width: 2px;
+    }
+    if root.name == "film": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 4.5 L20 4.5 L20 19.5 L4 19.5 Z M8.5 4.5 L8.5 19.5 M15.5 4.5 L15.5 19.5 M4 9 L8.5 9 M4 15 L8.5 15 M15.5 9 L20 9 M15.5 15 L20 15";
+        stroke: root.tint; stroke-width: 1.9px;
+    }
+    if root.name == "grid": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 4 L10.5 4 L10.5 10.5 L4 10.5 Z M13.5 4 L20 4 L20 10.5 L13.5 10.5 Z M4 13.5 L10.5 13.5 L10.5 20 L4 20 Z M13.5 13.5 L20 13.5 L20 20 L13.5 20 Z";
+        stroke: root.tint; stroke-width: 1.9px;
+    }
+    if root.name == "download": Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 4 L12 15 M7 10.5 L12 15.5 L17 10.5 M5 20 L19 20";
+        stroke: root.tint; stroke-width: 2.2px;
+    }
 }
 
+// Primary = the lit coal (gold→ember gradient, soft glow, dark ink).
+// Secondary = a sheet of smoke with warm hairline. Pressing presses the
+// coal: a small scale dip, transform only.
 export component EmberButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> enabled: true;
     in property <bool> busy: false;
+    in property <bool> danger: false;      // destructive secondary
+    in property <string> icon-name: "";    // optional Icon name, RTL-start
     callback clicked();
-    height: 52px;
+    height: Theme.button-h;
     min-width: 150px;
-    border-radius: 14px;
-    background: !root.enabled ? #ffffff14
-        : root.primary ? Theme.accent : Theme.smoke-soft;
-    border-color: root.primary ? transparent : Theme.hairline;
+    border-radius: self.height / 2;
+    background: !root.enabled ? #fff4e014
+        : root.primary ? Theme.ember-gradient : Theme.smoke-soft;
+    border-color: root.primary || !root.enabled ? transparent
+        : root.danger ? #ff6a5266 : Theme.hairline-strong;
     border-width: 1px;
-    opacity: root.enabled ? 1 : 0.55;
-    animate background { duration: Theme.fade-fast; }
+    opacity: root.enabled ? 1 : 0.5;
+    drop-shadow-blur: root.primary && root.enabled ? 22px : 0px;
+    drop-shadow-color: Theme.glow-soft;
+    drop-shadow-offset-y: 6px;
+    transform-scale: touch.pressed && root.enabled ? 0.97 : 1.0;
+    animate background, opacity { duration: Theme.fade-fast; }
+    animate transform-scale { duration: Theme.press; easing: ease-out; }
+    if !root.primary && root.enabled: Rectangle { // smoke sheen
+        width: parent.width; height: parent.height;
+        border-radius: parent.border-radius;
+        background: Theme.smoke-sheen;
+    }
+    if root.primary && root.enabled: Rectangle { // hot top edge
+        x: parent.width * 14%; y: 1px;
+        width: parent.width * 72%; height: 1px;
+        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff8c 50%, #ffffff00 100%);
+    }
     HorizontalLayout {
         alignment: center;
-        spacing: 10px;
-        padding-left: 22px;
-        padding-right: 22px;
+        spacing: 9px;
+        padding-left: 24px;
+        padding-right: 24px;
+        Text {
+            text: root.label;
+            color: !root.enabled ? Theme.text-faint
+                : root.primary ? Theme.accent-ink
+                : root.danger ? Theme.danger : Theme.text;
+            font-size: 17.5px;
+            font-weight: root.primary ? Theme.weight-bold : Theme.weight-semibold;
+            vertical-alignment: center;
+        }
+        if root.icon-name != "" && !root.busy: Icon {
+            width: 21px; height: 21px;
+            y: (parent.height - self.height) / 2;
+            name: root.icon-name;
+            tint: root.primary ? Theme.accent-ink
+                : root.danger ? Theme.danger : Theme.gold;
+        }
         if root.busy: Path {
             width: 18px; height: 18px; y: (parent.height - self.height) / 2;
             viewbox-width: 24; viewbox-height: 24;
@@ -180,38 +355,64 @@ export component EmberButton inherits Rectangle {
             stroke-width: 3px;
             transform-rotation: mod(animation-tick() / 2ms, 360) * 1deg;
         }
-        Text {
-            text: root.label;
-            color: root.primary ? Theme.accent-ink : Theme.text;
-            font-size: 18px;
-            font-weight: root.primary ? 700 : 500;
-            vertical-alignment: center;
-        }
     }
-    TouchArea {
+    touch := TouchArea {
         enabled: root.enabled && !root.busy;
         clicked => { root.clicked(); }
     }
 }
 
+// Metadata / filter pill. `selected` lights it from inside (amber wash,
+// gold text and rim); plain chips stay cool smoke. Clickable only when
+// a handler is connected — display chips simply never receive taps
+// that do anything, matching previous behaviour.
 export component Chip inherits Rectangle {
     in property <string> label;
     in property <color> tint: Theme.text;
-    height: 32px;
-    width: min(label-text.preferred-width + 24px, 420px);
+    in property <bool> selected: false;
+    in property <bool> dot: false; // leading coal dot (live / new)
+    callback clicked();
+    height: Theme.chip-h;
+    width: min(label-text.preferred-width + (root.dot ? 42px : 28px), 420px);
     border-radius: Theme.radius-chip;
-    background: Theme.smoke-soft;
-    border-color: Theme.hairline;
+    background: root.selected ? Theme.accent-dim : Theme.smoke-soft;
+    border-color: root.selected ? #f59b2e80 : Theme.hairline;
     border-width: 1px;
+    transform-scale: touch.pressed ? 0.96 : 1.0;
+    animate background, border-color { duration: Theme.fade-fast; }
+    animate transform-scale { duration: Theme.press; easing: ease-out; }
+    if root.dot: Rectangle { // RTL start = right side
+        x: parent.width - 22px; y: (parent.height - self.height) / 2;
+        width: 8px; height: 8px; border-radius: 4px;
+        background: Theme.ember-gradient;
+        opacity: 0.65 + 0.35 * sin(animation-tick() / 480ms * 1rad);
+    }
     label-text := Text {
-        width: parent.width - 24px;
-        x: 12px;
+        width: parent.width - (root.dot ? 42px : 28px);
+        x: 14px;
         overflow: elide;
         text: root.label;
-        color: root.tint;
+        color: root.selected ? Theme.gold : root.tint;
         font-size: 14px;
+        font-weight: root.selected ? Theme.weight-bold : Theme.weight-medium;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Rating as coal heat: five coals, lit ones burn gold→ember, the rest
+// are cold ash. `value` is 0..5 (Rust maps 10-scale ratings /2).
+export component RatingEmber inherits HorizontalLayout {
+    in property <float> value: 0;
+    spacing: 5px;
+    alignment: start;
+    for i in 5: Rectangle {
+        width: 11px; height: 11px; border-radius: 5.5px;
+        background: i < floor(root.value) ? Theme.ember-gradient
+            : i < root.value ? Theme.accent-dim : #fff4e01f;
+        border-color: i < root.value ? transparent : Theme.hairline;
+        border-width: 1px;
     }
 }
 
@@ -232,24 +433,44 @@ export component EmberField inherits Rectangle {
     in-out property <string> value;
     in-out property <bool> revealed: false;
     callback edit-requested(string);
-    height: 78px;
+    height: 82px;
     VerticalLayout {
-        spacing: 6px;
-        Text {
-            text: root.label;
-            color: Theme.text-dim;
-            font-size: 15px;
-            horizontal-alignment: right;
+        spacing: 7px;
+        HorizontalLayout {
+            alignment: end; // RTL: label hugs the right, coal tick beside it
+            spacing: 8px;
+            Text {
+                text: root.label;
+                color: root.invalid ? Theme.danger : Theme.text-dim;
+                font-size: Theme.type-label;
+                font-weight: Theme.weight-semibold;
+            }
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 7px; height: 7px; border-radius: 3.5px;
+                background: root.invalid ? Theme.danger : Theme.ember-gradient;
+                opacity: root.value == "" ? 0.45 : 1;
+            }
         }
         Rectangle {
-            height: 54px;
-            border-radius: 14px;
+            height: 56px;
+            border-radius: Theme.radius-md;
             background: Theme.smoke-soft;
             border-width: 1.5px;
-            border-color: root.invalid ? Theme.danger : Theme.hairline;
+            border-color: root.invalid ? Theme.danger
+                : root.value != "" ? Theme.hairline-strong : Theme.hairline;
+            drop-shadow-blur: root.invalid ? 16px : 0px;
+            drop-shadow-color: #ff6a5240;
+            drop-shadow-offset-y: 4px;
+            animate border-color { duration: Theme.fade-fast; }
+            Rectangle { // sheen
+                width: parent.width; height: parent.height;
+                border-radius: parent.border-radius;
+                background: Theme.smoke-sheen;
+            }
             Text {
-                x: root.password ? 92px : 16px;
-                width: parent.width - (root.password ? 108px : 32px);
+                x: root.password ? 96px : 18px;
+                width: parent.width - (root.password ? 114px : 36px);
                 height: parent.height;
                 text: root.value == "" ? root.placeholder
                     : root.password && !root.revealed ? "••••••••••"
@@ -267,9 +488,11 @@ export component EmberField inherits Rectangle {
                 clicked => { root.edit-requested(root.field-id); }
             }
             if root.password: Rectangle {
-                x: 8px; y: 4px; width: 76px; height: parent.height - 8px;
-                border-radius: 10px;
-                background: #ffffff14;
+                x: 8px; y: 6px; width: 78px; height: parent.height - 12px;
+                border-radius: Theme.radius-sm;
+                background: #fff4e014;
+                border-color: Theme.hairline;
+                border-width: 1px;
                 Text {
                     text: root.revealed ? Strings.login-hide-credential
                                          : Strings.login-show-credential;
@@ -284,9 +507,71 @@ export component EmberField inherits Rectangle {
     }
 }
 
-// One poster (2:3) or backdrop (16:9, continue-watching) card.
-// Focused card crossfades between alternate posters of the same title
-// (layers A/B driven by Rust); the full-screen background never cycles.
+// Shelf header: title anchored by a coal, then a smoke line cooling
+// away from it (RTL: title at right, line trails left). Optional count
+// and a quiet action («عرض الكل») at the far end.
+export component ShelfHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> count-label: "";
+    in property <string> action-label: "";
+    callback action-clicked();
+    height: 38px;
+    HorizontalLayout {
+        spacing: 12px;
+        if root.action-label != "": Rectangle {
+            width: action-text.preferred-width + 20px;
+            height: 34px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-chip;
+            background: action-touch.pressed ? Theme.accent-faint : transparent;
+            action-text := Text {
+                text: root.action-label;
+                color: Theme.gold;
+                font-size: Theme.type-label;
+                font-weight: Theme.weight-semibold;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            action-touch := TouchArea {
+                clicked => { root.action-clicked(); }
+            }
+        }
+        Rectangle { // cooling smoke line
+            horizontal-stretch: 1;
+            Rectangle {
+                y: parent.height / 2;
+                width: parent.width; height: 1px;
+                background: @linear-gradient(90deg, #ffe2b400 0%, #ffe2b42e 100%);
+            }
+        }
+        if root.count-label != "": Text {
+            text: root.count-label;
+            color: Theme.ash;
+            font-size: Theme.type-caption;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.type-heading;
+            font-weight: Theme.weight-bold;
+            vertical-alignment: center;
+        }
+        Rectangle { // the coal anchoring the shelf
+            y: (parent.height - self.height) / 2;
+            width: 11px; height: 11px; border-radius: 5.5px;
+            background: Theme.ember-gradient;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: Theme.glow;
+        }
+    }
+}
+
+// One poster (2:3) or backdrop (16:9, continue-watching) card, framed
+// like a coal in a setting: artwork solid, warm hairline at rest, and
+// when focused the rim lights gold, the card lifts and glows from
+// beneath. Focused card crossfades between alternate posters of the
+// same title (layers A/B driven by Rust); the background never cycles.
 export component PosterCard inherits Rectangle {
     in property <PosterItem> item;
     in property <bool> wide: false;
@@ -297,51 +582,65 @@ export component PosterCard inherits Rectangle {
     in property <bool> cycling: false;
     callback tapped();
     width: root.wide ? Theme.backdrop-card-w : Theme.poster-w;
-    height: (root.wide ? Theme.backdrop-card-h : Theme.poster-h) + 52px;
+    height: (root.wide ? Theme.backdrop-card-h : Theme.poster-h) + 56px;
 
+    // Ember under-glow: only the focused card pays for a shadow.
+    if root.focused: Rectangle {
+        x: parent.width * 12%;
+        y: card.y + card.height - 10px;
+        width: parent.width * 76%; height: 18px;
+        border-radius: 9px;
+        background: @linear-gradient(90deg, #ff6a1a00 0%, #ff7a1f73 50%, #ff6a1a00 100%);
+        opacity: 0.85;
+    }
     card := Rectangle {
-        y: root.focused ? 0px : 6px;
+        y: root.focused ? 0px : 7px;
         width: parent.width;
         height: root.wide ? Theme.backdrop-card-h : Theme.poster-h;
         border-radius: Theme.radius-card;
-        background: Theme.smoke-strong;
-        border-width: root.focused ? 3px : 1px;
-        border-color: root.focused ? Theme.accent : Theme.hairline;
+        background: Theme.coal;
+        border-width: root.focused ? 2.5px : 1px;
+        border-color: root.focused ? Theme.gold : Theme.hairline;
         clip: true;
         // mawj-equivalent cheap focus: transform scale 1.07 / 220ms,
         // shadow only on the single focused card and never animated
         // (per-card blurred shadows were the scroll killer).
         transform-scale: root.focused ? 1.07 : 1.0;
-        drop-shadow-blur: root.focused ? 22px : 0px;
-        drop-shadow-color: #f5a62359;
-        drop-shadow-offset-y: 6px;
-        animate y, border-color, transform-scale { duration: 220ms; easing: ease-out; }
+        drop-shadow-blur: root.focused ? 26px : 0px;
+        drop-shadow-color: Theme.glow;
+        drop-shadow-offset-y: 8px;
+        animate y, border-color, transform-scale {
+            duration: Theme.focus-move; easing: ease-out;
+        }
 
-        // Placeholder (gradient + title) always underneath; the poster
-        // crossfades over it on arrival (~250ms, no pop-in). Cards
-        // created by scroll-windowing with a poster already decoded
-        // start at opacity 1, so scrolling never re-fades.
+        // Placeholder (coal gradient + mark + title) always underneath;
+        // the poster crossfades over it on arrival (~250ms, no pop-in).
+        // Cards created by scroll-windowing with a poster already
+        // decoded start at opacity 1, so scrolling never re-fades.
         Rectangle {
             width: parent.width; height: parent.height;
-            background: @linear-gradient(160deg, #2a2016 0%, #101014 70%);
+            background: Theme.coal-gradient;
             VerticalLayout {
                 alignment: center;
-                spacing: 10px;
-                padding: 14px;
+                spacing: 12px;
+                padding: 16px;
                 HorizontalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 10px; height: 10px; border-radius: 5px;
-                        background: Theme.accent;
-                    }
+                    EmberMark { width: 44px; height: 44px; lit: 0.85; }
                 }
                 Text {
                     text: root.item.title;
                     color: Theme.text;
-                    font-size: 19px;
-                    font-weight: 700;
+                    font-size: Theme.type-subhead;
+                    font-weight: Theme.weight-bold;
                     horizontal-alignment: center;
                     wrap: word-wrap;
+                }
+                if root.item.type-label != "": Text {
+                    text: root.item.type-label;
+                    color: Theme.ash;
+                    font-size: Theme.type-caption;
+                    horizontal-alignment: center;
                 }
             }
         }
@@ -366,51 +665,71 @@ export component PosterCard inherits Rectangle {
             opacity: root.cycle-front-a ? 0 : 1;
             animate opacity { duration: 600ms; easing: ease-in-out; }
         }
-        // In-library badge, top-start (right in RTL)
+        // Glass sheen across the top of the artwork (static, cheap).
+        Rectangle {
+            width: parent.width; height: parent.height * 34%;
+            background: @linear-gradient(180deg, #ffffff14 0%, #ffffff00 100%);
+        }
+        // In-library seal, top-start (right in RTL): a lit coal stamp.
         if root.item.in-library: Rectangle {
-            x: parent.width - self.width - 8px; y: 8px;
+            x: parent.width - self.width - 9px; y: 9px;
             width: 30px; height: 30px; border-radius: 15px;
             background: Theme.smoke-strong;
+            border-color: #f59b2e59;
+            border-width: 1px;
             Icon {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                width: 17px; height: 17px;
+                width: 16px; height: 16px;
                 name: "check";
-                tint: Theme.accent;
+                tint: Theme.gold;
             }
         }
-        // Continue-watching progress
+        // Continue-watching: ash track, ember fill, RTL from the right.
         if root.item.progress >= 0: Rectangle {
-            y: parent.height - 5px; width: parent.width; height: 5px;
-            background: #ffffff33;
+            x: 10px; y: parent.height - 13px;
+            width: parent.width - 20px; height: 5px;
+            border-radius: 2.5px;
+            background: #0b090899;
             Rectangle {
                 x: parent.width * (1 - clamp(root.item.progress, 0, 1));
                 width: parent.width * clamp(root.item.progress, 0, 1);
                 height: parent.height;
-                background: Theme.accent;
+                border-radius: 2.5px;
+                background: Theme.ember-gradient;
             }
         }
     }
 
     VerticalLayout {
-        y: card.y + card.height + 8px;
+        y: card.y + card.height + 10px;
         width: parent.width;
         spacing: 2px;
-        Text {
-            text: root.item.title;
-            color: root.focused ? Theme.accent : Theme.text;
-            font-size: 16px;
-            font-weight: root.focused ? 700 : 500;
-            horizontal-alignment: right;
-            overflow: elide;
+        HorizontalLayout {
+            spacing: 7px;
+            Text {
+                horizontal-stretch: 1;
+                text: root.item.title;
+                color: root.focused ? Theme.gold : Theme.text;
+                font-size: 16px;
+                font-weight: root.focused ? Theme.weight-bold
+                                           : Theme.weight-semibold;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.focused: Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 8px; height: 8px; border-radius: 4px;
+                background: Theme.ember-gradient;
+            }
         }
         Text {
             text: root.item.progress-label != "" ? root.item.progress-label
                 : root.item.rating != "" && root.item.year != ""
                     ? root.item.year + " • ★ " + root.item.rating
                 : root.item.year + root.item.rating;
-            color: Theme.text-dim;
-            font-size: 13.5px;
+            color: Theme.ash;
+            font-size: Theme.type-caption;
             horizontal-alignment: right;
             overflow: elide;
         }
@@ -432,29 +751,25 @@ export component RowView inherits VerticalLayout {
     in property <bool> cycling;
     callback poster-tapped(string /* row-id */, string /* item-id */);
     callback scrolled(string /* row-id */);
-    spacing: 10px;
+    spacing: 12px;
 
     property <bool> wide: root.row-data.kind == RowKind.continue-watching;
     property <length> item-w: root.wide ? Theme.backdrop-card-w : Theme.poster-w;
     property <length> content-w: Theme.page-pad * 2
         + root.row-data.items.length * root.item-w
-        + max(0, root.row-data.items.length - 1) * 16px;
+        + max(0, root.row-data.items.length - 1) * Theme.gutter;
 
     Rectangle {
-        height: 32px;
+        height: 38px;
         horizontal-stretch: 1;
-        Text {
+        ShelfHeader {
             x: Theme.page-pad;
             width: parent.width - Theme.page-pad * 2;
-            text: root.row-data.title;
-            color: Theme.text;
-            font-size: 23px;
-            font-weight: 700;
-            horizontal-alignment: right;
+            title: root.row-data.title;
         }
     }
     flick := Flickable {
-        height: (root.wide ? Theme.backdrop-card-h : Theme.poster-h) + 64px;
+        height: (root.wide ? Theme.backdrop-card-h : Theme.poster-h) + 68px;
         content-width: max(self.width, root.content-w);
         content-height: self.height;
         interactive: true;
@@ -472,14 +787,14 @@ export component RowView inherits VerticalLayout {
         // window by content-x instead. Focused card always alive.
         for item[idx] in root.row-data.items: Rectangle {
             property <length> card-x: flick.offset + root.content-w
-                - Theme.page-pad - (idx + 1) * root.item-w - idx * 16px;
+                - Theme.page-pad - (idx + 1) * root.item-w - idx * Theme.gutter;
             x: self.card-x;
             y: 0;
             width: root.item-w;
             height: parent.height;
-            if (self.card-x + root.item-w > -flick.content-x - 2 * (root.item-w + 16px)
+            if (self.card-x + root.item-w > -flick.content-x - 2 * (root.item-w + Theme.gutter)
                 && self.card-x < -flick.content-x + flick.width
-                    + 2 * (root.item-w + 16px))
+                    + 2 * (root.item-w + Theme.gutter))
                 || item.id == root.focused-id: PosterCard {
                 item: item;
                 wide: root.wide;
@@ -494,33 +809,129 @@ export component RowView inherits VerticalLayout {
     }
 }
 
-// Loading skeleton row (pulsing smoke cards, same geometry as real rows so
-// content arrival causes no layout shift).
+// ── The dock ─────────────────────────────────────────────────────────
+// A floating sheet of smoke the navigation sits in, like coals in a
+// brazier: selected item is lit from inside, the rest are cool ash.
+// Screens place DockItems inside; order in code is left→right, so the
+// first RTL destination goes last.
+export component SmokeDock inherits SmokePanel {
+    tint: Theme.smoke-strong;
+    lit: true;
+    height: Theme.dock-h;
+    border-radius: Theme.radius-xl;
+}
+
+export component DockItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-name;
+    in property <bool> selected: false;
+    in property <string> badge: ""; // count / «مباشر», "" hides
+    callback clicked();
+    width: 96px;
+    height: 56px;
+    border-radius: Theme.radius-lg;
+    background: root.selected ? Theme.accent-dim
+        : touch.pressed ? #fff4e014 : transparent;
+    border-color: root.selected ? #f59b2e59 : transparent;
+    border-width: 1px;
+    transform-scale: touch.pressed ? 0.95 : 1.0;
+    animate background, border-color { duration: Theme.fade-fast; }
+    animate transform-scale { duration: Theme.press; easing: ease-out; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                width: 25px; height: 25px;
+                name: root.icon-name;
+                tint: root.selected ? Theme.gold : Theme.text-dim;
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.gold : Theme.text-dim;
+            font-size: Theme.type-micro;
+            font-weight: root.selected ? Theme.weight-bold
+                                        : Theme.weight-medium;
+            horizontal-alignment: center;
+        }
+    }
+    if root.selected: Rectangle { // coal under the lit item
+        x: (parent.width - self.width) / 2; y: parent.height - 5px;
+        width: 22px; height: 3px; border-radius: 1.5px;
+        background: Theme.ember-gradient;
+    }
+    if root.badge != "": Rectangle {
+        x: parent.width - self.width - 6px; y: 5px;
+        width: badge-text.preferred-width + 12px; height: 19px;
+        border-radius: 9.5px;
+        background: Theme.ember-gradient;
+        badge-text := Text {
+            text: root.badge;
+            color: Theme.accent-ink;
+            font-size: 11px;
+            font-weight: Theme.weight-bold;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Loading skeleton row (breathing coal cards, same geometry as real
+// rows so content arrival causes no layout shift).
 export component SkeletonRow inherits VerticalLayout {
     spacing: 14px;
-    Rectangle {
-        x: parent.width - Theme.page-pad - 220px;
-        width: 220px; height: 26px; border-radius: 8px;
-        background: #ffffff1a;
-        opacity: 0.55 + 0.35 * sin(animation-tick() / 320ms * 1rad);
+    HorizontalLayout {
+        padding-left: Theme.page-pad;
+        padding-right: Theme.page-pad;
+        spacing: 12px;
+        alignment: end; // RTL: header skeleton hugs the right edge
+        Rectangle {
+            width: 210px; height: 24px; border-radius: Theme.radius-xs;
+            background: #fff4e01a;
+            opacity: 0.55 + 0.35 * sin(animation-tick() / 320ms * 1rad);
+        }
+        Rectangle {
+            y: 6px;
+            width: 11px; height: 11px; border-radius: 5.5px;
+            background: Theme.ember-gradient;
+            opacity: 0.5 + 0.5 * sin(animation-tick() / 320ms * 1rad);
+        }
     }
     HorizontalLayout {
         padding-left: Theme.page-pad;
         padding-right: Theme.page-pad;
-        spacing: 16px;
+        spacing: Theme.gutter;
         alignment: end; // RTL: skeleton cards hug the right edge
         for i in 6: Rectangle {
             width: Theme.poster-w; height: Theme.poster-h;
             border-radius: Theme.radius-card;
-            background: #ffffff14;
+            background: Theme.coal-gradient;
             border-color: Theme.hairline;
             border-width: 1px;
-            opacity: 0.55 + 0.35 * sin((animation-tick() / 320ms + i * 0.35) * 1rad);
+            clip: true;
+            Rectangle { // sheen breathing down the card
+                width: parent.width; height: parent.height;
+                background: Theme.smoke-sheen;
+            }
+            HorizontalLayout {
+                alignment: center;
+                EmberMark {
+                    y: (parent.height - self.height) / 2;
+                    width: 40px; height: 40px;
+                    lit: 0.45 + 0.4 * sin((animation-tick() / 320ms + i * 0.35) * 1rad);
+                }
+            }
+            opacity: 0.7 + 0.3 * sin((animation-tick() / 320ms + i * 0.35) * 1rad);
         }
     }
 }
 
-// Full-area loading / empty / error state.
+// Full-area loading / empty / error state, in the metaphor: loading is
+// a coal being fanned, empty is a cold hearth waiting for its first
+// title, error keeps the honest alert.
 export component StateView inherits Rectangle {
     in property <LoadState> state;
     in property <string> title;
@@ -531,30 +942,25 @@ export component StateView inherits Rectangle {
         spacing: 16px;
         HorizontalLayout {
             alignment: center;
-            if root.state == LoadState.loading: Path {
-                width: 54px; height: 54px;
-                viewbox-width: 24; viewbox-height: 24;
-                commands: "M20 12 A8 8 0 1 1 12 4";
-                stroke: Theme.accent;
-                stroke-width: 2.5px;
-                transform-rotation: mod(animation-tick() / 2.2ms, 360) * 1deg;
+            if root.state == LoadState.loading: EmberMark {
+                width: 76px; height: 76px;
+                lit: 0.65 + 0.35 * sin(animation-tick() / 420ms * 1rad);
             }
             if root.state == LoadState.error: Icon {
                 width: 54px; height: 54px;
                 name: "alert";
                 tint: Theme.danger;
             }
-            if root.state == LoadState.empty: Rectangle {
-                width: 14px; height: 14px; border-radius: 7px;
-                background: Theme.accent;
-                opacity: 0.5 + 0.4 * sin(animation-tick() / 500ms * 1rad);
+            if root.state == LoadState.empty: EmberMark {
+                width: 76px; height: 76px;
+                lit: 0.12; // cold hearth
             }
         }
         Text {
             text: root.title;
             color: Theme.text;
             font-size: 26px;
-            font-weight: 700;
+            font-weight: Theme.weight-bold;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
