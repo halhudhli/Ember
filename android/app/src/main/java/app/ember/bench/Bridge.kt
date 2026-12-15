@@ -128,6 +128,12 @@ object Bridge {
 
     @JvmStatic fun cycleSpeed() { PlayerController.cycleSpeed() }
     @JvmStatic fun cycleAspect() { PlayerController.cycleAspect() }
+    @JvmStatic fun setVideoTransform(zoom: Int, scaleX: Int, scaleY: Int, panX: Int, panY: Int) {
+        PlayerController.setVideoTransform(zoom, scaleX, scaleY, panX, panY)
+    }
+    @JvmStatic fun adjustAudioDelay(delta: Double) {
+        PlayerController.adjustAudioDelay(delta)
+    }
     @JvmStatic fun cycleSleep() { PlayerController.cycleSleep() }
     @JvmStatic fun cycleAudio() { PlayerController.cycleAudio() }
     @JvmStatic fun cycleSubtitleTrack() { PlayerController.cycleSubtitleTrack() }
@@ -342,6 +348,7 @@ object Bridge {
 
     @JvmStatic
     external fun nativeGesturePct(kind: String, pct: Int)
+    external fun nativeVideoTransform(json: String)
 
     @JvmStatic
     external fun nativePlayerChrome(
