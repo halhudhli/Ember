@@ -131,6 +131,14 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
     // Player batch 1: aspect override + sleep timer state.
     private var aspectIndex: Int = 0
     private var aspectLabel: String = "تلقائي"
+    // Batch B live panels: per-channel manual zoom (percents) and
+    // audio delay, persisted in playback memory by channel identity.
+    private var zoomPct: Int = 100
+    private var scaleXPct: Int = 100
+    private var scaleYPct: Int = 100
+    private var panXPct: Int = 0
+    private var panYPct: Int = 0
+    private var audioDelaySeconds: Double = 0.0
     private var sleepIndex: Int = 0
     private var sleepLabel: String = "بدون مؤقت"
     private val handler = Handler(Looper.getMainLooper())
@@ -592,6 +600,54 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
         mpv?.let { publishTracks(it) }
     }
 
+    /** Apply manual zoom to mpv: video-zoom is log2 scale, pan is
+     *  a fraction of the video size. */
+    private fun applyVideoTransform(player: MPVLib) {
+        player.setPropertyDouble(
+            "video-zoom", kotlin.math.log2(zoomPct.coerceIn(50, 300) / 100.0))
+        player.setPropertyDouble("video-scale-x", scaleXPct.coerceIn(50, 200) / 100.0)
+        player.setPropertyDouble("video-scale-y", scaleYPct.coerceIn(50, 200) / 100.0)
+        player.setPropertyDouble("video-pan-x", panXPct.coerceIn(-50, 50) / 100.0)
+        player.setPropertyDouble("video-pan-y", panYPct.coerceIn(-50, 50) / 100.0)
+    }
+
+    private fun publishVideoTransform() {
+        Bridge.nativeVideoTransform(
+            org.json.JSONObject()
+                .put("zoom", zoomPct).put("scale_x", scaleXPct)
+                .put("scale_y", scaleYPct).put("pan_x", panXPct)
+                .put("pan_y", panYPct).put("audio_delay", audioDelaySeconds)
+                .toString(),
+        )
+    }
+
+    /** Zoom panel step: applies live over playing video and is
+     *  saved for this channel only. */
+    fun setVideoTransform(zoom: Int, scaleX: Int, scaleY: Int, panX: Int, panY: Int) {
+        zoomPct = zoom.coerceIn(50, 300)
+        scaleXPct = scaleX.coerceIn(50, 200)
+        scaleYPct = scaleY.coerceIn(50, 200)
+        panXPct = panX.coerceIn(-50, 50)
+        panYPct = panY.coerceIn(-50, 50)
+        mpv?.let { applyVideoTransform(it) }
+        saveMemory {
+            it.put("zoomPct", zoomPct).put("scaleXPct", scaleXPct)
+                .put("scaleYPct", scaleYPct).put("panXPct", panXPct)
+                .put("panYPct", panYPct)
+        }
+        publishVideoTransform()
+    }
+
+    /** Audio panel delay step (seconds), saved per channel. */
+    fun adjustAudioDelay(delta: Double) {
+        audioDelaySeconds = (audioDelaySeconds + delta).coerceIn(-10.0, 10.0)
+        mpv?.setPropertyDouble("audio-delay", audioDelaySeconds)
+        saveMemory { it.put("audioDelay", audioDelaySeconds) }
+        publishVideoTransform()
+        Bridge.nativeStatus(
+            "تأخير الصوت ${String.format(Locale.US, "%+.1f", audioDelaySeconds)}ث")
+    }
+
     fun cycleAudio() {
         mpv?.command(arrayOf("cycle", "audio"))
         handler.postDelayed({ mpv?.let { publishTracks(it) } }, 300)
@@ -734,6 +790,15 @@ object PlayerController : MPVLib.EventObserver, MPVLib.LogObserver {
             player.setPropertyDouble("speed", speed)
             syncSpeedIndex(speed)
         }
+        zoomPct = memory.optInt("zoomPct", 100).coerceIn(50, 300)
+        scaleXPct = memory.optInt("scaleXPct", 100).coerceIn(50, 200)
+        scaleYPct = memory.optInt("scaleYPct", 100).coerceIn(50, 200)
+        panXPct = memory.optInt("panXPct", 0).coerceIn(-50, 50)
+        panYPct = memory.optInt("panYPct", 0).coerceIn(-50, 50)
+        applyVideoTransform(player)
+        audioDelaySeconds = memory.optDouble("audioDelay", 0.0).coerceIn(-10.0, 10.0)
+        player.setPropertyDouble("audio-delay", audioDelaySeconds)
+        publishVideoTransform()
         subOffsetSeconds = memory.optDouble("offset", 0.0).coerceIn(-30.0, 30.0)
         player.setPropertyDouble("sub-delay", subOffsetSeconds)
         subMode = memory.optString("subMode")
