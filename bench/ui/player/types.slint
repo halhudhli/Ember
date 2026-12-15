@@ -2,7 +2,7 @@
 // Rust owns all data; Slint only renders. Ids are opaque strings chosen by
 // Rust (addon id + item id); Slint never parses them.
 
-export enum Screen { login, profiles, home, title, library, settings, actor, company, viewer, live, upcoming }
+export enum Screen { login, profiles, home, title, library, settings, actor, company, viewer, live, upcoming, search }
 export enum LoadState { ready, loading, empty, error }
 export enum LoginMode { password, device-code }
 export enum RowKind { catalog, continue-watching, library }
@@ -95,6 +95,16 @@ export struct TileItem {
     badge: string,       // "أرشيف" on catch-up channels, "" hides it
 }
 
+// One live group shelf: horizontal logo-card row. id = group id
+// ("" never used; ungrouped travels as "__ungrouped", recents as
+// "__recents"), title = group name, items = first channels.
+export struct LiveShelf {
+    id: string,
+    title: string,
+    items: [TileItem],
+}
+
+
 // Trailers / external links row.
 export struct LinkItem {
     id: string,
@@ -105,8 +115,13 @@ export struct LinkItem {
 export struct SourceItem {
     id: string,
     label: string,       // addon + quality, pre-formatted by Rust
-    detail: string,      // release title lines, pre-formatted
-    class-label: string, // ديبرد/سحابي/P2P
+    detail: string,      // release filename, pre-formatted
+    class-label: string, // ديبريد/سحابي/P2P
+    addon: string,       // tab key: addon display name as-is
+    class-key: string,   // "debrid" | "cloud" | "p2p" — never mixed
+    summary: string,     // unified card line: quality • picture • audio • size
+    quality: string,     // "4K"/"1080p"/"" — big block on the card
+    playable: bool,      // false = P2P (off by default), shown with reason
 }
 
 // One EPG programme in the channel guide panel. Rust pre-formats
