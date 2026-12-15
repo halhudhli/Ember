@@ -1,0 +1,224 @@
+// EMBER global search — one query fanned out to every addon
+// catalog declaring the Stremio `search` extra. Rust owns the
+// query, results and note; this screen only renders. The field is
+// display-only like every EMBER field: tapping it opens the native
+// text-entry sheet (same overlay as live-search).
+import { Theme } from "theme.slint";
+import { Strings } from "strings.slint";
+import { PosterItem, LoadState } from "types.slint";
+import {
+    SmokePanel, EmberButton, EmberMark, Icon, Chip, PosterCard, StateView
+} from "components.slint";
+
+// Centred prompt for the before-first-search and no-results
+// states: a cold hearth, one clear action (open the entry sheet).
+component SearchPrompt inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    in property <string> action-label;
+    callback action();
+    VerticalLayout {
+        alignment: center;
+        spacing: 16px;
+        HorizontalLayout {
+            alignment: center;
+            EmberMark { width: 84px; height: 84px; lit: 0.3; }
+        }
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: 28px;
+            font-weight: Theme.weight-bold;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.body;
+            color: Theme.text-dim;
+            font-size: 17px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: center;
+            EmberButton {
+                label: root.action-label;
+                icon-name: "search";
+                primary: true;
+                clicked => { root.action(); }
+            }
+        }
+    }
+}
+
+export component SearchScreen inherits Rectangle {
+    in property <[PosterItem]> items;
+    in property <LoadState> state: LoadState.empty;
+    in property <string> query;
+    // Rust-formatted status line: pending addons while loading,
+    // result count / partial-failure note when done, "" hides it.
+    in property <string> note;
+    callback edit();
+    callback clear();
+    callback retry();
+    callback poster-tapped(string);
+
+    property <bool> has-items: root.items.length > 0;
+
+    VerticalLayout {
+        padding: Theme.page-pad;
+        spacing: 18px;
+
+        // Header: title anchored at the RTL start, quiet subtitle.
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: end;
+                spacing: 12px;
+                Text {
+                    text: Strings.search-title;
+                    color: Theme.text;
+                    font-size: 36px;
+                    font-weight: Theme.weight-bold;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 11px; height: 11px; border-radius: 5.5px;
+                    background: Theme.ember-gradient;
+                    drop-shadow-blur: 12px;
+                    drop-shadow-color: Theme.glow-soft;
+                }
+            }
+            Text {
+                text: Strings.search-subtitle;
+                color: Theme.text-dim;
+                font-size: Theme.type-label;
+                horizontal-alignment: right;
+            }
+        }
+
+        // The search field: a lit smoke panel; tap opens the
+        // native entry sheet, the chip clears query + results.
+        SmokePanel {
+            height: 68px;
+            lit: true;
+            border-radius: Theme.radius-lg;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 20px;
+                spacing: 14px;
+                if root.query != "": Chip {
+                    y: (parent.height - self.height) / 2;
+                    label: Strings.search-clear;
+                    clicked => { root.clear(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.query == "" ? Strings.search-placeholder
+                        : root.query;
+                    color: root.query == "" ? Theme.text-faint : Theme.text;
+                    font-size: 20px;
+                    font-weight: root.query == "" ? Theme.weight-medium
+                        : Theme.weight-semibold;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    width: 28px; height: 28px;
+                    name: "search";
+                    tint: Theme.gold;
+                }
+            }
+            // Field tap, offset past the clear chip so the chip
+            // keeps its own tap area at the left end.
+            TouchArea {
+                x: root.query == "" ? 0px : 104px;
+                width: parent.width - self.x;
+                height: parent.height;
+                clicked => { root.edit(); }
+            }
+        }
+
+        if root.note != "": HorizontalLayout {
+            alignment: end;
+            spacing: 9px;
+            Text {
+                text: root.note;
+                color: Theme.text-dim;
+                font-size: 15.5px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 8px; height: 8px; border-radius: 4px;
+                background: Theme.ember-gradient;
+                opacity: root.state == LoadState.loading
+                    ? 0.45 + 0.55 * sin(animation-tick() / 360ms * 1rad)
+                    : 1;
+            }
+        }
+
+        if root.state == LoadState.loading && !root.has-items: StateView {
+            vertical-stretch: 1;
+            state: LoadState.loading;
+            title: Strings.search-loading;
+            body: "";
+        }
+        if root.state == LoadState.error && !root.has-items: StateView {
+            vertical-stretch: 1;
+            state: LoadState.error;
+            title: Strings.state-error-title;
+            body: root.note == "" ? Strings.search-error-body : root.note;
+            retry => { root.retry(); }
+        }
+        if root.state == LoadState.empty && root.query == "": SearchPrompt {
+            vertical-stretch: 1;
+            title: Strings.search-prompt-title;
+            body: Strings.search-prompt-body;
+            action-label: Strings.search-start;
+            action => { root.edit(); }
+        }
+        if root.state == LoadState.empty && root.query != "": SearchPrompt {
+            vertical-stretch: 1;
+            title: Strings.search-empty-title;
+            body: Strings.search-empty-body + " «" + root.query + "»";
+            action-label: Strings.search-again;
+            action => { root.edit(); }
+        }
+
+        // Results stream in per addon; the grid stays up while the
+        // rest are pending (note line counts them down). Windowed
+        // like the library grid: only rows near the viewport
+        // instantiate cards, RTL item 0 at the right.
+        if root.has-items
+                && (root.state == LoadState.ready
+                    || root.state == LoadState.loading
+                    || root.state == LoadState.error):
+            grid := Flickable {
+            vertical-stretch: 1;
+            property <int> cols: max(2, floor(
+                (self.width + 16px) / (Theme.poster-w + 16px)));
+            property <int> rows-count: ceil(root.items.length / self.cols);
+            content-width: self.cols * (Theme.poster-w + 16px) - 16px;
+            content-height: self.rows-count * (Theme.poster-h + 68px);
+            for item[idx] in root.items: Rectangle {
+                x: parent.width - (mod(idx, parent.cols) + 1) * Theme.poster-w
+                    - mod(idx, parent.cols) * 16px;
+                y: floor(idx / parent.cols) * (Theme.poster-h + 68px);
+                width: Theme.poster-w;
+                height: Theme.poster-h + 52px;
+                if self.y + Theme.poster-h + 68px
+                        > -grid.content-y - (Theme.poster-h + 68px)
+                    && self.y < -grid.content-y + grid.height
+                        + (Theme.poster-h + 68px): PosterCard {
+                    item: item;
+                    tapped => { root.poster-tapped(item.id); }
+                }
+            }
+        }
+    }
+}
