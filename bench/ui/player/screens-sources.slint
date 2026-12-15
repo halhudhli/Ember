@@ -1,0 +1,630 @@
+// EMBER redesign — «مجلس حول جمرة» for sources + mood.
+// Sources: a smoke panel rising from the ember at the bottom edge,
+// best source sealed with a lit coal, debrid/cloud in the warm zone
+// and P2P in a cold ash zone that never mixes. Mood: heat grades of
+// the coal (not generic chips) + tonight's pick on a smoke stage.
+// Rust owns filtering/counts/pick; Slint only renders.
+import { Theme } from "theme.slint";
+import {
+    LoadState, SourceItem, LinkItem, PosterItem
+} from "types.slint";
+import { SmokePanel, EmberButton, Chip } from "components.slint";
+
+// Rising incense-smoke ribbon: two translucent curls over a coal.
+// Decorative only, opacity/transform-free, cheap Paths.
+export component SmokeRibbon inherits Rectangle {
+    in property <float> strength: 1.0;
+    Path {
+        x: parent.width * 30%; y: 0;
+        width: parent.width * 42%; height: parent.height * 92%;
+        viewbox-width: 60; viewbox-height: 120;
+        commands: "M30 118 C16 92 46 82 34 58 C24 38 44 28 34 4";
+        stroke: #f5ecdc2e; stroke-width: 7px;
+        opacity: root.strength;
+    }
+    Path {
+        x: parent.width * 46%; y: parent.height * 8%;
+        width: parent.width * 34%; height: parent.height * 84%;
+        viewbox-width: 60; viewbox-height: 120;
+        commands: "M30 118 C20 94 44 84 35 60 C27 42 42 32 35 8";
+        stroke: #ff8a2a26; stroke-width: 4.5px;
+        opacity: root.strength;
+    }
+    Rectangle {
+        x: parent.width * 38%; y: parent.height - 14px;
+        width: parent.width * 26%; height: 13px; border-radius: 7px;
+        background: @radial-gradient(circle,
+            Theme.gold 0%, Theme.ember 62%, #b85c0e 100%);
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #ff6a1a99;
+        opacity: root.strength;
+    }
+}
+
+component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> cold: false;
+    callback clicked();
+    height: 42px;
+    width: chip-text.preferred-width + 32px;
+    border-radius: Theme.radius-chip;
+    background: root.active && !root.cold
+        ? @linear-gradient(135deg, Theme.gold 0%, Theme.ember 100%)
+        : root.active ? #8a7c6640 : Theme.smoke-soft;
+    border-color: root.active && root.cold ? Theme.text-faint
+        : root.active ? transparent : Theme.hairline;
+    border-width: 1px;
+    drop-shadow-blur: root.active && !root.cold ? 14px : 0px;
+    drop-shadow-color: #ff6a1a59;
+    animate background { duration: Theme.fade-fast; }
+    chip-text := Text {
+        text: root.label;
+        color: root.active && !root.cold ? Theme.accent-ink
+            : root.cold ? Theme.text-faint : Theme.text-dim;
+        font-size: 15px;
+        font-weight: root.active ? 700 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+component SourceCard inherits Rectangle {
+    in property <SourceItem> source;
+    in property <bool> featured: false;
+    callback selected(string);
+    height: root.featured ? 138px : 116px;
+    border-radius: Theme.radius-panel;
+    clip: true;
+    background: !root.source.playable
+        ? @linear-gradient(160deg, #1a1712d9 0%, #100e0bd9 100%)
+        : root.featured
+            ? @linear-gradient(150deg, #3a2410e6 0%, #171008e6 72%)
+            : @linear-gradient(160deg, #fff4e012 0%, #17110bb8 100%);
+    border-color: root.featured ? #ffc76666 : Theme.hairline;
+    border-width: 1px;
+    drop-shadow-blur: root.featured ? 22px : 0px;
+    drop-shadow-color: #ff6a1a4d;
+    opacity: root.source.playable ? 1 : 0.66;
+
+    HorizontalLayout {
+        padding: 18px;
+        spacing: 16px;
+        // Quality block + play coal (left, LTR facts)
+        VerticalLayout {
+            width: 86px;
+            spacing: 6px;
+            alignment: center;
+            Text {
+                text: root.source.quality != "" ? root.source.quality : "—";
+                color: root.source.playable ? Theme.gold : Theme.text-faint;
+                font-size: root.featured ? 27px : 23px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            if root.source.playable: HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 42px; height: 42px; border-radius: 21px;
+                    background: @linear-gradient(135deg,
+                        Theme.gold 0%, Theme.ember 100%);
+                    drop-shadow-blur: 14px;
+                    drop-shadow-color: #ff6a1a66;
+                    Text {
+                        text: "▶";
+                        color: Theme.accent-ink;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            if !root.source.playable: Text {
+                text: "مطفأ";
+                color: Theme.text-faint;
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 6px;
+            alignment: center;
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                if root.featured: Chip {
+                    label: "◆ الأفضل";
+                    tint: Theme.gold;
+                }
+                Chip {
+                    label: root.source.class-label;
+                    tint: root.source.class-key == "debrid" ? Theme.gold
+                        : root.source.class-key == "cloud" ? Theme.success
+                        : Theme.text-faint;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.source.addon;
+                    color: Theme.text;
+                    font-size: root.featured ? 20px : 18px;
+                    font-weight: 700;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+            Text {
+                text: root.source.summary;
+                color: Theme.text-dim;
+                font-size: 16px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.source.detail != "": Text {
+                text: root.source.detail;
+                color: Theme.text-faint;
+                font-size: 13.5px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if !root.source.playable: Text {
+                text: "منطقة باردة — P2P مغلق افتراضيًا ولا يُشغَّل";
+                color: Theme.text-faint;
+                font-size: 13.5px;
+                horizontal-alignment: right;
+            }
+        }
+    }
+    if root.source.playable: TouchArea {
+        clicked => { root.selected(root.source.id); }
+    }
+}
+
+component SkeletonCard inherits Rectangle {
+    in property <int> index: 0;
+    height: 116px;
+    border-radius: Theme.radius-panel;
+    background: @linear-gradient(160deg, #fff4e00d 0%, #17110bb8 100%);
+    border-color: Theme.hairline;
+    border-width: 1px;
+    opacity: 0.55 + 0.35 * sin((animation-tick() / 320ms + root.index * 0.35) * 1rad);
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        alignment: center;
+        Rectangle {
+            x: parent.width - 18px - 190px;
+            width: 190px; height: 20px; border-radius: 7px;
+            background: #ffe2b41f;
+        }
+        Rectangle {
+            x: parent.width - 18px - 300px;
+            width: 300px; height: 16px; border-radius: 6px;
+            background: #ffe2b414;
+        }
+        Rectangle {
+            x: parent.width - 18px - 240px;
+            width: 240px; height: 14px; border-radius: 6px;
+            background: #ffe2b40d;
+        }
+    }
+}
+
+// Half-screen smoke panel: artwork/title stay visible on the right,
+// sources scroll independently on the left over rising smoke.
+export component SourcePanel inherits Rectangle {
+    in property <[SourceItem]> sources;
+    in property <[LinkItem]> tabs;        // id "all" or addon name, detail = count
+    in property <string> active-tab: "all";
+    in property <string> active-class: "all"; // all|debrid|cloud|p2p
+    in property <int> debrid-count: 0;
+    in property <int> cloud-count: 0;
+    in property <int> p2p-count: 0;
+    in property <int> pending: 0;         // addons still answering
+    in property <LoadState> state: LoadState.loading;
+    in property <string> note;
+    callback close();
+    callback filter-selected(string, string);
+    callback source-selected(string);
+
+    Rectangle {
+        width: parent.width; height: parent.height;
+        background: #0c0a0866;
+        TouchArea { clicked => { root.close(); } }
+    }
+    Rectangle {
+        x: 0; y: 0;
+        width: min(parent.width * 55%, 800px);
+        height: parent.height;
+        background: @linear-gradient(180deg, #14100cf2 0%, #0c0a08f7 100%);
+        border-color: Theme.hairline;
+        border-width: 1px;
+        clip: true;
+        SmokeRibbon {
+            x: parent.width * 58%; y: parent.height * 46%;
+            width: 260px; height: parent.height * 54%;
+            strength: 0.55;
+        }
+        Rectangle {
+            x: 0; y: parent.height - 3px;
+            width: parent.width; height: 3px;
+            background: @linear-gradient(90deg,
+                transparent 0%, Theme.ember 45%, Theme.gold 80%, transparent 100%);
+        }
+        VerticalLayout {
+            padding: 28px;
+            spacing: 14px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 14px;
+                EmberButton {
+                    label: "إغلاق";
+                    clicked => { root.close(); }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    alignment: center;
+                    Text {
+                        text: "المصادر";
+                        color: Theme.text;
+                        font-size: 32px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: "الديبريد والسحابة في منطقة التوهّج، وP2P في منطقة باردة منفصلة";
+                        color: Theme.text-faint;
+                        font-size: 14px;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+                Rectangle {
+                    y: 12px;
+                    width: 20px; height: 20px; border-radius: 10px;
+                    background: @radial-gradient(circle,
+                        Theme.gold 0%, Theme.ember 70%, #b85c0e 100%);
+                    drop-shadow-blur: 18px;
+                    drop-shadow-color: #ff6a1a99;
+                }
+            }
+            Text {
+                text: root.pending > 0
+                    ? "يُجلب الدخان من الإضافات… تُنتظر " + root.pending + " إضافة (مهلة ١٠ ثوانٍ لكل إضافة)"
+                    : root.note;
+                color: Theme.text-faint;
+                font-size: 15px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+            }
+            Flickable {
+                height: 46px;
+                vertical-stretch: 0;
+                content-width: max(self.width, tabs-layout.preferred-width);
+                content-height: self.height;
+                tabs-layout := HorizontalLayout {
+                    width: max(parent.width, self.preferred-width);
+                    spacing: 10px;
+                    alignment: end;
+                    for tab in root.tabs: FilterChip {
+                        label: tab.label + " (" + tab.detail + ")";
+                        active: root.active-tab == tab.id;
+                        clicked => {
+                            root.filter-selected(tab.id, root.active-class);
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                FilterChip {
+                    label: "P2P بارد (" + root.p2p-count + ")";
+                    cold: true;
+                    active: root.active-class == "p2p";
+                    clicked => { root.filter-selected(root.active-tab, "p2p"); }
+                }
+                FilterChip {
+                    label: "سحابة (" + root.cloud-count + ")";
+                    active: root.active-class == "cloud";
+                    clicked => { root.filter-selected(root.active-tab, "cloud"); }
+                }
+                FilterChip {
+                    label: "ديبريد (" + root.debrid-count + ")";
+                    active: root.active-class == "debrid";
+                    clicked => { root.filter-selected(root.active-tab, "debrid"); }
+                }
+                FilterChip {
+                    label: "كل الأصناف";
+                    active: root.active-class == "all";
+                    clicked => { root.filter-selected(root.active-tab, "all"); }
+                }
+            }
+            Flickable {
+                vertical-stretch: 1;
+                content-height: list-layout.preferred-height;
+                list-layout := VerticalLayout {
+                    spacing: 12px;
+                    if root.pending > 0 && root.sources.length == 0:
+                        SkeletonCard { index: 0; }
+                    if root.pending > 0 && root.sources.length == 0:
+                        SkeletonCard { index: 1; }
+                    if root.pending > 0 && root.sources.length == 0:
+                        SkeletonCard { index: 2; }
+                    if root.pending > 0 && root.sources.length == 0:
+                        SkeletonCard { index: 3; }
+                    for source[idx] in root.sources: SourceCard {
+                        source: source;
+                        featured: idx == 0 && source.playable
+                            && root.active-class != "p2p";
+                        selected(id) => { root.source-selected(id); }
+                    }
+                    if root.pending == 0 && root.sources.length == 0:
+                        VerticalLayout {
+                            spacing: 10px;
+                            padding-top: 36px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 26px; height: 16px; border-radius: 8px;
+                                    background: #3a332a;
+                                }
+                            }
+                            Text {
+                                text: "موقد بارد";
+                                color: Theme.text;
+                                font-size: 21px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.note != "" ? root.note
+                                    : "لا مصادر مطابقة لهذا التبويب والصنف";
+                                color: Theme.text-dim;
+                                font-size: 16px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                }
+            }
+        }
+    }
+}
+
+// Opening state: the ember itself is the loader, smoke rising,
+// Arabic status; Rust swaps in the timeout reason after 30s.
+export component OpeningOverlay inherits Rectangle {
+    in property <image> icon;
+    in property <string> status;
+    in property <bool> timed-out: false;
+    callback close();
+    background: @radial-gradient(circle, #2a1a0cd9 0%, #0c0a08f2 72%);
+    TouchArea { }
+    SmokeRibbon {
+        x: parent.width * 50% - 110px; y: parent.height * 16%;
+        width: 220px; height: parent.height * 52%;
+        strength: root.timed-out ? 0.25 : 0.9;
+    }
+    VerticalLayout {
+        alignment: center;
+        spacing: 20px;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: 180px; height: 180px;
+                opacity: root.timed-out ? 0.5
+                    : 0.74 + 0.26 * sin(animation-tick() / 420ms * 1rad);
+            }
+        }
+        Text {
+            text: "E M B E R";
+            color: Theme.text;
+            font-size: 36px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.status;
+            color: root.timed-out ? Theme.danger : Theme.text-dim;
+            font-size: 19px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: center;
+            EmberButton {
+                label: root.timed-out ? "عودة إلى المصادر" : "إغلاق";
+                primary: root.timed-out;
+                clicked => { root.close(); }
+            }
+        }
+    }
+}
+
+// One heat grade of the coal: a coal dot that lights up when chosen.
+component HeatGrade inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    height: 46px;
+    width: grade-text.preferred-width + 44px;
+    border-radius: Theme.radius-chip;
+    background: root.active
+        ? @linear-gradient(135deg, #3a2410cc 0%, #171008cc 100%)
+        : Theme.smoke-soft;
+    border-color: root.active ? #ffc76680 : Theme.hairline;
+    border-width: 1px;
+    animate background, border-color { duration: Theme.fade-fast; }
+    Rectangle {
+        x: parent.width - 30px; y: 16px;
+        width: 14px; height: 14px; border-radius: 7px;
+        background: root.active
+            ? @radial-gradient(circle, Theme.gold 0%, Theme.ember 75%)
+            : #4a4034;
+        drop-shadow-blur: root.active ? 14px : 0px;
+        drop-shadow-color: #ff6a1a99;
+    }
+    grade-text := Text {
+        x: 14px;
+        width: parent.width - 48px;
+        text: root.label;
+        color: root.active ? Theme.gold : Theme.text-dim;
+        font-size: 15.5px;
+        font-weight: root.active ? 700 : 500;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+// Mood compass: heat grades + tonight's pick on a smoke stage.
+// Rust picks from catalog/library; tapping the stage opens it.
+export component MoodCompass inherits Rectangle {
+    in property <string> selected: "tonight";
+    in property <PosterItem> tonight;
+    in property <string> reason;
+    in property <bool> has-tonight: false;
+    callback mood-selected(string);
+    callback tonight-open(string);
+    height: 188px;
+    border-radius: Theme.radius-panel;
+    clip: true;
+    background: @linear-gradient(150deg, #2a1a0cb8 0%, #100c08d9 68%);
+    border-color: Theme.hairline;
+    border-width: 1px;
+
+    SmokeRibbon {
+        x: 6px; y: 18px;
+        width: 130px; height: parent.height - 24px;
+        strength: 0.7;
+    }
+    if root.has-tonight: TouchArea {
+        clicked => { root.tonight-open(root.tonight.id); }
+    }
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: 16px;
+        padding-bottom: 16px;
+        spacing: 22px;
+        VerticalLayout {
+            width: 92px;
+            spacing: 6px;
+            alignment: center;
+            Rectangle {
+                width: 92px; height: 118px;
+                border-radius: Theme.radius-card;
+                background: Theme.coal;
+                border-color: #ffc7664d;
+                border-width: 1px;
+                clip: true;
+                drop-shadow-blur: 18px;
+                drop-shadow-color: #ff6a1a40;
+                if root.tonight.has-poster: Image {
+                    width: parent.width; height: parent.height;
+                    source: root.tonight.poster;
+                    image-fit: cover;
+                }
+                if !root.tonight.has-poster: Text {
+                    width: parent.width - 12px;
+                    x: 6px;
+                    text: root.tonight.title;
+                    color: Theme.text-dim;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 9px;
+            alignment: center;
+            HorizontalLayout {
+                spacing: 9px;
+                alignment: end;
+                HeatGrade {
+                    label: "مغامرة";
+                    active: root.selected == "adventure";
+                    clicked => { root.mood-selected("adventure"); }
+                }
+                HeatGrade {
+                    label: "مؤثر";
+                    active: root.selected == "moving";
+                    clicked => { root.mood-selected("moving"); }
+                }
+                HeatGrade {
+                    label: "عائلي";
+                    active: root.selected == "family";
+                    clicked => { root.mood-selected("family"); }
+                }
+                HeatGrade {
+                    label: "يضحك";
+                    active: root.selected == "funny";
+                    clicked => { root.mood-selected("funny"); }
+                }
+                HeatGrade {
+                    label: "مشوّق";
+                    active: root.selected == "thrilling";
+                    clicked => { root.mood-selected("thrilling"); }
+                }
+                HeatGrade {
+                    label: "هادئ";
+                    active: root.selected == "calm";
+                    clicked => { root.mood-selected("calm"); }
+                }
+                HeatGrade {
+                    label: "الليلة";
+                    active: root.selected == "tonight";
+                    clicked => { root.mood-selected("tonight"); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "بوصلة المزاج";
+                        color: Theme.text;
+                        font-size: 23px;
+                        font-weight: 700;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: "درجات حرارة الجمرة";
+                        color: Theme.text-faint;
+                        font-size: 13px;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+            Text {
+                text: "ماذا يُشاهد الليلة؟";
+                color: Theme.text-faint;
+                font-size: 15px;
+                horizontal-alignment: right;
+            }
+            Text {
+                text: root.tonight.title
+                    + (root.tonight.year != "" ? "  (" + root.tonight.year + ")" : "")
+                    + (root.tonight.rating != "" ? "  ◆ " + root.tonight.rating : "");
+                color: Theme.gold;
+                font-size: 25px;
+                font-weight: 700;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            Text {
+                text: root.reason;
+                color: Theme.text-dim;
+                font-size: 15.5px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+    }
+}
