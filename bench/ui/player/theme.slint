@@ -1,35 +1,76 @@
-// EMBER Phase 1 — design tokens. Single source for colour, spacing, motion.
-// Chrome is transparent "smoke" over artwork/video; posters stay solid.
+// EMBER design tokens — «جمرة تتوهّج ودخان يصعد بهدوء».
+// Warm charcoal stage, ivory ink, one amber→ember gradient doing
+// all the signalling. Chrome is translucent smoke over solid
+// artwork/video; posters and channel logos stay solid.
+// Direction: ember-future-app prototype (owner-approved shape),
+// translated to Slint tokens; screens never use raw hex.
 export global Theme {
-    // Palette (inherited from the proven Phase 0a bench)
-    out property <color> bg-deep: #050506;
-    out property <color> smoke: #101014b8;        // panel tint, ~72% opaque
-    out property <color> smoke-strong: #101014e0; // dialogs / PIN pad
-    out property <color> smoke-soft: #10101480;   // chips, secondary buttons
-    out property <color> hairline: #ffffff26;
-    out property <color> accent: #f5a623;         // ember amber
-    out property <color> accent-dim: #f5a62355;
-    out property <color> accent-ink: #1a1206;     // text on accent
-    out property <color> text: #f3ead8;           // warm ivory
-    out property <color> text-dim: #f3ead8b3;
-    out property <color> text-faint: #f3ead880;
-    out property <color> danger: #ff6b5e;
-    out property <color> success: #7fd08c;
-    out property <color> scrim: #050506cc;
+    // Stage: warm charcoal, never blue-black.
+    out property <color> bg-deep: #0c0a08;
+    out property <color> bg-warm: #171008;
+    // Smoke glass: warm ivory-tinted translucency.
+    out property <color> smoke: #1c150ed9;        // panels over artwork
+    out property <color> smoke-strong: #17110df5; // sheets / dialogs
+    out property <color> smoke-soft: #fff4e014;   // chips, secondary
+    out property <color> hairline: #ffe2b424;     // warm hairline
+    // Ember signalling: gold → amber → ember orange.
+    out property <color> gold: #ffc766;
+    out property <color> accent: #f59b2e;
+    out property <color> ember: #ff6a1a;
+    out property <color> accent-dim: #f59b2e2e;
+    out property <color> accent-ink: #1a1206;
+    // Ink: warm ivory scale.
+    out property <color> text: #f5ecdc;
+    out property <color> text-dim: #c9b797;
+    out property <color> text-faint: #97876c;
+    out property <color> danger: #ff5a3c;
+    out property <color> success: #7fc97f;
+    out property <color> scrim: #0c0a08d9;
 
-    // Geometry (logical px; MagicPad 3 landscape ≈ 1600×1067 logical)
-    out property <length> nav-rail-width: 76px;
-    out property <length> page-pad: 40px;
-    out property <length> poster-w: 150px;
-    out property <length> poster-h: 225px;        // 2:3
-    out property <length> backdrop-card-w: 300px; // continue-watching 16:9
+    // Geometry (logical px; MagicPad 3 landscape ≈ 1600×1067)
+    out property <length> nav-rail-width: 84px;
+    out property <length> page-pad: 36px;
+    out property <length> poster-w: 152px;
+    out property <length> poster-h: 228px;        // 2:3
+    out property <length> backdrop-card-w: 300px; // 16:9
     out property <length> backdrop-card-h: 169px;
-    out property <length> radius-panel: 18px;
-    out property <length> radius-card: 12px;
+    out property <length> radius-panel: 22px;
+    out property <length> radius-card: 16px;
     out property <length> radius-chip: 999px;
     out property <length> touch-min: 48px;
 
-    // Motion (opacity/offset only; never animate layout of lists)
+
+    // Extended tokens (shared redesign system).
+    out property <color> accent-faint: #f59b2e1a;
+    out property <color> ash: #2a2118;
+    out property <color> coal: #17110d;
+    out property <color> glow: #ff8a2a;
+    out property <color> glow-soft: #ff8a2a33;
+    out property <color> hairline-strong: #ffe2b445;
+    out property <color> smoke-sheen: #fff4e01f;
+    out property <brush> ember-gradient: @linear-gradient(135deg, #ffc766 0%, #f59b2e 55%, #ff6a1a 100%);
+    out property <brush> coal-gradient: @linear-gradient(160deg, #241a10 0%, #120b06 70%, #0c0a08 100%);
+    out property <length> button-h: 52px;
+    out property <length> chip-h: 40px;
+    out property <length> dock-h: 68px;
+    out property <length> gutter: 18px;
+    out property <length> radius-xs: 8px;
+    out property <length> radius-sm: 12px;
+    out property <length> radius-md: 16px;
+    out property <length> radius-lg: 22px;
+    out property <length> radius-xl: 28px;
+    out property <length> type-micro: 12px;
+    out property <length> type-caption: 14px;
+    out property <length> type-label: 16px;
+    out property <length> type-subhead: 20px;
+    out property <length> type-heading: 28px;
+    out property <int> weight-medium: 500;
+    out property <int> weight-semibold: 600;
+    out property <int> weight-bold: 700;
+    out property <duration> focus-move: 220ms;
+    out property <duration> press: 120ms;
+
+    // Motion (opacity/transform only)
     out property <duration> fade-fast: 160ms;
     out property <duration> fade-med: 280ms;
     out property <duration> bg-crossfade: 450ms;
