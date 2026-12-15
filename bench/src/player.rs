@@ -22,7 +22,7 @@ use crate::core::{
 use crate::images::{self, DecodedImage};
 use crate::details::{self, RatingSet, TmdbDetails, TmdbTitle};
 use crate::{
-    CatalogRow, EpisodeItem, LinkItem, LoadState, LoginMode, PlayerWindow, PosterItem, ProgrammeItem,
+    CatalogRow, EpisodeItem, LinkItem, LiveShelf, LoadState, LoginMode, PlayerWindow, PosterItem, ProgrammeItem,
     ProfileItem, SourceItem, RowKind, Screen, SeasonGroup, TileItem, TitleMeta, TmdbState,
 };
 
@@ -51,6 +51,17 @@ const MAX_LIVE_LOGOS: usize = 300;
 /// Logo jobs submitted per publish (the rest follow in later batches
 /// as earlier ones land, so the scheduler is never flooded).
 const LIVE_LOGO_BATCH: usize = 60;
+/// Group shelves published per page (recents shelf always first)
+/// and logo cards per shelf; «عرض الكل» opens the full group list.
+const LIVE_SHELF_PAGE: usize = 24;
+const LIVE_SHELF_ITEMS: usize = 12;
+/// Global search fan-out caps: one slow addon gives up at 8s, the
+/// whole search settles by 9s with whatever already arrived.
+const SEARCH_CATALOG_TIMEOUT_SECS: u64 = 8;
+const SEARCH_DEADLINE: Duration = Duration::from_secs(9);
+const MAX_SEARCH_CATALOGS: usize = 24;
+const MAX_SEARCH_RESULTS: usize = 300;
+const MAX_SEARCH_PER_CATALOG: usize = 100;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Title {
@@ -410,6 +421,17 @@ struct AppState {
     sources_for: String,
     sources_generation: u64,
     sources_diag: String,
+    /// Batch C panel filter: addon tab ("all" or addon name) and
+    /// class ("all"|"debrid"|"cloud"|"p2p"); classes never mix.
+    source_tab: String,
+    source_class: String,
+    /// Per-addon failures for the panel note (Arabic reason tags).
+    sources_errors: Vec<String>,
+    /// Mood compass selection ("tonight"|"calm"|…).
+    mood_selected: String,
+    /// Epoch ms of the last source tap; 0 = not opening. Drives the
+    /// opening overlay + tap→first-frame perf counter.
+    opening_since_ms: u64,
     tmdb_id_cache: HashMap<String, (String, i64)>,
     /// Play-best pressed while sources still loading: play the
     /// first excellent debrid source the moment it lands.
@@ -441,6 +463,16 @@ struct AppState {
     live_snapshot_only: bool,
     /// Channel window size published to the model (pagination).
     live_limit: usize,
+    /// Group shelves published so far (shelves mode pagination).
+    live_shelf_limit: usize,
+    /// Shelf buckets per playlist generation: (shelf id, title,
+    /// first channel indices) + channel-id index for recents, so
+    /// logo-batch republishes never rescan 20k channels.
+    live_shelf_cache: Option<(
+        u64,
+        Vec<(String, String, Vec<usize>)>,
+        HashMap<String, usize>,
+    )>,
     /// Bumped on every favourite toggle; part of the filter-cache
     /// key only while favourites-only filtering is on.
     live_fav_version: u64,
@@ -455,6 +487,10 @@ struct AppState {
     /// Decoded logos keyed by `playlist_id\u{1}channel_id` (channel
     /// ids collide across providers).
     live_logos: HashMap<String, DecodedImage>,
+    /// Insertion order of `live_logos` for LRU eviction: a full
+    /// cache evicts the oldest logo instead of refusing new ones
+    /// for the rest of the session.
+    live_logo_order: VecDeque<String>,
     /// Logo keys queued/loading right now — never submitted twice.
     live_logo_inflight: HashSet<String>,
     /// Logo keys that failed (or overflowed the cache) this session
@@ -510,6 +546,14 @@ struct AppState {
     pending_playlist_kind: String,
     pending_playlist_url: String,
     pending_playlist_user: String,
+    // Global search (addon search catalogs, streamed per addon).
+    search_query: String,
+    search_results: Vec<Title>,
+    search_state: LoadState,
+    search_note: String,
+    /// Bumped on every query/clear/profile switch: stale addon
+    /// replies must never paint over a newer search.
+    search_generation: u64,
     upcoming_items: Vec<crate::upcoming::CountdownItem>,
     upcoming_anime: Vec<crate::upcoming::AnilistTitle>,
     upcoming_state: LoadState,
@@ -593,6 +637,11 @@ impl Default for AppState {
             sources_for: String::new(),
             sources_generation: 0,
             sources_diag: String::new(),
+            source_tab: "all".into(),
+            source_class: "all".into(),
+            sources_errors: Vec::new(),
+            mood_selected: "tonight".into(),
+            opening_since_ms: 0,
             tmdb_id_cache: HashMap::new(),
             autoplay_armed: false,
             playlists: Vec::new(), live_current: String::new(), live_playlist: None,
@@ -601,9 +650,11 @@ impl Default for AppState {
             live_archive_only: false,
             live_state: LoadState::Empty, live_note: String::new(), live_generation: 0,
             live_loaded: false, live_playlist_gen: 0, live_snapshot_only: false,
-            live_limit: LIVE_PAGE_SIZE, live_fav_version: 0, live_filter_cache: None,
+            live_limit: LIVE_PAGE_SIZE, live_shelf_limit: LIVE_SHELF_PAGE,
+            live_shelf_cache: None, live_fav_version: 0, live_filter_cache: None,
             live_label_gen: 0, live_label_minute: 0, live_labels: HashMap::new(),
-            live_logos: HashMap::new(), live_logo_inflight: HashSet::new(),
+            live_logos: HashMap::new(), live_logo_order: VecDeque::new(),
+            live_logo_inflight: HashSet::new(),
             live_logo_failed: HashSet::new(), live_logo_dirty: false,
             live_logo_more_pending: false,
             live_logo_publish_scheduled: false, live_logo_last_publish: None,
@@ -626,6 +677,9 @@ impl Default for AppState {
             vod_detail_note: String::new(), vod_detail_generation: 0,
             pending_playlist_kind: String::new(), pending_playlist_url: String::new(),
             pending_playlist_user: String::new(),
+            search_query: String::new(), search_results: Vec::new(),
+            search_state: LoadState::Empty, search_note: String::new(),
+            search_generation: 0,
             upcoming_items: Vec::new(), upcoming_anime: Vec::new(),
             upcoming_state: LoadState::Empty, upcoming_note: String::new(), upcoming_generation: 0,
         }
@@ -641,6 +695,8 @@ static FIRST_POSTER_MS: AtomicU64 = AtomicU64::new(0);
 static FIRST_ROW_MS: AtomicU64 = AtomicU64::new(0);
 static CATALOG_DONE_MS: AtomicU64 = AtomicU64::new(0);
 static SOURCE_FIRST_MS: AtomicU64 = AtomicU64::new(0);
+/// Last source-tap → first-frame (file-loaded) ms, batch C.
+static FIRST_FRAME_TAP_MS: AtomicU64 = AtomicU64::new(0);
 fn mark_timing(cell: &AtomicU64, label: &str) {
     if cell.load(Ordering::SeqCst) == 0 {
         if let Some(t0) = *SYNC_STARTED.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -733,6 +789,11 @@ fn clear_profile_state(s: &mut AppState) {
     s.pin_busy = false;
     s.offline = false;
     s.autoplay_armed = false;
+    s.search_query.clear();
+    s.search_results.clear();
+    s.search_state = LoadState::Empty;
+    s.search_note.clear();
+    s.search_generation += 1;
     s.upcoming_items.clear();
     s.upcoming_anime.clear();
     s.upcoming_generation += 1;
@@ -743,6 +804,10 @@ fn clear_content_ui(ui: &PlayerWindow) {
     reset_ui_models();
     ui.set_home_rows(ModelRc::new(VecModel::from(Vec::<CatalogRow>::new())));
     ui.set_library_items(ModelRc::new(VecModel::from(Vec::<PosterItem>::new())));
+    ui.set_search_items(ModelRc::new(VecModel::from(Vec::<PosterItem>::new())));
+    ui.set_search_query(SharedString::default());
+    ui.set_search_note(SharedString::default());
+    ui.set_search_state(LoadState::Empty);
     ui.set_focused_id(SharedString::default());
     ui.set_has_focus(false);
     ui.set_cycling(false);
@@ -969,6 +1034,9 @@ fn protected_poster_keys(s: &AppState) -> HashSet<String> {
     for t in s.library_titles.iter().take(24) {
         protected.insert(t.key.clone());
     }
+    for t in s.search_results.iter().take(24) {
+        protected.insert(t.key.clone());
+    }
     protected
 }
 
@@ -987,6 +1055,8 @@ struct UiModels {
     home_signature: Vec<(String, String, RowKind, Vec<String>)>,
     library: Option<Rc<VecModel<PosterItem>>>,
     library_signature: Vec<String>,
+    search: Option<Rc<VecModel<PosterItem>>>,
+    search_signature: Vec<String>,
 }
 
 thread_local! {
@@ -1007,6 +1077,114 @@ fn poster_item_changed(a: &PosterItem, b: &PosterItem) -> bool {
         || a.progress_label != b.progress_label
         || a.year != b.year
         || a.rating != b.rating
+}
+
+/// Mood compass (batch C): genre keywords per mood, matched against
+/// the existing catalog/library genres (English or Arabic as synced).
+fn mood_keywords(mood: &str) -> &'static [&'static str] {
+    match mood {
+        "calm" => &["drama", "romance", "دراما", "رومانسي"],
+        "thrilling" => &["thriller", "mystery", "crime", "إثارة", "غموض", "جريمة"],
+        "funny" => &["comedy", "كوميديا"],
+        "family" => &["family", "animation", "عائلي", "رسوم", "أنيميشن"],
+        "moving" => &["romance", "drama", "رومانسي", "دراما"],
+        "adventure" => &["action", "adventure", "sci-fi", "science fiction", "أكشن", "مغامرة", "خيال علمي"],
+        _ => &[],
+    }
+}
+
+fn mood_label(mood: &str) -> &'static str {
+    match mood {
+        "calm" => "هادئ",
+        "thrilling" => "مشوّق",
+        "funny" => "يضحك",
+        "family" => "عائلي",
+        "moving" => "مؤثر",
+        "adventure" => "مغامرة",
+        _ => "الليلة",
+    }
+}
+
+/// Tonight pick: highest-rated match for the mood (library first),
+/// rotating nightly among the top matches so it is stable all
+/// evening and changes tomorrow. No match -> honest fallback note.
+fn publish_mood(ui: &PlayerWindow, state: &Shared) {
+    let (selected, pick, reason) = {
+        let s = state.lock().unwrap();
+        let selected = s.mood_selected.clone();
+        let keywords = mood_keywords(&selected);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut all: Vec<Title> = Vec::new();
+        for t in s
+            .library_titles
+            .iter()
+            .chain(s.rows.iter().flat_map(|(_, _, _, items)| items.iter()))
+        {
+            if seen.insert(t.key.clone()) {
+                all.push(t.clone());
+            }
+        }
+        let matches = |t: &Title| {
+            keywords.is_empty()
+                || t.genres.iter().any(|g| {
+                    let g = g.to_lowercase();
+                    keywords.iter().any(|k| g.contains(k))
+                })
+        };
+        let mut pool: Vec<Title> = all.iter().filter(|t| matches(t)).cloned().collect();
+        let fell_back = pool.is_empty() && !all.is_empty();
+        if fell_back {
+            pool = all.clone();
+        }
+        pool.sort_by(|a, b| {
+            b.in_library
+                .cmp(&a.in_library)
+                .then(
+                    b.rating
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a.rating.unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(a.name.cmp(&b.name))
+        });
+        // Rotate within the top 5 by day, stable for the evening.
+        let pick = if pool.is_empty() {
+            None
+        } else {
+            let top = pool.len().min(5);
+            let day = (epoch_ms() / 86_400_000) as usize;
+            Some(pool[day % top].clone())
+        };
+        let reason = pick.as_ref().map(|t| {
+            let mut parts: Vec<String> = Vec::new();
+            if fell_back {
+                parts.push("لا عمل مطابق للمزاج في الكتالوج الحالي — يُعرض الأعلى تقييمًا".into());
+            } else if selected != "tonight" {
+                parts.push(format!("مزاج {}", mood_label(&selected)));
+            }
+            if t.in_library {
+                parts.push("من المكتبة".into());
+            }
+            if let Some(r) = t.rating {
+                parts.push(format!("تقييم {r:.1}"));
+            }
+            if !t.genres.is_empty() {
+                parts.push(t.genres.join(" • "));
+            }
+            parts.join(" • ")
+        });
+        let pick = pick.map(|t| {
+            let item = t.to_poster(poster_for(&s, &t, false), false);
+            item
+        });
+        (selected, pick, reason.unwrap_or_default())
+    };
+    ui.set_mood_selected(selected.into());
+    ui.set_has_tonight(pick.is_some());
+    if let Some(item) = pick {
+        ui.set_tonight_item(item);
+    }
+    ui.set_tonight_reason(reason.into());
 }
 
 fn refresh_home_models(ui: &PlayerWindow, state: &Shared) {
@@ -1127,6 +1305,7 @@ fn refresh_home_models(ui: &PlayerWindow, state: &Shared) {
     ui.set_library_state(library_state);
     ui.set_home_state(home_state);
     ui.set_offline(offline);
+    publish_mood(ui, state);
     refresh_settings(ui, state);
 }
 
@@ -1149,6 +1328,7 @@ fn apply_dirty_posters(state: &Shared, budget: usize) -> usize {
     // Resolve each key to (row, index, item) / (library index, item).
     let mut row_updates: Vec<(usize, usize, PosterItem)> = Vec::new();
     let mut library_updates: Vec<(usize, PosterItem)> = Vec::new();
+    let mut search_updates: Vec<(usize, PosterItem)> = Vec::new();
     {
         let s = state.lock().unwrap();
         for storage_key in &keys {
@@ -1179,6 +1359,17 @@ fn apply_dirty_posters(state: &Shared, budget: usize) -> usize {
                         ),
                     ));
                 }
+                if let Some(idx) =
+                    s.search_results.iter().position(|t| t.key == title_key)
+                {
+                    search_updates.push((
+                        idx,
+                        s.search_results[idx].to_poster(
+                            poster_for(&s, &s.search_results[idx], false),
+                            false,
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -1191,6 +1382,11 @@ fn apply_dirty_posters(state: &Shared, budget: usize) -> usize {
         }
         if let Some(model) = &models.library {
             for (idx, item) in library_updates {
+                model.set_row_data(idx, item);
+            }
+        }
+        if let Some(model) = &models.search {
+            for (idx, item) in search_updates {
                 model.set_row_data(idx, item);
             }
         }
@@ -1248,6 +1444,10 @@ fn perf_report(state: &Shared) -> String {
         out.push_str(&format!("{sources_diag}\n"));
     }
     out.push_str(&format!("التشغيل (loadfile ← أول إطار): {}\n", playback.trim()));
+    out.push_str(&format!(
+        "ضغط المصدر ← أول إطار: {}ms\n",
+        FIRST_FRAME_TAP_MS.load(Ordering::SeqCst)
+    ));
     out.push_str(
         "\nالأهداف: أول صف دافئ <400ms • بارد <2.5s • 90% بوسترات الشاشة الأولى دافئ <800ms • إطار تمرير p95 <8.3ms • أول مصدر <3s • ضغط المصدر ← أول إطار <2.5s • ذاكرة بوسترات <120MB\n",
     );
@@ -2752,7 +2952,7 @@ fn focus_title(ui: &PlayerWindow, state: &Shared, key: &str) {
 
 fn class_label(class: SourceClass) -> &'static str {
     match class {
-        SourceClass::Debrid => "ديبرد ⚡",
+        SourceClass::Debrid => "ديبريد ⚡",
         SourceClass::Cloud => "سحابي",
         SourceClass::P2p => "P2P",
     }
@@ -2799,53 +2999,159 @@ fn stable_source_id(src: &StreamSource) -> String {
     format!("src-{:016x}", h.finish())
 }
 
+fn class_key(class: SourceClass) -> &'static str {
+    match class {
+        SourceClass::Debrid => "debrid",
+        SourceClass::Cloud => "cloud",
+        SourceClass::P2p => "p2p",
+    }
+}
+
+/// Unified source-card summary (batch C): one comparable line —
+/// quality • picture • audio • size (• seeders for P2P only).
+fn source_summary(src: &StreamSource) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !src.quality.is_empty() {
+        parts.push(src.quality.clone());
+    }
+    let lower = src.title.to_lowercase();
+    let picture = if lower.contains("dolby vision") || lower.contains("dovi") {
+        "Dolby Vision"
+    } else if lower.contains("hdr10+") {
+        "HDR10+"
+    } else if lower.contains("hdr") {
+        "HDR"
+    } else {
+        ""
+    };
+    if !picture.is_empty() {
+        parts.push(picture.into());
+    }
+    if !src.codec.is_empty() {
+        parts.push(src.codec.clone());
+    }
+    if !src.audio.is_empty() {
+        parts.push(src.audio.clone());
+    }
+    if let Some(bytes) = src.size_bytes {
+        if bytes >= 1_000_000_000 {
+            parts.push(format!("{:.1} GB", bytes as f64 / 1e9));
+        } else {
+            parts.push(format!("{} MB", bytes / 1_000_000));
+        }
+    }
+    if src.class == SourceClass::P2p {
+        if let Some(sd) = src.seeders {
+            parts.push(format!("بذور {sd}"));
+        }
+    }
+    if parts.is_empty() {
+        "لا مواصفات معلنة".into()
+    } else {
+        parts.join(" • ")
+    }
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Publish the panel view: filtered cards + addon tabs + class
+/// counts. Debrid/cloud/P2P stay separate (counts always visible,
+/// P2P listed but never playable while its toggle is off).
 fn publish_sources(ui: &PlayerWindow, state: &Shared, done: bool, pending: usize) {
-    let (items, debrid, cloud, diag) = {
+    let (items, tabs, debrid, cloud, p2p, note, tab, class) = {
         let s = state.lock().unwrap();
-        let debrid = s.sources.iter().filter(|x| x.class == SourceClass::Debrid).count();
-        let cloud = s.sources.iter().filter(|x| x.class == SourceClass::Cloud).count();
+        let count = |c: SourceClass| s.sources.iter().filter(|x| x.class == c).count();
+        let (debrid, cloud, p2p) = (
+            count(SourceClass::Debrid),
+            count(SourceClass::Cloud),
+            count(SourceClass::P2p),
+        );
+        // Tabs: الكل + one per addon that answered, first-seen order.
+        let mut tabs: Vec<LinkItem> = vec![LinkItem {
+            id: "all".into(),
+            label: "الكل".into(),
+            detail: s.sources.len().to_string().into(),
+        }];
+        for src in &s.sources {
+            if !tabs.iter().any(|t| t.id.as_str() == src.addon_name) {
+                tabs.push(LinkItem {
+                    id: src.addon_name.clone().into(),
+                    label: src.addon_name.clone().into(),
+                    detail: s
+                        .sources
+                        .iter()
+                        .filter(|x| x.addon_name == src.addon_name)
+                        .count()
+                        .to_string()
+                        .into(),
+                });
+            }
+        }
+        // RTL: Slint lays tabs left-to-right, so publish reversed
+        // and «الكل» lands at the right (start) edge.
+        tabs.reverse();
         let items: Vec<SourceItem> = s
             .sources
             .iter()
+            .filter(|src| s.source_tab == "all" || src.addon_name == s.source_tab)
+            .filter(|src| s.source_class == "all" || class_key(src.class) == s.source_class)
             .map(|src| SourceItem {
                 id: stable_source_id(src).into(),
                 label: source_label(src).into(),
-                detail: format!(
-                    "الدقة: {}\nالصورة: {}{}\nالصوت: {}\nالحجم: {}",
-                    if src.quality.is_empty() { "—" } else { &src.quality },
-                    if src.codec.is_empty() { "—" } else { &src.codec },
-                    if src.title.to_lowercase().contains("hdr") || src.title.to_lowercase().contains("dolby vision") {
-                        " HDR"
-                    } else {
-                        ""
-                    },
-                    if src.audio.is_empty() { "—" } else { &src.audio },
-                    src.size_bytes
-                        .map(|b| format!("{:.1} GB", b as f64 / 1e9))
-                        .unwrap_or_else(|| "—".into())
-                )
+                detail: if !src.filename.is_empty() {
+                    src.filename.clone()
+                } else {
+                    src.title.lines().next().unwrap_or_default().to_string()
+                }
                 .into(),
                 class_label: class_label(src.class).into(),
+                addon: src.addon_name.clone().into(),
+                class_key: class_key(src.class).into(),
+                summary: source_summary(src).into(),
+                quality: src.quality.clone().into(),
+                playable: src.class != SourceClass::P2p && src.url.is_some(),
             })
             .collect();
-        (items, debrid, cloud, s.sources_diag.clone())
+        let mut note = format!("ديبريد {debrid} • سحابة {cloud} • P2P {p2p} (مطفأ)");
+        if !s.sources_errors.is_empty() {
+            note.push_str(&format!(" • تعذّر: {}", s.sources_errors.join("، ")));
+        }
+        (
+            items,
+            tabs,
+            debrid,
+            cloud,
+            p2p,
+            note,
+            s.source_tab.clone(),
+            s.source_class.clone(),
+        )
     };
     ui.set_title_sources(ModelRc::new(VecModel::from(items)));
+    ui.set_source_tabs(ModelRc::new(VecModel::from(tabs)));
+    ui.set_source_tab(tab.into());
+    ui.set_source_class(class.into());
+    ui.set_sources_debrid_count(debrid as i32);
+    ui.set_sources_cloud_count(cloud as i32);
+    ui.set_sources_p2p_count(p2p as i32);
+    ui.set_sources_pending(pending as i32);
     if done {
         ui.set_sources_state(if debrid + cloud > 0 {
             LoadState::Ready
         } else {
             LoadState::Empty
         });
-        ui.set_sources_note(format!("ديبرد {debrid} • سحابي {cloud}").into());
+        ui.set_sources_note(note.into());
     } else if debrid + cloud > 0 {
         // Sources already visible while slower addons still answer.
         ui.set_sources_state(LoadState::Ready);
-        ui.set_sources_note(
-            format!("ديبرد {debrid} • سحابي {cloud} • جارٍ انتظار {pending} إضافة…").into(),
-        );
+        ui.set_sources_note(note.into());
     }
-    let _ = diag;
 }
 
 /// Fetch streams mawj-style: all addons in parallel, each addon's
@@ -2885,9 +3191,31 @@ fn fetch_sources(
         s.autoplay_armed = autoplay;
         s.sources_for = item_id.clone();
         s.sources_diag.clear();
+        s.sources_errors.clear();
+        s.source_tab = "all".into();
+        s.source_class = "all".into();
         SOURCE_FIRST_MS.store(0, Ordering::SeqCst);
         s.sources_generation
     };
+    {
+        let weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_title_sources(ModelRc::new(VecModel::from(Vec::<SourceItem>::new())));
+                ui.set_source_tabs(ModelRc::new(VecModel::from(vec![LinkItem {
+                    id: "all".into(),
+                    label: "الكل".into(),
+                    detail: "0".into(),
+                }])));
+                ui.set_source_tab("all".into());
+                ui.set_source_class("all".into());
+                ui.set_sources_debrid_count(0);
+                ui.set_sources_cloud_count(0);
+                ui.set_sources_p2p_count(0);
+                ui.set_sources_pending(1);
+            }
+        });
+    }
     std::thread::spawn(move || {
         let addons = state.lock().unwrap().addons.clone();
         let total = addons
@@ -2914,10 +3242,16 @@ fn fetch_sources(
                 if s.sources_generation != generation {
                     return;
                 }
+                if let Some(e) = &diag.error {
+                    s.sources_errors
+                        .push(format!("{} ({e})", diag.addon_name));
+                }
+                // P2P stays listed under its own class (batch C
+                // separation); playable=false keeps it unplayable.
                 s.sources.extend(
                     sources
                         .into_iter()
-                        .filter(|src| src.class != SourceClass::P2p && src.url.is_some()),
+                        .filter(|src| src.url.is_some() || src.info_hash.is_some()),
                 );
                 let merged = core::dedupe_streams(std::mem::take(&mut s.sources));
                 let clean: Vec<StreamSource> = merged
@@ -2926,7 +3260,16 @@ fn fetch_sources(
                     .cloned()
                     .collect();
                 s.sources = if clean.is_empty() { merged } else { clean };
-                core::sort_streams(&mut s.sources);
+                s.sources.sort_by(|a, b| {
+                    let rank = |c: SourceClass| match c {
+                        SourceClass::Debrid => 0,
+                        SourceClass::Cloud => 1,
+                        SourceClass::P2p => 2,
+                    };
+                    rank(a.class)
+                        .cmp(&rank(b.class))
+                        .then(b.score.cmp(&a.score))
+                });
                 s.sources_diag = format!(
                     "مصادر: {}ms إجمالي • {}",
                     started.elapsed().as_millis(),
@@ -2974,8 +3317,9 @@ fn fetch_sources(
                 }
                 if let Some(ui) = weak.upgrade() {
                     ui.set_sources_state(LoadState::Empty);
+                    ui.set_sources_pending(0);
                     ui.set_sources_note(
-                        "لا إضافة مصادر تدعم هذا العمل — تأكد من إضافاتك في Nuvio".into(),
+                        "لا إضافة مصادر تدعم هذا العمل — يُتحقق من الإضافات في Nuvio".into(),
                     );
                 }
             });
@@ -3093,7 +3437,15 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
         )
     };
     let Some(source) = source else { return };
+    // P2P never plays while its toggle is off (batch C separation).
+    if source.class == SourceClass::P2p {
+        return;
+    }
     let Some(url) = source.url.clone() else { return };
+    // Opening state + tap→first-frame counter (batch C): the tick
+    // loop shows the ember overlay until perf-playback.txt lands.
+    state.lock().unwrap().opening_since_ms = epoch_ms();
+    crate::perf::mark("source-tap");
     let headers_json = serde_json::Value::Object(
         source
             .headers
@@ -3716,6 +4068,365 @@ fn publish_viewer(ui: &PlayerWindow, state: &Shared) {
     queue_title_images(state, jobs);
 }
 
+// ---------------------------------------------------- global search
+// One query fanned out in parallel to every addon catalog that
+// declares the Stremio `search` extra (core::select_search_catalogs).
+// Results stream in per addon, deduped across addons, and settle by
+// SEARCH_DEADLINE with whatever arrived; posters ride the shared
+// poster_sched into the same poster memory as home/library, and a
+// tap opens the existing title page (results enter `titles` first).
+
+fn publish_search(ui: &PlayerWindow, state: &Shared) {
+    let (items, query, search_state, note) = {
+        let s = state.lock().unwrap();
+        (
+            s.search_results
+                .iter()
+                .map(|t| t.to_poster(poster_for(&s, t, false), false))
+                .collect::<Vec<PosterItem>>(),
+            s.search_query.clone(),
+            s.search_state,
+            s.search_note.clone(),
+        )
+    };
+    let signature: Vec<String> = items.iter().map(|i| i.id.to_string()).collect();
+    UI_MODELS.with(|models| {
+        let mut models = models.borrow_mut();
+        if models.search.is_some() && models.search_signature == signature {
+            // Same structure: poster arrivals update single cards.
+            if let Some(model) = &models.search {
+                for (idx, item) in items.iter().enumerate() {
+                    let changed = model
+                        .row_data(idx)
+                        .map(|old| poster_item_changed(&old, item))
+                        .unwrap_or(true);
+                    if changed {
+                        model.set_row_data(idx, item.clone());
+                    }
+                }
+            }
+        } else {
+            let model = Rc::new(VecModel::from(items));
+            ui.set_search_items(ModelRc::from(model.clone()));
+            models.search = Some(model);
+            models.search_signature = signature;
+        }
+    });
+    ui.set_search_query(query.into());
+    ui.set_search_state(search_state);
+    ui.set_search_note(note.into());
+}
+
+fn clear_search(ui: &PlayerWindow, state: &Shared) {
+    {
+        let mut s = state.lock().unwrap();
+        s.search_generation += 1;
+        s.search_query.clear();
+        s.search_results.clear();
+        s.search_state = LoadState::Empty;
+        s.search_note.clear();
+    }
+    publish_search(ui, state);
+}
+
+/// Poster work for the current results on the shared scheduler
+/// (same dedupe key as home, so a poster already queued/shown
+/// there is never downloaded twice).
+fn spawn_search_posters(state: Shared, generation: u64) {
+    let candidates: Vec<(usize, String, String)> = {
+        let s = state.lock().unwrap();
+        if s.search_generation != generation {
+            return;
+        }
+        s.search_results
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !s.posters.contains_key(&t.key))
+            .filter_map(|(idx, t)| {
+                t.poster
+                    .as_ref()
+                    .map(|u| (idx, t.key.clone(), core::tmdb_resize(u, "w342")))
+            })
+            .collect()
+    };
+    let mut by_url: HashMap<String, usize> = HashMap::new();
+    let mut jobs: Vec<(usize, String, Vec<String>)> = Vec::new();
+    for (idx, key, url) in candidates {
+        match by_url.get(&url) {
+            Some(&i) => {
+                if !jobs[i].2.contains(&key) {
+                    jobs[i].2.push(key);
+                }
+                jobs[i].0 = jobs[i].0.min(idx);
+            }
+            None => {
+                by_url.insert(url.clone(), jobs.len());
+                jobs.push((idx, url, vec![key]));
+            }
+        }
+    }
+    for (idx, url, keys) in jobs {
+        let state = state.clone();
+        crate::poster_sched::submit(0, idx, format!("{url}|false"), move || {
+            if state.lock().unwrap().search_generation != generation {
+                return;
+            }
+            let dir = artwork_dir();
+            let Some(img) = images::load_artwork(&dir, &url, 280, 420) else {
+                return;
+            };
+            let mut s = state.lock().unwrap();
+            if s.search_generation != generation {
+                return;
+            }
+            for key in &keys {
+                s.posters.insert(key.clone(), img.clone());
+                poster_touch(&mut s, key);
+                if !s.dirty_posters.contains(key) {
+                    s.dirty_posters.push_back(key.clone());
+                }
+            }
+            if s.posters.len() > MAX_POSTERS {
+                let protected = protected_poster_keys(&s);
+                while s.posters.len() > MAX_POSTERS {
+                    match lru_victim(&s.poster_order, &protected) {
+                        Some(old) => {
+                            s.posters.remove(&old);
+                            s.poster_order.remove(&old);
+                            s.dirty_posters.retain(|k| k != &old);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Fold the hits gathered so far into state and repaint. Called on
+/// every addon arrival (finished=false) and once at the end
+/// (finished=true: all replied, or the deadline passed).
+#[allow(clippy::too_many_arguments)]
+fn publish_search_progress(
+    state: &Shared,
+    weak: &slint::Weak<PlayerWindow>,
+    generation: u64,
+    gathered: &[(usize, usize, MetaPreview)],
+    failures: usize,
+    pending: usize,
+    total: usize,
+    library_ids: &[String],
+    finished: bool,
+) {
+    // Stable order (catalog order, then position inside it) so
+    // cards never jump around as later addons land.
+    let mut sorted: Vec<(usize, usize, MetaPreview)> = gathered.to_vec();
+    sorted.sort_by_key(|(order, idx, _)| (*order, *idx));
+    let previews: Vec<MetaPreview> = sorted.into_iter().map(|(_, _, p)| p).collect();
+    let mut titles: Vec<Title> = core::dedupe_search_results(previews)
+        .iter()
+        .map(|p| Title::from_preview(p, library_ids))
+        .collect();
+    titles.truncate(MAX_SEARCH_RESULTS);
+    {
+        let mut s = state.lock().unwrap();
+        if s.search_generation != generation {
+            return;
+        }
+        // Results must be openable: enter the title map, filling
+        // only what an existing (home/library) copy lacks.
+        for title in &titles {
+            match s.titles.get_mut(&title.key) {
+                Some(existing) => {
+                    if existing.poster.is_none() {
+                        existing.poster = title.poster.clone();
+                    }
+                    if existing.background.is_none() {
+                        existing.background = title.background.clone();
+                    }
+                    if existing.logo.is_none() {
+                        existing.logo = title.logo.clone();
+                    }
+                    if existing.overview.is_empty() {
+                        existing.overview = title.overview.clone();
+                    }
+                    if existing.year.is_empty() {
+                        existing.year = title.year.clone();
+                    }
+                    if existing.rating.is_none() {
+                        existing.rating = title.rating;
+                    }
+                    if existing.genres.is_empty() {
+                        existing.genres = title.genres.clone();
+                    }
+                }
+                None => {
+                    s.titles.insert(title.key.clone(), title.clone());
+                }
+            }
+        }
+        let count = titles.len();
+        s.search_results = titles;
+        if !finished {
+            s.search_state = LoadState::Loading;
+            s.search_note = format!("جارٍ البحث في الإضافات… (متبقٍّ {pending} من {total})");
+        } else if count > 0 {
+            s.search_state = LoadState::Ready;
+            s.search_note = if failures > 0 || pending > 0 {
+                format!("النتائج: {count} • تعذّر رد بعض الإضافات، تُعرض النتائج المتاحة")
+            } else {
+                format!("النتائج: {count}")
+            };
+        } else if total - pending - failures > 0 {
+            // Some addons answered with nothing; the rest failed or
+            // timed out — empty, but say so honestly.
+            s.search_state = LoadState::Empty;
+            s.search_note = if failures > 0 || pending > 0 {
+                "لا نتائج من الإضافات التي ردّت • تعذّر رد الباقي".into()
+            } else {
+                String::new()
+            };
+        } else {
+            s.search_state = LoadState::Error;
+            s.search_note =
+                "تعذّر البحث في الإضافات. تحقق من الاتصال ثم حاول مجددًا".into();
+        }
+    }
+    let state2 = state.clone();
+    let weak2 = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if state2.lock().unwrap().search_generation != generation {
+            return;
+        }
+        if let Some(ui) = weak2.upgrade() {
+            publish_search(&ui, &state2);
+        }
+        spawn_search_posters(state2, generation);
+    });
+}
+
+fn run_search(ui: &PlayerWindow, state: &Shared, query: &str) {
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        clear_search(ui, state);
+        return;
+    }
+    let (generation, addons, library_ids) = {
+        let mut s = state.lock().unwrap();
+        s.search_generation += 1;
+        s.search_query = query.clone();
+        s.search_results.clear();
+        s.search_state = LoadState::Loading;
+        s.search_note = "جارٍ البحث في الإضافات…".into();
+        (
+            s.search_generation,
+            s.addons.clone(),
+            s.library.iter().map(|i| i.content_id.clone()).collect::<Vec<_>>(),
+        )
+    };
+    publish_search(ui, state);
+    let mut selections = core::select_search_catalogs(&addons);
+    selections.truncate(MAX_SEARCH_CATALOGS);
+    if selections.is_empty() {
+        let mut s = state.lock().unwrap();
+        if s.search_generation == generation {
+            s.search_state = LoadState::Error;
+            s.search_note = if addons.is_empty() {
+                "لم تُزامَن الإضافات بعد — يُنتظر اكتمال المزامنة ثم تُعاد المحاولة".into()
+            } else {
+                "لا توجد إضافة لديها كتالوج بحث".into()
+            };
+        }
+        drop(s);
+        publish_search(ui, state);
+        return;
+    }
+    let total = selections.len();
+    let state = state.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let (tx, rx) =
+            std::sync::mpsc::channel::<(usize, Result<Vec<MetaPreview>, CoreError>)>();
+        for (order, (addon_index, decl)) in selections.into_iter().enumerate() {
+            let addon = addons[addon_index].clone();
+            let tx = tx.clone();
+            let query = query.clone();
+            std::thread::spawn(move || {
+                let result = core::fetch_catalog_timeout(
+                    &addon,
+                    &decl,
+                    0,
+                    Some(("search", &query)),
+                    SEARCH_CATALOG_TIMEOUT_SECS,
+                )
+                .map(|mut items| {
+                    // Some addons omit `type` in metas; the catalog
+                    // kind is the truth for those.
+                    for item in &mut items {
+                        if item.kind.is_empty() {
+                            item.kind = decl.kind.clone();
+                        }
+                    }
+                    items.truncate(MAX_SEARCH_PER_CATALOG);
+                    items
+                });
+                let _ = tx.send((order, result));
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + SEARCH_DEADLINE;
+        let mut gathered: Vec<(usize, usize, MetaPreview)> = Vec::new();
+        let mut failures = 0usize;
+        let mut pending = total;
+        while pending > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok((order, result)) => {
+                    pending -= 1;
+                    match result {
+                        Ok(items) => gathered.extend(
+                            items.into_iter().enumerate().map(|(idx, p)| (order, idx, p)),
+                        ),
+                        Err(_) => failures += 1,
+                    }
+                    if state.lock().unwrap().search_generation != generation {
+                        return; // superseded / profile switched
+                    }
+                    publish_search_progress(
+                        &state,
+                        &weak,
+                        generation,
+                        &gathered,
+                        failures,
+                        pending,
+                        total,
+                        &library_ids,
+                        pending == 0,
+                    );
+                }
+                // Deadline (or every sender gone): settle with
+                // whatever arrived; late replies die with the channel.
+                Err(_) => break,
+            }
+        }
+        if pending > 0 {
+            publish_search_progress(
+                &state,
+                &weak,
+                generation,
+                &gathered,
+                failures,
+                pending,
+                total,
+                &library_ids,
+                true,
+            );
+        }
+    });
+}
+
 fn open_title(ui: &PlayerWindow, state: &Shared, key: &str) {
     open_title_inner(ui, state, key, true);
 }
@@ -3744,6 +4455,8 @@ fn open_title_inner(ui: &PlayerWindow, state: &Shared, key: &str, push: bool) {
     // Preview instantly: no Loading screen blocking the page.
     ui.set_title_state(LoadState::Ready);
     ui.set_title_sources(ModelRc::new(VecModel::from(Vec::<SourceItem>::new())));
+    ui.set_sources_open(false);
+    ui.set_sources_pending(0);
     ui.set_sources_state(LoadState::Loading);
     ui.set_sources_note(if title.kind == "series" {
         "اختر حلقة لجلب مصادرها".into()
@@ -4573,8 +5286,42 @@ pub fn run_player() {
         tick_timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
             ticks += 1;
             let Some(ui) = weak.upgrade() else { return };
+            // Batch C opening state: ember overlay from source tap
+            // until the player writes perf-playback.txt (first
+            // frame), with an Arabic timeout reason after 30s.
+            if ticks % 4 == 0 {
+                let since = state.lock().unwrap().opening_since_ms;
+                if since > 0 {
+                    let now = epoch_ms();
+                    let first_frame_at = bridge::files_dir_path()
+                        .and_then(|d| std::fs::metadata(d.join("perf-playback.txt")).ok())
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    if first_frame_at >= since {
+                        FIRST_FRAME_TAP_MS.store(now - since, Ordering::SeqCst);
+                        crate::perf::mark("first-frame");
+                        state.lock().unwrap().opening_since_ms = 0;
+                        ui.set_opening_visible(false);
+                        ui.set_opening_timed_out(false);
+                    } else if now - since > 30_000 {
+                        ui.set_opening_visible(true);
+                        ui.set_opening_timed_out(true);
+                        ui.set_opening_status(
+                            "تجاوز الفتح مهلة ٣٠ ثانية — لم يصل أول إطار؛ يُجرَّب مصدر آخر".into(),
+                        );
+                    } else {
+                        ui.set_opening_visible(true);
+                        ui.set_opening_timed_out(false);
+                        ui.set_opening_status(
+                            format!("يُفتح المصدر… {} ث", (now - since) / 1000).into(),
+                        );
+                    }
+                }
+            }
             let scrolling = scrolling_recently(SCROLL_QUIET);
-            if matches!(ui.get_screen(), Screen::Home | Screen::Library) {
+            if matches!(ui.get_screen(), Screen::Home | Screen::Library | Screen::Search) {
                 // Ordered arrivals applied immediately, even mid-fling.
                 apply_dirty_posters(&state, 128);
             }
@@ -5091,6 +5838,16 @@ fn request_text_edit(ui: &PlayerWindow, field_id: &str) {
         "live-search" => {
             bridge::show_text_entry("live-search", "بحث في القنوات", "", "search", "اسم القناة…", "بحث");
         }
+        "global-search" => {
+            bridge::show_text_entry(
+                "global-search",
+                "بحث شامل",
+                &ui.get_search_query(),
+                "search",
+                "اسم فيلم أو مسلسل…",
+                "بحث",
+            );
+        }
         "playlist-ua" => {
             bridge::show_text_entry(
                 "playlist-ua",
@@ -5306,6 +6063,14 @@ fn apply_text_result(
             finish_add_playlist(ui, state, &user, value.trim());
         }
         "iptv-mac" => finish_add_playlist(ui, state, "", value.trim()),
+        "global-search" => {
+            let query = value.trim().to_string();
+            if query.is_empty() {
+                clear_search(ui, state);
+            } else {
+                run_search(ui, state, &query);
+            }
+        }
         "live-search" => {
             let mut s = state.lock().unwrap();
             s.live_query = value.trim().to_string();
@@ -5520,8 +6285,16 @@ fn on_logo_done(
         let mut s = state.lock().unwrap();
         s.live_logo_inflight.remove(&key);
         match image {
-            Some(img) if s.live_logos.len() < MAX_LIVE_LOGOS => {
-                s.live_logos.insert(key, img);
+            Some(img) => {
+                if s.live_logos.insert(key.clone(), img).is_none() {
+                    s.live_logo_order.push_back(key);
+                }
+                while s.live_logos.len() > MAX_LIVE_LOGOS {
+                    match s.live_logo_order.pop_front() {
+                        Some(old) => { s.live_logos.remove(&old); }
+                        None => break,
+                    }
+                }
                 s.live_logo_dirty = true;
             }
             _ => {
@@ -5538,7 +6311,7 @@ fn on_logo_done(
 }
 
 fn publish_live(ui: &PlayerWindow, state: &Shared) {
-    let (groups, channels, playlists, st, note, fav_only, query, enabled, health,
+    let (groups, channels, shelves, shelves_mode, playlists, st, note, fav_only, query, enabled, health,
          logo_jobs, has_more, more_label, account_line, recents, recordings,
          sort_label, catchup_on, recording_on, recording_note, recording_busy, offline_now) = {
         let mut s = state.lock().unwrap();
@@ -5556,7 +6329,11 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
         let mut more_label = String::new();
         if let Some(pl) = &s.live_playlist {
             for g in &pl.groups {
-                groups.push(LinkItem { id: g.id.clone().into(), label: g.name.clone().into(), detail: g.channel_count.to_string().into() });
+                groups.push(LinkItem {
+                    id: if g.id.is_empty() { "__ungrouped".into() } else { g.id.clone().into() },
+                    label: g.name.clone().into(),
+                    detail: g.channel_count.to_string().into(),
+                });
             }
         }
         // Filter once per (playlist, group, query, favourites) and
@@ -5575,7 +6352,14 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
         if !cache_hit {
             let indices: Vec<usize> = match &s.live_playlist {
                 Some(pl) => {
-                    let group = pl.groups.iter().find(|g| g.id == s.live_group);
+                    let ungrouped = crate::iptv::Group {
+                        id: String::new(), name: String::new(), channel_count: 0,
+                    };
+                    let group = if s.live_group == "__ungrouped" {
+                        Some(&ungrouped)
+                    } else {
+                        pl.groups.iter().find(|g| g.id == s.live_group)
+                    };
                     let favs = if s.live_favorites_only { Some(&s.live_favorites) } else { None };
                     let base = pl.channels.as_ptr();
                     crate::iptv::filter_channels(pl, group, favs, &s.live_query, s.live_archive_only)
@@ -5615,14 +6399,102 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
         if has_more {
             more_label = format!("عرض المزيد من القنوات ({shown} من {total})");
         }
-        // Clone just the published window (<= live_limit rows); all
-        // per-row work below is bounded by it, not by playlist size.
-        let window: Vec<crate::iptv::Channel> = match (&s.live_playlist, &s.live_filter_cache) {
-            (Some(pl), Some(cache)) => cache.indices[..shown]
-                .iter()
-                .filter_map(|&i| pl.channels.get(i).cloned())
-                .collect(),
-            _ => Vec::new(),
+        // Shelves mode (batch B): plain live browsing — no group,
+        // query, favourites or archive filter — shows group shelves
+        // (recents first) instead of one long list. Any filter
+        // returns to the dense list; «عرض الكل» selects the group.
+        let shelves_mode = s.live_section == "live"
+            && s.live_group.is_empty()
+            && s.live_query.is_empty()
+            && !s.live_favorites_only
+            && !s.live_archive_only
+            && s.live_playlist.is_some();
+        let mut shelf_defs: Vec<(String, String, Vec<usize>)> = Vec::new();
+        if shelves_mode {
+            if s.live_shelf_cache.as_ref().map(|(gen, ..)| *gen)
+                != Some(s.live_playlist_gen)
+            {
+                let mut buckets: Vec<(String, String, Vec<usize>)> = Vec::new();
+                let mut id_index: HashMap<String, usize> = HashMap::new();
+                if let Some(pl) = &s.live_playlist {
+                    let mut by_id: HashMap<&str, usize> = HashMap::new();
+                    let mut by_name: HashMap<&str, usize> = HashMap::new();
+                    let mut ungrouped: Option<usize> = None;
+                    for g in &pl.groups {
+                        if g.channel_count == 0 { continue; }
+                        let idx = buckets.len();
+                        if g.id.is_empty() {
+                            ungrouped = Some(idx);
+                            buckets.push(("__ungrouped".into(), g.name.clone(), Vec::new()));
+                        } else {
+                            by_id.insert(g.id.as_str(), idx);
+                            buckets.push((g.id.clone(), g.name.clone(), Vec::new()));
+                        }
+                        by_name.entry(g.name.as_str()).or_insert(idx);
+                    }
+                    for (i, ch) in pl.channels.iter().enumerate() {
+                        id_index.entry(ch.id.clone()).or_insert(i);
+                        let target = ch.group_id.as_deref()
+                            .and_then(|gid| by_id.get(gid).copied())
+                            .or_else(|| ch.group.as_deref()
+                                .and_then(|name| by_name.get(name).copied()))
+                            .or_else(|| if ch.group.is_none()
+                                && ch.group_id.is_none() { ungrouped } else { None });
+                        if let Some(idx) = target {
+                            if buckets[idx].2.len() < LIVE_SHELF_ITEMS {
+                                buckets[idx].2.push(i);
+                            }
+                        }
+                    }
+                    buckets.retain(|(_, _, items)| !items.is_empty());
+                }
+                s.live_shelf_cache =
+                    Some((s.live_playlist_gen, buckets, id_index));
+            }
+            if let Some((_, buckets, id_index)) = &s.live_shelf_cache {
+                // Recents shelf first (persisted order, this playlist).
+                let recent_idx: Vec<usize> = s.live_recents.iter()
+                    .filter(|r| r.playlist_id == s.live_current)
+                    .filter_map(|r| id_index.get(&r.channel_id).copied())
+                    .take(LIVE_SHELF_ITEMS)
+                    .collect();
+                if !recent_idx.is_empty() {
+                    shelf_defs.push((
+                        "__recents".into(),
+                        "شوهدت مؤخرًا".into(),
+                        recent_idx,
+                    ));
+                }
+                let limit = s.live_shelf_limit.max(LIVE_SHELF_PAGE);
+                has_more = buckets.len() > limit;
+                if has_more {
+                    more_label = format!(
+                        "عرض المزيد من المجموعات ({} من {})",
+                        limit.min(buckets.len()), buckets.len());
+                }
+                shelf_defs.extend(buckets.iter().take(limit).cloned());
+            }
+        }
+        // Clone just the published window (<= live_limit rows, or
+        // the shelf cards in shelf order — recents/top shelves
+        // first, which is also the logo-job priority); all per-row
+        // work below is bounded by it, not by playlist size.
+        let window: Vec<crate::iptv::Channel> = if shelves_mode {
+            match &s.live_playlist {
+                Some(pl) => shelf_defs.iter()
+                    .flat_map(|(_, _, items)| items.iter())
+                    .filter_map(|&i| pl.channels.get(i).cloned())
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            match (&s.live_playlist, &s.live_filter_cache) {
+                (Some(pl), Some(cache)) => cache.indices[..shown]
+                    .iter()
+                    .filter_map(|&i| pl.channels.get(i).cloned())
+                    .collect(),
+                _ => Vec::new(),
+            }
         };
         let playlist_id = s.live_playlist.as_ref().map(|pl| pl.id.clone()).unwrap_or_default();
         // Now/next labels: window only, cached per playlist
@@ -5675,8 +6547,7 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
                     }
                 }
             }
-            let nn = s.live_labels.get(&ch.id).cloned().unwrap_or_default();
-            let sub = if nn.is_empty() { ch.group.clone().unwrap_or_default() } else { nn };
+            let sub = s.live_labels.get(&ch.id).cloned().unwrap_or_default();
             channels.push(TileItem {
                 id: ch.id.clone().into(), title: ch.name.clone().into(),
                 subtitle: sub.into(),
@@ -5691,6 +6562,21 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
             });
         }
         s.live_logo_more_pending = logo_more_pending;
+        let shelves: Vec<LiveShelf> = if shelves_mode {
+            let mut tiles = channels.iter();
+            shelf_defs.iter().map(|(id, title, items)| LiveShelf {
+                id: id.clone().into(),
+                title: title.clone().into(),
+                items: ModelRc::new(VecModel::from(
+                    tiles.by_ref().take(items.len()).cloned().collect::<Vec<_>>(),
+                )),
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        if shelves_mode {
+            channels.clear();
+        }
         let recents: Vec<LinkItem> = s
             .live_recents
             .iter()
@@ -5718,7 +6604,7 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
             crate::iptv::ChannelSort::Name => "الترتيب: الاسم",
         }
         .to_string();
-        (groups, channels, playlists, s.live_state, s.live_note.clone(),
+        (groups, channels, shelves, shelves_mode, playlists, s.live_state, s.live_note.clone(),
          s.live_favorites_only, s.live_query.clone(), s.prefs.live_enabled,
          s.prefs.health_enabled, logo_jobs, has_more, more_label,
          s.live_account_line.clone(), recents, recordings, sort_label,
@@ -5728,6 +6614,8 @@ fn publish_live(ui: &PlayerWindow, state: &Shared) {
     ui.set_live_groups(ModelRc::new(VecModel::from(groups)));
     ui.set_live_selected_group(state.lock().unwrap().live_group.clone().into());
     ui.set_live_channels(ModelRc::new(VecModel::from(channels)));
+    ui.set_live_shelves(ModelRc::new(VecModel::from(shelves)));
+    ui.set_live_shelves_mode(shelves_mode);
     ui.set_live_playlists(ModelRc::new(VecModel::from(playlists)));
     ui.set_live_state(st);
     ui.set_live_note(note.into());
@@ -6422,7 +7310,11 @@ fn play_catchup(state: &Shared, programme_id: &str) {
                     &headers_json,
                     &fallbacks_json,
                     0.0,
-                    "{\"live\":true}",
+                    &serde_json::json!({
+                        "live": true, "kind": "live",
+                        "id": crate::store::hash_key(
+                            &format!("{}:{}", config.id, channel.id)),
+                    }).to_string(),
                 );
             }
             Err(e) => bridge::set_status(e),
@@ -7266,7 +8158,11 @@ fn play_channel(state: &Shared, channel_id: &str) {
                     &headers_json,
                     &fallbacks_json,
                     0.0,
-                    "{\"live\":true}",
+                    &serde_json::json!({
+                        "live": true, "kind": "live",
+                        "id": crate::store::hash_key(
+                            &format!("{}:{}", config.id, channel.id)),
+                    }).to_string(),
                     &record_path,
                 );
             }
@@ -7948,7 +8844,13 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
     cb!(on_live_more, |ui: &PlayerWindow, st: &Shared| {
         {
             let mut s = st.lock().unwrap();
-            if s.live_section == "live" {
+            if s.live_section == "live" && s.live_group.is_empty()
+                && s.live_query.is_empty() && !s.live_favorites_only
+                && !s.live_archive_only
+            {
+                s.live_shelf_limit =
+                    s.live_shelf_limit.saturating_add(LIVE_SHELF_PAGE);
+            } else if s.live_section == "live" {
                 s.live_limit = s.live_limit.saturating_add(LIVE_PAGE_SIZE);
             } else {
                 s.vod_limit = s.vod_limit.saturating_add(LIVE_PAGE_SIZE);
@@ -8004,6 +8906,7 @@ fn wire_phase4(ui: &PlayerWindow, state: &Shared) {
                     s.live_group.clear();
                     s.vod_group.clear();
                     s.live_limit = LIVE_PAGE_SIZE;
+                    s.live_shelf_limit = LIVE_SHELF_PAGE;
                     s.vod_limit = LIVE_PAGE_SIZE;
                     s.vod_movies = None;
                     s.vod_series = None;
@@ -8502,6 +9405,15 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     publish_upcoming(&ui, &state);
                     refresh_upcoming(&ui, &state);
                 }
+                if screen == Screen::Search {
+                    publish_search(&ui, &state);
+                    // First entry (no query yet) goes straight to
+                    // the entry sheet, like live-search; returning
+                    // to previous results does not.
+                    if state.lock().unwrap().search_query.is_empty() {
+                        request_text_edit(&ui, "global-search");
+                    }
+                }
             }
         });
     }
@@ -8557,7 +9469,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     ui.set_screen(Screen::Viewer);
                     publish_viewer(&ui, &state);
                 }
-                Screen::Library | Screen::Settings | Screen::Home | Screen::Live | Screen::Upcoming => {
+                Screen::Library | Screen::Settings | Screen::Home | Screen::Live | Screen::Upcoming | Screen::Search => {
                     ui.set_screen(previous.screen);
                 }
                 _ => {}
@@ -8937,6 +9849,47 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             }
         });
     }
+    // Global search.
+    {
+        let weak = ui.as_weak();
+        ui.on_search_edit(move || {
+            if let Some(ui) = weak.upgrade() {
+                request_text_edit(&ui, "global-search");
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_search_clear(move || {
+            if let Some(ui) = weak.upgrade() {
+                clear_search(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_search_retry(move || {
+            if let Some(ui) = weak.upgrade() {
+                let query = state.lock().unwrap().search_query.clone();
+                if query.is_empty() {
+                    request_text_edit(&ui, "global-search");
+                } else {
+                    run_search(&ui, &state, &query);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_search_poster_tapped(move |item| {
+            if let Some(ui) = weak.upgrade() {
+                open_title(&ui, &state, &item);
+            }
+        });
+    }
     {
         let weak = ui.as_weak();
         let state = state.clone();
@@ -8968,9 +9921,62 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         });
     }
     {
+        let weak = ui.as_weak();
         let state = state.clone();
         ui.on_source_selected(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_sources_open(false);
+            }
             play_source(&state, Some(id.as_str()));
+        });
+    }
+    {
+        // Batch C: mood compass + source panel wiring.
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_mood_picked(move |id| {
+            state.lock().unwrap().mood_selected = id.to_string();
+            if let Some(ui) = weak.upgrade() {
+                publish_mood(&ui, &state);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_open_sources(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_sources_open(true);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_source_filter_selected(move |tab, class| {
+            {
+                let mut s = state.lock().unwrap();
+                s.source_tab = tab.to_string();
+                s.source_class = class.to_string();
+            }
+            if let Some(ui) = weak.upgrade() {
+                let pending = ui.get_sources_pending().max(0) as usize;
+                publish_sources(&ui, &state, pending == 0, pending);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_opening_close(move || {
+            state.lock().unwrap().opening_since_ms = 0;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_opening_visible(false);
+                ui.set_opening_timed_out(false);
+                // Timed-out return lands back on the source panel.
+                if ui.get_screen() == Screen::Title {
+                    ui.set_sources_open(true);
+                }
+            }
         });
     }
     {
@@ -9420,6 +10426,33 @@ mod smoothness_tests {
         );
         assert!(next_series_episode(&videos, "tt1:2:1").is_none());
         assert!(next_series_episode(&videos, "tt1:9:9").is_none());
+    }
+
+    #[test]
+    fn mood_and_source_summary_batch_c() {
+        assert!(mood_keywords("calm").contains(&"دراما"));
+        assert!(mood_keywords("tonight").is_empty());
+        assert_eq!(class_key(SourceClass::P2p), "p2p");
+        let src = StreamSource {
+            addon_name: "Comet".into(),
+            name: String::new(),
+            title: "Movie 2160p Dolby Vision".into(),
+            url: None,
+            info_hash: Some("abc".into()),
+            class: SourceClass::P2p,
+            quality: "4K".into(),
+            score: 0,
+            size_bytes: Some(18_500_000_000),
+            seeders: Some(42),
+            codec: "HEVC".into(),
+            audio: "Atmos".into(),
+            filename: String::new(),
+            headers: Vec::new(),
+        };
+        assert_eq!(
+            source_summary(&src),
+            "4K • Dolby Vision • HEVC • Atmos • 18.5 GB • بذور 42"
+        );
     }
 
     #[test]
