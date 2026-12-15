@@ -202,6 +202,17 @@ fn run_bench_ui() {
         bridge::close_player();
     });
     ui.on_cycle_aspect(bridge::cycle_aspect);
+    {
+        let weak = ui.as_weak();
+        ui.on_video_transform_changed(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            bridge::set_video_transform(
+                ui.get_zoom_pct(), ui.get_scale_x_pct(), ui.get_scale_y_pct(),
+                ui.get_pan_x_pct(), ui.get_pan_y_pct(),
+            );
+        });
+    }
+    ui.on_audio_delay_changed(|delta| bridge::adjust_audio_delay(delta as f64));
     ui.on_cycle_sleep(bridge::cycle_sleep);
     ui.on_mark_moment(|| {
         bridge::mark_moment(bridge::player_state().position_s);
@@ -333,6 +344,26 @@ fn run_bench_ui() {
                     format!("إزاحة {offset:+.1}ث").into(),
                 );
                 refresh_track_models(&ui);
+                {
+                    use std::sync::Mutex as StdMutex;
+                    static LAST_TRANSFORM: StdMutex<String> =
+                        StdMutex::new(String::new());
+                    let json = bridge::video_transform_json();
+                    if !json.is_empty() && *LAST_TRANSFORM.lock().unwrap() != json {
+                        *LAST_TRANSFORM.lock().unwrap() = json.clone();
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                            let get = |k: &str, d: i64| v.get(k)
+                                .and_then(|x| x.as_i64()).unwrap_or(d) as i32;
+                            ui.set_zoom_pct(get("zoom", 100));
+                            ui.set_scale_x_pct(get("scale_x", 100));
+                            ui.set_scale_y_pct(get("scale_y", 100));
+                            ui.set_pan_x_pct(get("pan_x", 0));
+                            ui.set_pan_y_pct(get("pan_y", 0));
+                            ui.set_audio_delay(v.get("audio_delay")
+                                .and_then(|x| x.as_f64()).unwrap_or(0.0) as f32);
+                        }
+                    }
+                }
                 ui.set_skip_intro_visible(
                     bridge::intro_segment()
                         .map(|(start, end)| {
