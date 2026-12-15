@@ -1281,6 +1281,17 @@ impl CatalogDecl {
     pub fn has_extra(&self, name: &str) -> bool {
         self.extra.iter().any(|e| e.name == name)
     }
+    /// Declares the Stremio `search` extra (global search).
+    pub fn supports_search(&self) -> bool {
+        self.has_extra("search")
+    }
+    /// `search` is a required extra: a dedicated search catalog,
+    /// as opposed to a browsable row that also accepts a query.
+    pub fn search_required(&self) -> bool {
+        self.extra
+            .iter()
+            .any(|e| e.name == "search" && e.is_required)
+    }
     pub fn browsable(&self) -> bool {
         !self.extra.iter().any(|e| e.is_required)
     }
@@ -1332,6 +1343,93 @@ impl fmt::Debug for Addon {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Addon(id={}, name={})", self.manifest.id, self.manifest.name)
     }
+}
+
+/// Catalogs global search queries, as (addon index, decl) in addon
+/// order. Movie/series only (the title flow's kinds). Per addon and
+/// kind, dedicated search catalogs (`search` required) win; when an
+/// addon has none for a kind, its first browsable catalog that also
+/// accepts `search` stands in (Cinemeta-style) — querying every
+/// genre row that accepts a query would flood duplicates. Duplicate
+/// (kind, id) declarations in one manifest collapse to one query.
+pub fn select_search_catalogs(addons: &[Addon]) -> Vec<(usize, CatalogDecl)> {
+    let mut out: Vec<(usize, CatalogDecl)> = Vec::new();
+    for (index, addon) in addons.iter().enumerate() {
+        for kind in ["movie", "series"] {
+            let candidates: Vec<&CatalogDecl> = addon
+                .manifest
+                .catalogs
+                .iter()
+                .filter(|d| d.kind == kind && d.supports_search())
+                .collect();
+            let dedicated: Vec<&CatalogDecl> =
+                candidates.iter().copied().filter(|d| d.search_required()).collect();
+            let chosen: Vec<&CatalogDecl> = if dedicated.is_empty() {
+                candidates.into_iter().take(1).collect()
+            } else {
+                dedicated
+            };
+            for decl in chosen {
+                if !out
+                    .iter()
+                    .any(|(i, d)| *i == index && d.kind == decl.kind && d.id == decl.id)
+                {
+                    out.push((index, decl.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Merge search hits from every addon: first occurrence of a
+/// (kind, id) keeps its place, later duplicates only fill fields
+/// the first copy lacks (poster, rating, year…). Items without a
+/// kind/id/name cannot open a title page and are dropped.
+pub fn dedupe_search_results(items: Vec<MetaPreview>) -> Vec<MetaPreview> {
+    let mut out: Vec<MetaPreview> = Vec::new();
+    let mut index: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for item in items {
+        if item.kind.is_empty() || item.id.is_empty() || item.name.is_empty() {
+            continue;
+        }
+        let key = (item.kind.clone(), item.id.clone());
+        match index.get(&key) {
+            Some(&i) => {
+                let kept = &mut out[i];
+                if kept.poster.is_none() {
+                    kept.poster = item.poster;
+                }
+                if kept.background.is_none() {
+                    kept.background = item.background;
+                }
+                if kept.logo.is_none() {
+                    kept.logo = item.logo;
+                }
+                if kept.description.is_none() {
+                    kept.description = item.description;
+                }
+                if kept.release_info.is_none() {
+                    kept.release_info = item.release_info;
+                }
+                if kept.runtime.is_none() {
+                    kept.runtime = item.runtime;
+                }
+                if kept.imdb_rating.is_none() {
+                    kept.imdb_rating = item.imdb_rating;
+                }
+                if kept.genres.is_empty() {
+                    kept.genres = item.genres;
+                }
+            }
+            None => {
+                index.insert(key, out.len());
+                out.push(item);
+            }
+        }
+    }
+    out
 }
 
 /// Base = transport URL minus one trailing /manifest.json (config
@@ -1596,6 +1694,19 @@ pub fn fetch_catalog(
     skip: usize,
     extra: Option<(&str, &str)>,
 ) -> CoreResult<Vec<MetaPreview>> {
+    fetch_catalog_timeout(addon, decl, skip, extra, 10)
+}
+
+/// `fetch_catalog` with a caller-chosen deadline: global search
+/// fans out to every addon at once, so one slow addon must give
+/// up sooner than a home row would.
+pub fn fetch_catalog_timeout(
+    addon: &Addon,
+    decl: &CatalogDecl,
+    skip: usize,
+    extra: Option<(&str, &str)>,
+    timeout_secs: u64,
+) -> CoreResult<Vec<MetaPreview>> {
     let mut extras: Vec<(String, String)> = Vec::new();
     if let Some((k, v)) = extra {
         extras.push((k.to_string(), v.to_string()));
@@ -1607,7 +1718,7 @@ pub fn fetch_catalog(
         addon,
         catalog_url(addon.base.expose(), &decl.kind, &decl.id, &extras),
     );
-    let v = get_json_timeout(&url, 4 * 1024 * 1024, &[], 10)?;
+    let v = get_json_timeout(&url, 4 * 1024 * 1024, &[], timeout_secs)?;
     Ok(parse_catalog_response(&v))
 }
 
@@ -2725,6 +2836,96 @@ mod tests {
         assert!(set.backdrop.unwrap().ends_with("/ar-bg.jpg"));
         assert!(set.logo.unwrap().ends_with("/ar-logo.png"));
         assert!(set.has_arabic_poster);
+    }
+
+    #[test]
+    fn search_catalog_selection() {
+        let addon = |manifest: &str| Addon {
+            base: Secret::new("https://addons.example.invalid"),
+            query: None,
+            display_name: "تجريبية".into(),
+            manifest: parse_manifest(&serde_json::from_str(manifest).unwrap()).unwrap(),
+        };
+        let addons = vec![
+            // Dedicated search for both kinds + browsable rows that
+            // also accept search: only the dedicated ones query,
+            // and a duplicated declaration collapses.
+            addon(
+                r#"{"id":"a","name":"A","catalogs":[
+                    {"type":"movie","id":"top","name":"Top",
+                     "extra":[{"name":"genre"},{"name":"search"}]},
+                    {"type":"movie","id":"search","name":"Search",
+                     "extra":[{"name":"search","isRequired":true}]},
+                    {"type":"movie","id":"search","name":"Search dup",
+                     "extra":[{"name":"search","isRequired":true}]},
+                    {"type":"series","id":"search","name":"Search",
+                     "extra":[{"name":"search","isRequired":true}]},
+                    {"type":"channel","id":"search","name":"Search",
+                     "extra":[{"name":"search","isRequired":true}]}]}"#,
+            ),
+            // No dedicated search: first optional-search catalog per
+            // kind stands in, later genre rows are not queried.
+            addon(
+                r#"{"id":"b","name":"B","catalogs":[
+                    {"type":"movie","id":"top","name":"Top",
+                     "extra":[{"name":"skip"},{"name":"search"}]},
+                    {"type":"movie","id":"genre","name":"Genre",
+                     "extra":[{"name":"genre"},{"name":"search"}]},
+                    {"type":"series","id":"top","name":"Top",
+                     "extra":[{"name":"search"}]},
+                    {"type":"movie","id":"plain","name":"Plain"}]}"#,
+            ),
+            // No search extra at all: contributes nothing.
+            addon(
+                r#"{"id":"c","name":"C","catalogs":[
+                    {"type":"movie","id":"top","name":"Top",
+                     "extra":[{"name":"skip"}]}]}"#,
+            ),
+        ];
+        let picked: Vec<(usize, String, String)> = select_search_catalogs(&addons)
+            .iter()
+            .map(|(i, d)| (*i, d.kind.clone(), d.id.clone()))
+            .collect();
+        assert_eq!(
+            picked,
+            vec![
+                (0, "movie".into(), "search".into()),
+                (0, "series".into(), "search".into()),
+                (1, "movie".into(), "top".into()),
+                (1, "series".into(), "top".into()),
+            ]
+        );
+        assert!(select_search_catalogs(&[]).is_empty());
+    }
+
+    #[test]
+    fn search_results_dedupe_merges_fields() {
+        let item = |kind: &str, id: &str, name: &str| MetaPreview {
+            kind: kind.into(),
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let mut rich = item("movie", "tt1", "نسخة غنية");
+        rich.poster = Some("https://image.tmdb.org/t/p/w500/p.jpg".into());
+        rich.imdb_rating = Some(8.4);
+        rich.release_info = Some("2030".into());
+        let out = dedupe_search_results(vec![
+            item("movie", "tt1", "الأول"),
+            item("series", "tt1", "نفس المعرف، نوع آخر"),
+            rich,
+            item("", "tt2", "بلا نوع"),
+            item("movie", "", "بلا معرف"),
+            item("movie", "tt3", ""),
+        ]);
+        assert_eq!(out.len(), 2);
+        // First occurrence keeps its place and name; the duplicate
+        // only fills the fields it lacked.
+        assert_eq!(out[0].name, "الأول");
+        assert_eq!(out[0].imdb_rating, Some(8.4));
+        assert_eq!(out[0].release_info.as_deref(), Some("2030"));
+        assert!(out[0].poster.is_some());
+        assert_eq!(out[1].kind, "series");
     }
 
     #[test]
