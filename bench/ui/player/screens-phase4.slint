@@ -1,4 +1,8 @@
-// EMBER Phase 4 — live TV (IPTV playlists/groups/channels) and upcoming
+// EMBER live TV — redesigned from scratch (owner verdict on the
+// old look): warm charcoal stage, smoke-glass bars, ember-gradient
+// signalling, logo shelves as the hero. Method from the future-app
+// prototype; reading/player core untouched.
+// Phase 4 — live TV (IPTV playlists/groups/channels) and upcoming
 // (countdowns + anime). Primitive good-looking, RTL explicit like the
 // Phase 1 screens: layouts are LTR physically, so the first logical
 // element is the last child and rows align to the end (right).
@@ -18,7 +22,7 @@
 //   countdown text). Ids are opaque; Rust routes every tap.
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
-import { LoadState, TileItem, LinkItem, ProgrammeItem } from "types.slint";
+import { LoadState, TileItem, LinkItem, ProgrammeItem, LiveShelf } from "types.slint";
 import { SmokePanel, EmberButton, Icon, StateView } from "components.slint";
 
 // Compact action button (EmberButton's 150px floor is too wide for the
@@ -32,9 +36,9 @@ component SmallButton inherits Rectangle {
     callback clicked();
     height: 48px;
     width: min(max(label-text.preferred-width
-        + (root.icon == "" ? 40px : 68px), 104px), 480px);
-    border-radius: 14px;
-    background: root.active ? Theme.accent : Theme.smoke-soft;
+        + (root.icon == "" ? 44px : 72px), 104px), 480px);
+    border-radius: 999px;
+    background: root.active ? Theme.ember-gradient : Theme.smoke-soft;
     border-color: root.active ? transparent : Theme.hairline;
     border-width: 1px;
     opacity: root.enabled ? 1 : 0.5;
@@ -78,14 +82,14 @@ component ToggleRow inherits HorizontalLayout {
             x: 4px; y: (parent.height - self.height) / 2;
             width: 56px; height: 32px;
             border-radius: 16px;
-            background: root.on ? Theme.accent : #ffffff1a;
+            background: root.on ? Theme.ember-gradient : #fff4e01a;
             border-color: root.on ? transparent : Theme.hairline;
             border-width: 1px;
             animate background { duration: Theme.fade-fast; }
             Rectangle {
                 x: root.on ? parent.width - 28px : 4px;
                 y: 4px; width: 24px; height: 24px; border-radius: 12px;
-                background: root.on ? Theme.accent-ink : Theme.text-faint;
+                background: root.on ? #fff8ec : Theme.text-faint;
                 animate x { duration: Theme.fade-fast; }
             }
         }
@@ -101,8 +105,8 @@ component ToggleRow inherits HorizontalLayout {
 }
 
 component SectionLabel inherits Text {
-    color: Theme.accent;
-    font-size: 18px;
+    color: Theme.text;
+    font-size: 20px;
     font-weight: 700;
     horizontal-alignment: right;
 }
@@ -111,17 +115,31 @@ component ScreenHeader inherits HorizontalLayout {
     in property <string> icon;
     in property <string> title;
     alignment: end;
-    spacing: 14px;
-    Icon {
-        name: root.icon;
-        width: 34px; height: 34px;
+    spacing: 16px;
+    // Ember coal: layered glow discs, the one brand mark.
+    Rectangle {
+        width: 44px; height: 44px;
         y: (parent.height - self.height) / 2;
-        tint: Theme.accent;
+        Rectangle {
+            x: 2px; y: 2px; width: 40px; height: 40px;
+            border-radius: 20px;
+            background: Theme.glow-soft;
+        }
+        Rectangle {
+            x: 10px; y: 10px; width: 24px; height: 24px;
+            border-radius: 12px;
+            background: Theme.ember-gradient;
+        }
+        Rectangle {
+            x: 17px; y: 15px; width: 10px; height: 10px;
+            border-radius: 5px;
+            background: Theme.gold;
+        }
     }
     Text {
         text: root.title;
         color: Theme.text;
-        font-size: 36px;
+        font-size: 38px;
         font-weight: 700;
         horizontal-alignment: right;
         vertical-alignment: center;
@@ -159,7 +177,7 @@ component ChipRow inherits Flickable {
             width: min(max(chip-text.preferred-width + 36px, 92px), 380px);
             border-radius: Theme.radius-chip;
             background: Theme.smoke-soft;
-            border-color: Theme.hairline;
+            border-color: Theme.hairline-strong;
             border-width: 1px;
             chip-text := Text {
                 x: 14px;
@@ -188,7 +206,7 @@ component ChannelRow inherits SmokePanel {
     callback favorite-toggle();
     callback guide();
     height: 96px;
-    tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
+    tint: row-touch.pressed ? #2a1c0ee6 : Theme.smoke;
     row-touch := TouchArea { clicked => { root.selected(); } }
     HorizontalLayout {
         padding: 14px;
@@ -266,10 +284,12 @@ component ChannelRow inherits SmokePanel {
             }
         }
         Rectangle {
-            width: 96px; height: 68px;
+            width: 136px; height: 72px;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-card;
-            background: #ffffff10;
+            background: Theme.coal-gradient;
+            border-color: Theme.hairline;
+            border-width: 1px;
             clip: true;
             if root.item.has-image: Image {
                 width: parent.width; height: parent.height;
@@ -334,7 +354,7 @@ component ProgrammeRow inherits SmokePanel {
         Text {
             text: root.item.title;
             color: Theme.text;
-            font-size: 18px;
+            font-size: 19px;
             font-weight: 600;
             horizontal-alignment: right;
             overflow: elide;
@@ -349,7 +369,7 @@ component ProgrammeRow inherits SmokePanel {
         if root.item.progress >= 0: Rectangle {
             height: 4px;
             border-radius: 2px;
-            background: #ffffff1a;
+            background: #fff4e01a;
             Rectangle {
                 // RTL: progress fills from the right edge.
                 x: parent.width * (1 - root.item.progress);
@@ -362,10 +382,186 @@ component ProgrammeRow inherits SmokePanel {
     }
 }
 
+
+// One channel as a logo card (shelf): large logo, aspect kept,
+// instant smoke fallback, name once under it, now/next line only
+// when the guide has one (fixed reserve, rows never jump).
+// Star/guide are quiet overlays with their own TouchAreas.
+component ChannelCard inherits Rectangle {
+    in property <TileItem> item;
+    callback selected();
+    callback favorite-toggle();
+    callback guide();
+    width: 272px;
+    height: 232px;
+    VerticalLayout {
+        spacing: 8px;
+        Rectangle {
+            height: 153px;
+            border-radius: Theme.radius-card;
+            background: Theme.coal-gradient;
+            border-color: card-touch.pressed ? Theme.gold : Theme.hairline;
+            border-width: 1px;
+            clip: true;
+            animate border-color { duration: Theme.fade-fast; }
+            card-touch := TouchArea { clicked => { root.selected(); } }
+            // Ember foot: the coal line under every channel.
+            Rectangle {
+                x: parent.width * 12%; y: parent.height - 2px;
+                width: parent.width * 76%; height: 2px;
+                background: @linear-gradient(90deg, #ff6a1a00 0%, #f59b2e80 50%, #ff6a1a00 100%);
+            }
+            if root.item.has-image: Image {
+                width: parent.width; height: parent.height;
+                source: root.item.image;
+                image-fit: contain;
+            }
+            if !root.item.has-image: Rectangle {
+                width: 76px; height: 76px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 38px;
+                background: Theme.glow-soft;
+                Icon {
+                    name: "tv";
+                    width: 40px; height: 40px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    tint: Theme.gold;
+                }
+            }
+            if root.item.badge != "": Rectangle {
+                x: parent.width - self.width - 8px; y: 8px;
+                width: badge-text.preferred-width + 18px;
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.accent-dim;
+                border-color: Theme.accent;
+                border-width: 1px;
+                badge-text := Text {
+                    text: root.item.badge;
+                    color: Theme.accent;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                x: 8px; y: 8px;
+                width: 44px; height: 44px;
+                border-radius: 14px;
+                background: root.item.wide ? Theme.accent-dim : #17110db8;
+                Icon {
+                    name: root.item.wide ? "star" : "star-outline";
+                    width: 24px; height: 24px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    tint: root.item.wide ? Theme.accent : Theme.text-dim;
+                }
+                TouchArea { clicked => { root.favorite-toggle(); } }
+            }
+            Rectangle {
+                x: 8px; y: parent.height - 52px;
+                width: 44px; height: 44px;
+                border-radius: 14px;
+                background: #17110db8;
+                Icon {
+                    name: "calendar";
+                    width: 24px; height: 24px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    tint: Theme.accent;
+                }
+                TouchArea { clicked => { root.guide(); } }
+            }
+        }
+        Text {
+            text: root.item.title;
+            color: Theme.text;
+            font-size: 18px;
+            font-weight: 600;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        Text {
+            height: 20px;
+            text: root.item.subtitle;
+            color: Theme.gold;
+            font-size: 14.5px;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+    }
+}
+
+// One group shelf: title + «عرض الكل» header, independent
+// horizontal scroll, logical first card at the right (RTL).
+component ShelfRow inherits VerticalLayout {
+    in property <LiveShelf> shelf;
+    callback channel-selected(string);
+    callback favorite-toggle(string);
+    callback guide-selected(string);
+    callback view-all(string);
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 12px;
+        if root.shelf.id != "__recents": SmallButton {
+            label: Strings.live-view-all;
+            clicked => { root.view-all(root.shelf.id); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: root.shelf.title;
+            color: Theme.text;
+            font-size: 23px;
+            font-weight: 700;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            width: 5px; height: 30px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 2.5px;
+            background: Theme.ember-gradient;
+        }
+    }
+    shelf-flick := Flickable {
+        height: 236px;
+        content-width: max(self.width, root.shelf.items.length * 288px - 16px);
+        content-height: self.height;
+        interactive: true;
+        init => {
+            self.content-x = min(0px, self.width - self.content-width);
+        }
+        changed content-width => {
+            if (self.content-x == 0px) {
+                self.content-x = min(0px, self.width - self.content-width);
+            }
+        }
+        HorizontalLayout {
+            width: parent.content-width;
+            height: parent.height;
+            alignment: end;
+            spacing: 16px;
+            for idx in root.shelf.items.length: ChannelCard {
+                property <TileItem> chan: root.shelf.items[root.shelf.items.length - 1 - idx];
+                item: self.chan;
+                selected => { root.channel-selected(self.chan.id); }
+                favorite-toggle => { root.favorite-toggle(self.chan.id); }
+                guide => { root.guide-selected(self.chan.id); }
+            }
+        }
+    }
+}
+
 export component LiveScreen inherits Rectangle {
     in property <[LinkItem]> groups;
     in property <string> selected-group;
     in property <[TileItem]> channels;
+    in property <[LiveShelf]> shelves;
+    in property <bool> shelves-mode: false;
     in property <[LinkItem]> playlists;
     in property <LoadState> state: LoadState.loading;
     in property <string> note;
@@ -528,41 +724,45 @@ export component LiveScreen inherits Rectangle {
         // Top bar (owner): RTL reading بحث - تحديث - قنوات -
         // أفلام - مسلسلات ... المفضلة at the far end. Layouts are
         // physically LTR, so code order is the reverse.
-        if root.live-enabled: HorizontalLayout {
-            spacing: 12px;
-            SmallButton {
-                label: Strings.live-favorites;
-                icon: "star";
-                active: root.favorites-only;
-                clicked => { root.favorites-toggled(!root.favorites-only); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            if root.vod-enabled: SmallButton {
-                label: Strings.live-section-series;
-                active: root.live-section == "series";
-                clicked => { root.section-selected("series"); }
-            }
-            if root.vod-enabled: SmallButton {
-                label: Strings.live-section-movies;
-                active: root.live-section == "movie";
-                clicked => { root.section-selected("movie"); }
-            }
-            SmallButton {
-                label: Strings.live-section-channels;
-                active: root.live-section == "live";
-                clicked => { root.section-selected("live"); }
-            }
-            SmallButton {
-                label: Strings.live-refresh;
-                icon: "refresh";
-                clicked => { root.refresh(); }
-            }
-            SmallButton {
-                label: root.query == "" ? Strings.live-search
-                    : Strings.live-search + ": " + root.query;
-                icon: "search";
-                active: root.query != "";
-                clicked => { root.search(); }
+        if root.live-enabled: SmokePanel {
+            height: 68px;
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 10px;
+                SmallButton {
+                    label: Strings.live-favorites;
+                    icon: "star";
+                    active: root.favorites-only;
+                    clicked => { root.favorites-toggled(!root.favorites-only); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.vod-enabled: SmallButton {
+                    label: Strings.live-section-series;
+                    active: root.live-section == "series";
+                    clicked => { root.section-selected("series"); }
+                }
+                if root.vod-enabled: SmallButton {
+                    label: Strings.live-section-movies;
+                    active: root.live-section == "movie";
+                    clicked => { root.section-selected("movie"); }
+                }
+                SmallButton {
+                    label: Strings.live-section-channels;
+                    active: root.live-section == "live";
+                    clicked => { root.section-selected("live"); }
+                }
+                SmallButton {
+                    label: Strings.live-refresh;
+                    icon: "refresh";
+                    clicked => { root.refresh(); }
+                }
+                SmallButton {
+                    label: root.query == "" ? Strings.live-search
+                        : Strings.live-search + ": " + root.query;
+                    icon: "search";
+                    active: root.query != "";
+                    clicked => { root.search(); }
+                }
             }
         }
         // Secondary row: sort/archive/zap/return-live clutter.
@@ -607,7 +807,7 @@ export component LiveScreen inherits Rectangle {
             horizontal-alignment: right;
             wrap: word-wrap;
         }
-        if root.live-enabled && root.live-recents.length > 0: VerticalLayout {
+        if root.live-enabled && !root.shelves-mode && root.live-recents.length > 0: VerticalLayout {
             spacing: 8px;
             SectionLabel { text: Strings.live-recents; }
             ChipRow {
@@ -634,11 +834,34 @@ export component LiveScreen inherits Rectangle {
         // Browsing (owner): groups rail at the right in landscape,
         // chips in portrait; channel list is the stage. Large
         // targets, now/next on every row, selected group lit.
-        if root.live-enabled && root.portrait && root.groups.length > 0: ChipRow {
+        if root.live-enabled && !root.shelves-mode && root.portrait && root.groups.length > 0: ChipRow {
             items: root.groups;
             selected(id) => { root.group-selected(id); }
         }
-        if root.live-enabled: HorizontalLayout {
+        if root.live-enabled && root.shelves-mode
+                && root.state == LoadState.ready
+                && root.shelves.length > 0: shelf-list := Flickable {
+            vertical-stretch: 1;
+            content-height: root.shelves.length * 306px - 14px;
+            for shelf[idx] in root.shelves: Rectangle {
+                y: idx * 306px;
+                width: parent.width;
+                height: 292px;
+                if self.y + 306px > -shelf-list.content-y - 612px
+                        && self.y < -shelf-list.content-y
+                            + shelf-list.height + 612px: ShelfRow {
+                    width: parent.width;
+                    shelf: shelf;
+                    channel-selected(id) => { root.channel-selected(id); }
+                    favorite-toggle(id) => { root.favorite-toggle(id); }
+                    guide-selected(id) => { root.guide-selected(id); }
+                    view-all(id) => { root.group-selected(id); }
+                }
+            }
+        }
+        if root.live-enabled && !(root.shelves-mode
+                && root.state == LoadState.ready
+                && root.shelves.length > 0): HorizontalLayout {
             vertical-stretch: 1;
             spacing: 14px;
             VerticalLayout {
@@ -721,7 +944,7 @@ export component LiveScreen inherits Rectangle {
                                 height: 54px;
                                 border-radius: 14px;
                                 background: group.id == root.selected-group
-                                    ? Theme.accent-dim : Theme.smoke-soft;
+                                    ? Theme.ember-gradient : Theme.smoke-soft;
                                 border-color: group.id == root.selected-group
                                     ? Theme.accent : Theme.hairline;
                                 border-width: 1px;
@@ -739,7 +962,7 @@ export component LiveScreen inherits Rectangle {
                                     Text {
                                         text: group.label;
                                         color: group.id == root.selected-group
-                                            ? Theme.accent : Theme.text;
+                                            ? Theme.accent-ink : Theme.text;
                                         font-size: 17px;
                                         font-weight: group.id == root.selected-group ? 700 : 500;
                                         horizontal-alignment: right;
@@ -776,7 +999,7 @@ export component LiveScreen inherits Rectangle {
     if root.guide-open: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #05050699;
+        background: #0c0a0899;
         TouchArea { clicked => { root.guide-close(); } }
         SmokePanel {
             x: parent.width - self.width;
@@ -937,7 +1160,7 @@ export component LiveScreen inherits Rectangle {
     if root.guide-mapping-open: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #05050699;
+        background: #0c0a0899;
         TouchArea { clicked => { root.guide-mapping-close(); } }
         SmokePanel {
             x: parent.width - self.width;
@@ -1025,7 +1248,7 @@ export component LiveScreen inherits Rectangle {
     if root.vod-detail-open: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #05050699;
+        background: #0c0a0899;
         TouchArea { clicked => { root.vod-detail-close(); } }
         SmokePanel {
             x: parent.width - self.width;
@@ -1397,10 +1620,37 @@ export component LiveSettingsSection inherits SmokePanel {
     callback option-selected(string);
     callback recording-selected(string);
     callback recording-delete(string);
+    lit: true;
     VerticalLayout {
-        padding: 20px;
-        spacing: 14px;
-        SectionLabel { text: Strings.settings-live; }
+        padding: 24px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                Text {
+                    text: Strings.settings-live;
+                    color: Theme.text;
+                    font-size: 26px;
+                    font-weight: 700;
+                    horizontal-alignment: right;
+                }
+                Text {
+                    text: Strings.settings-live-sub;
+                    color: Theme.text-dim;
+                    font-size: 15px;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+            }
+            Rectangle {
+                width: 5px; height: 44px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 2.5px;
+                background: Theme.ember-gradient;
+            }
+        }
         if root.account-line != "": Text {
             text: root.account-line;
             color: Theme.accent;
@@ -1450,9 +1700,16 @@ export component LiveSettingsSection inherits SmokePanel {
                 toggled(on) => { root.catchup-toggled(on); }
             }
         }
-        HorizontalLayout {
-            alignment: end;
-            spacing: 12px;
+        Rectangle {
+            height: 72px;
+            border-radius: 20px;
+            background: Theme.smoke-soft;
+            border-color: Theme.hairline;
+            border-width: 1px;
+            HorizontalLayout {
+                padding: 12px;
+                alignment: end;
+                spacing: 12px;
             SmallButton {
                 label: Strings.live-add-stalker;
                 clicked => { root.add("stalker"); }
@@ -1471,6 +1728,7 @@ export component LiveSettingsSection inherits SmokePanel {
                 font-size: 17px;
                 vertical-alignment: center;
                 horizontal-alignment: right;
+            }
             }
         }
         if root.playlists.length > 0: VerticalLayout {
