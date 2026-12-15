@@ -6,7 +6,7 @@ import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import {
     Screen, LoadState, LoginMode, CatalogRow, PosterItem, ProfileItem,
-    TitleMeta, SeasonGroup, TmdbState, SourceItem, TileItem, LinkItem, ProgrammeItem
+    TitleMeta, SeasonGroup, TmdbState, SourceItem, TileItem, LinkItem, ProgrammeItem, LiveShelf
 } from "types.slint";
 import { SmokePanel, Icon, Chrome } from "components.slint";
 import { LoginScreen, ProfilesScreen, PinPad } from "screens-auth.slint";
@@ -14,9 +14,11 @@ import {
     HomeScreen, TitleScreen, LibraryScreen, SettingsScreen, DetailScreen, ViewerScreen
 } from "screens-main.slint";
 import { LiveScreen, UpcomingScreen } from "screens-phase4.slint";
+import { SearchScreen } from "screens-search.slint";
+import { SourcePanel, OpeningOverlay } from "screens-sources.slint";
 
 export { Screen, LoadState, LoginMode, RowKind, TmdbState } from "types.slint";
-export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem, TileItem, LinkItem, ProgrammeItem } from "types.slint";
+export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem, TileItem, LinkItem, ProgrammeItem, LiveShelf } from "types.slint";
 export { Theme } from "theme.slint";
 export { Strings } from "strings.slint";
 export { Chrome } from "components.slint";
@@ -31,10 +33,14 @@ component NavItem inherits Rectangle {
     in property <bool> active: false;
     in property <bool> horizontal: false;
     callback clicked();
-    width: root.horizontal ? 88px : Theme.nav-rail-width - 16px;
+    width: root.horizontal ? 80px : Theme.nav-rail-width - 16px;
     height: root.horizontal ? 56px : 72px;
-    border-radius: 16px;
-    background: root.active ? #f5a62326 : transparent;
+    border-radius: 18px;
+    background: root.active
+        ? @linear-gradient(160deg, #ffc7662e 0%, #ff6a1a1f 100%)
+        : transparent;
+    border-color: root.active ? #ffc76640 : transparent;
+    border-width: 1px;
     animate background { duration: Theme.fade-fast; }
     VerticalLayout {
         alignment: center;
@@ -43,12 +49,12 @@ component NavItem inherits Rectangle {
             alignment: center;
             Icon {
                 name: root.icon;
-                tint: root.active ? Theme.accent : Theme.text-dim;
+                tint: root.active ? Theme.gold : Theme.text-dim;
             }
         }
         Text {
             text: root.label;
-            color: root.active ? Theme.accent : Theme.text-dim;
+            color: root.active ? Theme.gold : Theme.text-dim;
             font-size: 13px;
             font-weight: root.active ? 700 : 500;
             horizontal-alignment: center;
@@ -59,7 +65,10 @@ component NavItem inherits Rectangle {
         x: parent.width - 3px; y: 14px;
         width: 3px; height: parent.height - 28px;
         border-radius: 2px;
-        background: Theme.accent;
+        background: @linear-gradient(180deg,
+            Theme.gold 0%, Theme.ember 100%);
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #ff6a1a99;
     }
     TouchArea { clicked => { root.clicked(); } }
 }
@@ -131,6 +140,11 @@ export component PlayerWindow inherits Window {
     in property <bool> cycle-front-a: true;
     in property <bool> cycling: false;
     in property <bool> show-tmdb-prompt: false;
+    in property <string> mood-selected: "tonight";
+    in property <PosterItem> tonight-item;
+    in property <string> tonight-reason;
+    in property <bool> has-tonight: false;
+    callback mood-picked(string);
     callback poster-tapped(string, string);
     callback row-scrolled(string);
     callback open-details(string);
@@ -145,6 +159,19 @@ export component PlayerWindow inherits Window {
     in property <[SourceItem]> title-sources;
     in property <LoadState> sources-state: LoadState.loading;
     in property <string> sources-note;
+    in property <[LinkItem]> source-tabs;
+    in property <string> source-tab: "all";
+    in property <string> source-class: "all";
+    in property <int> sources-debrid-count: 0;
+    in property <int> sources-cloud-count: 0;
+    in property <int> sources-p2p-count: 0;
+    in property <int> sources-pending: 0;
+    in-out property <bool> sources-open: false;
+    in property <bool> opening-visible: false;
+    in property <string> opening-status;
+    in property <bool> opening-timed-out: false;
+    callback source-filter-selected(string, string);
+    callback opening-close();
     in property <[TileItem]> title-cast;
     in property <[TileItem]> title-companies;
     in property <[TileItem]> title-media;
@@ -162,6 +189,7 @@ export component PlayerWindow inherits Window {
     in property <string> title-library-label;
     callback title-retry();
     callback play-best();
+    callback open-sources();
     callback source-selected(string);
     callback episode-selected(string);
     callback title-tile-selected(string);
@@ -204,6 +232,8 @@ export component PlayerWindow inherits Window {
     in property <[LinkItem]> live-groups;
     in property <string> live-selected-group;
     in property <[TileItem]> live-channels;
+    in property <[LiveShelf]> live-shelves;
+    in property <bool> live-shelves-mode: false;
     in property <[LinkItem]> live-playlists;
     in property <LoadState> live-state: LoadState.loading;
     in property <string> live-note;
@@ -299,6 +329,16 @@ export component PlayerWindow inherits Window {
     callback notify-toggled(bool);
     callback upcoming-check-notify();
 
+    // --- global search ---
+    in property <[PosterItem]> search-items;
+    in property <LoadState> search-state: LoadState.empty;
+    in property <string> search-query;
+    in property <string> search-note;
+    callback search-edit();
+    callback search-clear();
+    callback search-retry();
+    callback search-poster-tapped(string);
+
     // --- settings ---
     in property <string> settings-profile-name;
     in property <string> settings-sync-status;
@@ -337,6 +377,7 @@ export component PlayerWindow inherits Window {
 
     property <bool> portrait: root.width < root.height;
     property <bool> show-nav: root.screen == Screen.home
+        || root.screen == Screen.search
         || root.screen == Screen.library
         || root.screen == Screen.live
         || root.screen == Screen.upcoming
@@ -389,17 +430,18 @@ export component PlayerWindow inherits Window {
             Rectangle {
                 width: parent.width; height: parent.height;
                 background: @linear-gradient(180deg,
-                    #05050659 0%, transparent 34%, #050506b3 72%, #050506f2 100%);
+                    #0c0a0859 0%, transparent 34%, #0c0a08b3 72%, #0c0a08f5 100%);
             }
             Rectangle {
                 width: parent.width; height: parent.height;
                 background: @linear-gradient(270deg,
-                    #0505068c 0%, transparent 55%);
+                    #0c0a0999 0%, transparent 58%);
             }
             Rectangle {
                 width: parent.width; height: parent.height;
                 background: Theme.bg-deep;
                 opacity: root.screen == Screen.settings
+                    || root.screen == Screen.search
                     || root.screen == Screen.library
                     || root.screen == Screen.live
                     || root.screen == Screen.upcoming
@@ -455,6 +497,11 @@ export component PlayerWindow inherits Window {
                 cycle-front-a: root.cycle-front-a;
                 cycling: root.cycling;
                 show-tmdb-prompt: root.show-tmdb-prompt;
+                mood-selected: root.mood-selected;
+                tonight-item: root.tonight-item;
+                tonight-reason: root.tonight-reason;
+                has-tonight: root.has-tonight;
+                mood-picked(id) => { root.mood-picked(id); }
                 poster-tapped(r, i) => { root.poster-tapped(r, i); }
                 row-scrolled(r) => { root.row-scrolled(r); }
                 open-details(id) => { root.open-details(id); }
@@ -488,6 +535,7 @@ export component PlayerWindow inherits Window {
                 back => { root.back-requested(); }
                 retry => { root.title-retry(); }
                 play-best => { root.play-best(); }
+                open-sources => { root.open-sources(); }
                 source-selected(id) => { root.source-selected(id); }
                 episode-selected(id) => { root.episode-selected(id); }
                 tile-selected(id) => { root.title-tile-selected(id); }
@@ -524,6 +572,17 @@ export component PlayerWindow inherits Window {
                 prev => { root.viewer-prev(); }
                 next => { root.viewer-next(); }
             }
+            if root.screen == Screen.search: SearchScreen {
+                width: parent.width; height: parent.height;
+                items: root.search-items;
+                state: root.search-state;
+                query: root.search-query;
+                note: root.search-note;
+                edit => { root.search-edit(); }
+                clear => { root.search-clear(); }
+                retry => { root.search-retry(); }
+                poster-tapped(id) => { root.search-poster-tapped(id); }
+            }
             if root.screen == Screen.library: LibraryScreen {
                 width: parent.width; height: parent.height;
                 items: root.library-items;
@@ -542,6 +601,8 @@ export component PlayerWindow inherits Window {
                 groups: root.live-groups;
                 selected-group: root.live-selected-group;
                 channels: root.live-channels;
+                shelves: root.live-shelves;
+                shelves-mode: root.live-shelves-mode;
                 playlists: root.live-playlists;
                 state: root.live-state;
                 note: root.live-note;
@@ -732,6 +793,11 @@ export component PlayerWindow inherits Window {
                     clicked => { root.nav-selected(Screen.home); }
                 }
                 NavItem {
+                    icon: "search"; label: Strings.nav-search;
+                    active: root.screen == Screen.search;
+                    clicked => { root.nav-selected(Screen.search); }
+                }
+                NavItem {
                     icon: "library"; label: Strings.nav-library;
                     active: root.screen == Screen.library;
                     clicked => { root.nav-selected(Screen.library); }
@@ -784,6 +850,11 @@ export component PlayerWindow inherits Window {
                     clicked => { root.nav-selected(Screen.library); }
                 }
                 NavItem {
+                    icon: "search"; label: Strings.nav-search; horizontal: true;
+                    active: root.screen == Screen.search;
+                    clicked => { root.nav-selected(Screen.search); }
+                }
+                NavItem {
                     icon: "home"; label: Strings.nav-home; horizontal: true;
                     active: root.screen == Screen.home;
                     clicked => { root.nav-selected(Screen.home); }
@@ -818,6 +889,35 @@ export component PlayerWindow inherits Window {
             digit(d) => { root.pin-digit(d); }
             backspace => { root.pin-backspace(); }
             cancelled => { root.pin-cancelled(); }
+        }
+
+        // Batch C: half-screen source panel over the title artwork.
+        if root.sources-open && root.screen == Screen.title: SourcePanel {
+            width: parent.width; height: parent.height;
+            sources: root.title-sources;
+            tabs: root.source-tabs;
+            active-tab: root.source-tab;
+            active-class: root.source-class;
+            debrid-count: root.sources-debrid-count;
+            cloud-count: root.sources-cloud-count;
+            p2p-count: root.sources-p2p-count;
+            pending: root.sources-pending;
+            state: root.sources-state;
+            note: root.sources-note;
+            close => { root.sources-open = false; }
+            filter-selected(tab, class) => {
+                root.source-filter-selected(tab, class);
+            }
+            source-selected(id) => { root.source-selected(id); }
+        }
+
+        // Batch C: opening state (ember logo + Arabic status).
+        if root.opening-visible: OpeningOverlay {
+            width: parent.width; height: parent.height;
+            icon: root.splash-icon;
+            status: root.opening-status;
+            timed-out: root.opening-timed-out;
+            close => { root.opening-close(); }
         }
 
         // Splash (same treatment as Phase 0a bench)
