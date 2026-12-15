@@ -11,6 +11,12 @@
 // time and Arabic chips, unified subtitle sheet with live style
 // preview, and a categorized tools grid. Live mode is the same
 // player: no seek/progress/speed/next-episode.
+// Redesign: cinematic gradient scrims instead of boxed panels,
+// ember-gradient primary actions, warm smoke-glass chips/sheets.
+// Batch B (live): browse-while-watching chip shrinks playback to
+// the mini PiP window over the live screen (shelves/guide/search/
+// sort there), plus per-channel audio (tracks+delay) and manual
+// zoom sheets persisted by channel identity.
 import "../assets/IBMPlexSansArabic.ttf";
 
 export struct TrackItem {
@@ -34,13 +40,17 @@ component PlayerButton inherits Rectangle {
     callback clicked();
     min-width: 104px;
     height: 52px;
-    border-radius: 12px;
-    background: !root.enabled ? #ffffff10
-        : root.primary ? #f5a623 : #ffffff1f;
+    border-radius: 999px;
+    background: !root.enabled ? #fff4e010
+        : root.primary
+            ? @linear-gradient(135deg, #ffc766 0%, #f59b2e 55%, #ff6a1a 100%)
+            : #fff4e01f;
+    border-color: root.primary ? transparent : #ffe2b433;
+    border-width: 1px;
     opacity: root.enabled ? 1 : 0.5;
     Text {
         text: root.label;
-        color: root.primary ? #1a1206 : #f3ead8;
+        color: root.primary ? #1a1206 : #f5ecdc;
         font-size: 16px;
         font-weight: root.primary ? 700 : 500;
         horizontal-alignment: center;
@@ -62,13 +72,15 @@ component ChipButton inherits Rectangle {
     max-width: 320px;
     height: 44px;
     border-radius: 22px;
-    background: root.primary ? #f5a623 : #ffffff1a;
-    border-color: root.primary ? #f5a623 : #f5a62355;
+    background: root.primary
+        ? @linear-gradient(135deg, #ffc766 0%, #f59b2e 55%, #ff6a1a 100%)
+        : #17110d99;
+    border-color: root.primary ? transparent : #ffe2b440;
     border-width: 1px;
     Text {
         x: 12px; width: parent.width - 24px;
         text: root.label;
-        color: root.primary ? #1a1206 : #f3ead8;
+        color: root.primary ? #1a1206 : #f5ecdc;
         font-size: 16px;
         font-weight: root.primary ? 700 : 600;
         horizontal-alignment: center;
@@ -79,7 +91,7 @@ component ChipButton inherits Rectangle {
 }
 
 component SectionTitle inherits Text {
-    color: #f5a623;
+    color: #f59b2e;
     font-size: 18px;
     font-weight: 700;
     horizontal-alignment: right;
@@ -97,9 +109,9 @@ component TrackRow inherits Rectangle {
     visible: root.shown;
     Rectangle {
     height: 64px;
-    border-radius: 12px;
-    background: root.track.selected ? #f5a62333 : #ffffff14;
-    border-color: root.track.selected ? #f5a623 : #ffffff26;
+    border-radius: 16px;
+    background: root.track.selected ? #f59b2e2e : #fff4e014;
+    border-color: root.track.selected ? #f59b2e : #ffe2b426;
     border-width: 1px;
     HorizontalLayout {
         padding-left: 16px;
@@ -107,7 +119,7 @@ component TrackRow inherits Rectangle {
         spacing: 12px;
         Text {
             text: root.track.selected ? "✓" : "";
-            color: #f5a623;
+            color: #f59b2e;
             font-size: 20px;
             vertical-alignment: center;
         }
@@ -117,7 +129,7 @@ component TrackRow inherits Rectangle {
             spacing: 2px;
             Text {
                 text: root.track.label;
-                color: #f3ead8;
+                color: #f5ecdc;
                 font-size: 17px;
                 font-weight: 600;
                 horizontal-alignment: right;
@@ -125,7 +137,7 @@ component TrackRow inherits Rectangle {
             }
             if root.track.detail != "": Text {
                 text: root.track.detail;
-                color: #f3ead880;
+                color: #f5ecdc80;
                 font-size: 14px;
                 horizontal-alignment: right;
                 overflow: elide;
@@ -133,7 +145,7 @@ component TrackRow inherits Rectangle {
         }
         Text {
             text: root.track.kind == "audio" ? "صوت" : "ترجمة";
-            color: #f5a623;
+            color: #f59b2e;
             font-size: 15px;
             vertical-alignment: center;
         }
@@ -157,7 +169,7 @@ component StyleRow inherits HorizontalLayout {
     Text {
         width: 110px;
         text: root.value;
-        color: #f3ead8;
+        color: #f5ecdc;
         font-size: 17px;
         font-weight: 600;
         horizontal-alignment: center;
@@ -172,7 +184,7 @@ component StyleRow inherits HorizontalLayout {
     Text {
         horizontal-stretch: 1;
         text: root.label;
-        color: #f3ead8;
+        color: #f5ecdc;
         font-size: 17px;
         horizontal-alignment: right;
         vertical-alignment: center;
@@ -231,6 +243,14 @@ export component MainWindow inherits Window {
     in-out property <float> sub-opacity: 1;
     in-out property <float> sub-outline: 2;
     in-out property <bool> sub-bold: false;
+    // Batch B live panels: per-channel zoom percents + audio
+    // delay; Rust/Kotlin own persistence, values mirror memory.
+    in-out property <int> zoom-pct: 100;
+    in-out property <int> scale-x-pct: 100;
+    in-out property <int> scale-y-pct: 100;
+    in-out property <int> pan-x-pct: 0;
+    in-out property <int> pan-y-pct: 0;
+    in-out property <float> audio-delay: 0;
     in-out property <int> sub-font-index: 0;
 
     callback pick-video();
@@ -258,9 +278,11 @@ export component MainWindow inherits Window {
     callback mark-moment();
     callback sync-subtitle();
     callback subtitle-style-changed();
+    callback video-transform-changed();
+    callback audio-delay-changed(float);
 
     function sub-color() -> color {
-        return root.sub-color-index == 1 ? #f5a623
+        return root.sub-color-index == 1 ? #f59b2e
             : root.sub-color-index == 2 ? #ffe45e
             : root.sub-color-index == 3 ? #7ee0ff
             : root.sub-color-index == 4 ? #ffb3d9
@@ -362,15 +384,15 @@ export component MainWindow inherits Window {
         width: gesture-text.preferred-width + 44px;
         height: 48px;
         border-radius: 24px;
-        background: #101014d9;
-        border-color: #f5a62388;
+        background: #17110dd9;
+        border-color: #f59b2e88;
         border-width: 1px;
         gesture-text := Text {
             text: root.gesture-label != "" ? root.gesture-label
                 : root.brightness-pct >= 0
                     ? "السطوع " + root.brightness-pct + "٪"
                     : "الصوت " + root.volume-pct + "٪";
-            color: #f5a623;
+            color: #f59b2e;
             font-size: 19px;
             font-weight: 700;
             horizontal-alignment: center;
@@ -394,12 +416,12 @@ export component MainWindow inherits Window {
         x: parent.width - 84px; y: 20px;
         width: 64px; height: 64px;
         border-radius: 32px;
-        background: #101014d9;
-        border-color: #f5a623;
+        background: #17110dd9;
+        border-color: #f59b2e;
         border-width: 1px;
         Text {
             text: "فتح";
-            color: #f5a623;
+            color: #f59b2e;
             font-size: 16px;
             font-weight: 700;
             horizontal-alignment: center;
@@ -412,15 +434,12 @@ export component MainWindow inherits Window {
     // status below it, and back on the right (RTL start).
     if root.controls-visible && !root.pip-mode && !root.sheet-visible
             && !root.locked: Rectangle {
-        x: 16px; y: 16px;
-        width: parent.width - 32px;
-        height: 88px;
-        background: #101014c9;
-        border-color: #f5a62355;
-        border-width: 1px;
-        border-radius: 18px;
+        x: 0; y: 0;
+        width: parent.width;
+        height: 132px;
+        background: @linear-gradient(180deg, #0c0a08b8 0%, #0c0a0859 55%, transparent 100%);
         HorizontalLayout {
-            padding: 16px;
+            padding: 20px;
             spacing: 12px;
             ChipButton {
                 label: "قفل";
@@ -439,7 +458,7 @@ export component MainWindow inherits Window {
             if root.live-mode: Rectangle {
                 width: 118px; height: 40px;
                 border-radius: 20px;
-                background: #b3261e;
+                background: @linear-gradient(135deg, #ff5a3c 0%, #ff6a1a 100%);
                 Text {
                     text: "مباشر LIVE";
                     color: #fff8ec;
@@ -455,7 +474,7 @@ export component MainWindow inherits Window {
                 spacing: 2px;
                 Text {
                     text: root.title-text != "" ? root.title-text : "EMBER";
-                    color: #f3ead8;
+                    color: #f5ecdc;
                     font-size: 22px;
                     font-weight: 700;
                     horizontal-alignment: right;
@@ -463,7 +482,7 @@ export component MainWindow inherits Window {
                 }
                 Text {
                     text: root.status-text;
-                    color: #f3ead8b3;
+                    color: #f5ecdcb3;
                     font-size: 14px;
                     horizontal-alignment: right;
                     overflow: elide;
@@ -488,12 +507,12 @@ export component MainWindow inherits Window {
         if !root.live-mode: Rectangle {
             width: 72px; height: 72px;
             border-radius: 36px;
-            background: #101014b8;
-            border-color: #f5a62355;
+            background: #17110db8;
+            border-color: #f59b2e55;
             border-width: 1px;
             Text {
                 text: "−30ث";
-                color: #f3ead8;
+                color: #f5ecdc;
                 font-size: 19px;
                 font-weight: 700;
                 horizontal-alignment: center;
@@ -509,12 +528,15 @@ export component MainWindow inherits Window {
         Rectangle {
             width: 96px; height: 96px;
             border-radius: 48px;
-            background: #101014b8;
-            border-color: #f5a62388;
+            background: @linear-gradient(135deg, #ffc766 0%, #f59b2e 55%, #ff6a1a 100%);
+            border-color: transparent;
             border-width: 1px;
+            drop-shadow-blur: 36px;
+            drop-shadow-color: #ff6a1a66;
+            drop-shadow-offset-y: 8px;
             Text {
                 text: root.playing ? "❚❚" : "▶";
-                color: #f5a623;
+                color: #1a1206;
                 font-size: 34px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -524,12 +546,12 @@ export component MainWindow inherits Window {
         if !root.live-mode: Rectangle {
             width: 72px; height: 72px;
             border-radius: 36px;
-            background: #101014b8;
-            border-color: #f5a62355;
+            background: #17110db8;
+            border-color: #f59b2e55;
             border-width: 1px;
             Text {
                 text: "+30ث";
-                color: #f3ead8;
+                color: #f5ecdc;
                 font-size: 19px;
                 font-weight: 700;
                 horizontal-alignment: center;
@@ -549,15 +571,15 @@ export component MainWindow inherits Window {
         x: 16px; y: 120px;
         width: min(parent.width - 32px, 760px);
         height: hud-label.preferred-height + 24px;
-        background: #101014b8;
-        border-color: #f5a62355;
+        background: #17110db8;
+        border-color: #f59b2e55;
         border-width: 1px;
         border-radius: 14px;
         hud-label := Text {
             x: 14px; y: 12px;
             width: parent.width - 28px;
             text: root.hud-text + "\n" + root.watchdog-text;
-            color: #f3ead8;
+            color: #f5ecdc;
             font-size: 14px;
             wrap: word-wrap;
         }
@@ -595,20 +617,17 @@ export component MainWindow inherits Window {
     // Bottom smoke panel: progress + chapter ticks, time and end
     // time, Arabic chips. Live: no seek/progress/speed/next.
     if root.controls-visible && !root.pip-mode && !root.sheet-visible && !root.locked: Rectangle {
-        x: 16px;
-        y: parent.height - self.height - 16px;
-        width: parent.width - 32px;
-        height: root.live-mode ? 100px
-            : root.stream-mode ? 148px : 204px;
-        background: #101014c9;
-        border-color: #f5a62355;
-        border-width: 1px;
-        border-radius: 18px;
+        x: 0;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: root.live-mode ? 124px
+            : root.stream-mode ? 172px : 228px;
+        background: @linear-gradient(0deg, #0c0a08cc 0%, #0c0a0866 60%, transparent 100%);
 
         // Seek bar with chapter ticks + preview bubble (timestamp
         // and delta; no screenshot thumbnails — frame copy banned).
         if !root.live-mode: Rectangle {
-            x: 20px; y: 8px;
+            x: 20px; y: 32px;
             width: parent.width - 40px;
             height: 48px;
             if root.seek-preview >= 0 && root.seek-preview-label != "": Rectangle {
@@ -616,12 +635,12 @@ export component MainWindow inherits Window {
                 y: -34px;
                 width: 180px; height: 34px;
                 border-radius: 10px;
-                background: #101014e6;
-                border-color: #f5a62355;
+                background: #17110de6;
+                border-color: #f59b2e55;
                 border-width: 1px;
                 Text {
                     text: root.seek-preview-label;
-                    color: #f3ead8;
+                    color: #f5ecdc;
                     font-size: 15px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -629,13 +648,13 @@ export component MainWindow inherits Window {
             }
             Rectangle {
                 y: 21px; height: 6px; width: parent.width;
-                background: #ffffff33;
+                background: #fff4e033;
                 border-radius: 3px;
             }
             Rectangle {
                 y: 21px; height: 6px;
                 width: parent.width * (root.seek-preview >= 0 ? root.seek-preview : root.position-fraction);
-                background: #f5a623;
+                background: #f59b2e;
                 border-radius: 3px;
             }
             for chapter in root.chapters: Rectangle {
@@ -668,21 +687,21 @@ export component MainWindow inherits Window {
 
         VerticalLayout {
             x: 16px;
-            y: root.live-mode ? 12px : 58px;
+            y: root.live-mode ? 36px : 82px;
             width: parent.width - 32px;
             spacing: 8px;
             HorizontalLayout {
                 spacing: 12px;
                 if !root.live-mode && root.end-time-text != "": Text {
                     text: root.end-time-text;
-                    color: #f3ead8b3;
+                    color: #f5ecdcb3;
                     font-size: 15px;
                     vertical-alignment: center;
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Text {
                     text: root.time-text;
-                    color: #f3ead8;
+                    color: #f5ecdc;
                     font-size: 17px;
                     font-weight: 600;
                     vertical-alignment: center;
@@ -713,12 +732,24 @@ export component MainWindow inherits Window {
                         root.sheet-visible = true;
                     }
                 }
+                if root.live-mode: ChipButton {
+                    label: "تكبير";
+                    clicked => {
+                        root.sheet-mode = "zoom";
+                        root.sheet-visible = true;
+                    }
+                }
                 ChipButton {
                     label: "الصوت";
                     clicked => {
-                        root.sheet-mode = "tracks";
+                        root.sheet-mode = root.live-mode ? "audio" : "tracks";
                         root.sheet-visible = true;
                     }
+                }
+                if root.live-mode: ChipButton {
+                    label: "تصفح القنوات";
+                    primary: true;
+                    clicked => { root.enter-pip(); }
                 }
                 ChipButton {
                     label: "الترجمات";
@@ -767,10 +798,13 @@ export component MainWindow inherits Window {
         y: 48px;
         width: parent.width * 76%;
         height: parent.height - 96px;
-        background: #101014e6;
-        border-color: #f5a62355;
+        background: #17110df2;
+        border-color: #ffe2b440;
         border-width: 1px;
-        border-radius: 20px;
+        border-radius: 24px;
+        drop-shadow-blur: 40px;
+        drop-shadow-color: #00000080;
+        drop-shadow-offset-y: 12px;
         Flickable {
             width: parent.width; height: parent.height;
             content-height: sheet-layout.preferred-height;
@@ -788,8 +822,10 @@ export component MainWindow inherits Window {
                         horizontal-stretch: 1;
                         text: root.sheet-mode == "subtitles" ? "الترجمات"
                             : root.sheet-mode == "tools" ? "المزيد"
+                            : root.sheet-mode == "audio" ? "المسارات الصوتية"
+                            : root.sheet-mode == "zoom" ? "تكبير يدوي"
                             : "المسارات والسرعة والفصول";
-                        color: #f3ead8;
+                        color: #f5ecdc;
                         font-size: 26px;
                         font-weight: 700;
                         horizontal-alignment: right;
@@ -804,7 +840,7 @@ export component MainWindow inherits Window {
                         spacing: 10px;
                         Text {
                             text: "السرعة الحالية: " + root.speed-label;
-                            color: #f5a623;
+                            color: #f59b2e;
                             font-size: 18px;
                             font-weight: 700;
                             horizontal-alignment: right;
@@ -821,7 +857,7 @@ export component MainWindow inherits Window {
                     SectionTitle { text: "مسارات الصوت والترجمة"; }
                     if root.tracks.length == 0: Text {
                         text: "لا مسارات بعد — شغّل ملفًا أولًا";
-                        color: #f3ead8b3;
+                        color: #f5ecdcb3;
                         font-size: 16px;
                         horizontal-alignment: right;
                     }
@@ -837,21 +873,21 @@ export component MainWindow inherits Window {
                         for chapter in root.chapters: Rectangle {
                             height: 56px;
                             border-radius: 12px;
-                            background: #ffffff14;
+                            background: #fff4e014;
                             HorizontalLayout {
                                 padding-left: 16px;
                                 padding-right: 16px;
                                 spacing: 12px;
                                 Text {
                                     text: chapter.label;
-                                    color: #f5a623;
+                                    color: #f59b2e;
                                     font-size: 15px;
                                     vertical-alignment: center;
                                 }
                                 Text {
                                     horizontal-stretch: 1;
                                     text: chapter.title;
-                                    color: #f3ead8;
+                                    color: #f5ecdc;
                                     font-size: 16px;
                                     horizontal-alignment: right;
                                     vertical-alignment: center;
@@ -868,7 +904,7 @@ export component MainWindow inherits Window {
                     }
                     Text {
                         text: "معاينة التقديم تُظهر الوقت والفصول فقط — لا لقطات مصغّرة لأن مسار الفيديو لا ينسخ الإطارات أبدًا (mediacodec_embed).";
-                        color: #f3ead880;
+                        color: #f5ecdc80;
                         font-size: 14px;
                         horizontal-alignment: right;
                         wrap: word-wrap;
@@ -883,7 +919,7 @@ export component MainWindow inherits Window {
                         height: 96px;
                         border-radius: 14px;
                         background: #000000cc;
-                        border-color: #f5a62355;
+                        border-color: #f59b2e55;
                         border-width: 1px;
                         Text {
                             x: 16px; width: parent.width - 32px;
@@ -903,7 +939,7 @@ export component MainWindow inherits Window {
                     SectionTitle { text: "مسارات الترجمة"; }
                     if root.tracks.length == 0: Text {
                         text: "لا مسارات بعد — شغّل ملفًا أولًا";
-                        color: #f3ead8b3;
+                        color: #f5ecdcb3;
                         font-size: 16px;
                         horizontal-alignment: right;
                     }
@@ -938,7 +974,7 @@ export component MainWindow inherits Window {
                         }
                         Text {
                             text: root.offset-label;
-                            color: #f3ead8;
+                            color: #f5ecdc;
                             font-size: 16px;
                             vertical-alignment: center;
                         }
@@ -1014,6 +1050,129 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // ---- Audio (live): tracks + delay, saved per channel.
+                if root.sheet-mode == "audio": VerticalLayout {
+                    spacing: 14px;
+                    SectionTitle { text: "مسارات الصوت"; }
+                    if root.tracks.length == 0: Text {
+                        text: "لا مسارات صوت بعد — يُنتظر بدء البث";
+                        color: #f5ecdcb3;
+                        font-size: 16px;
+                        horizontal-alignment: right;
+                    }
+                    VerticalLayout {
+                        spacing: 0px;
+                        for track in root.tracks: TrackRow {
+                            track: track;
+                            shown: track.kind == "audio";
+                            padded: true;
+                            clicked => { root.track-selected(track.id); }
+                        }
+                    }
+                    SectionTitle { text: "تأخير الصوت"; }
+                    StyleRow {
+                        label: "التأخير (ثانية)";
+                        value: (root.audio-delay >= 0 ? "+" : "")
+                            + round(root.audio-delay * 10) / 10;
+                        inc => { root.audio-delay-changed(0.1); }
+                        dec => { root.audio-delay-changed(-0.1); }
+                    }
+                    Text {
+                        text: "يُحفظ اختيار المسار والتأخير لهذه القناة، ويُستعاد عند فتحها مجددًا.";
+                        color: #f5ecdc80;
+                        font-size: 14px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // ---- Manual zoom (live): saved per channel, video
+                // keeps playing behind the sheet.
+                if root.sheet-mode == "zoom": VerticalLayout {
+                    spacing: 14px;
+                    StyleRow {
+                        label: "التكبير";
+                        value: root.zoom-pct + "٪";
+                        inc => {
+                            root.zoom-pct = clamp(root.zoom-pct + 5, 50, 300);
+                            root.video-transform-changed();
+                        }
+                        dec => {
+                            root.zoom-pct = clamp(root.zoom-pct - 5, 50, 300);
+                            root.video-transform-changed();
+                        }
+                    }
+                    StyleRow {
+                        label: "العرض";
+                        value: root.scale-x-pct + "٪";
+                        inc => {
+                            root.scale-x-pct = clamp(root.scale-x-pct + 5, 50, 200);
+                            root.video-transform-changed();
+                        }
+                        dec => {
+                            root.scale-x-pct = clamp(root.scale-x-pct - 5, 50, 200);
+                            root.video-transform-changed();
+                        }
+                    }
+                    StyleRow {
+                        label: "الارتفاع";
+                        value: root.scale-y-pct + "٪";
+                        inc => {
+                            root.scale-y-pct = clamp(root.scale-y-pct + 5, 50, 200);
+                            root.video-transform-changed();
+                        }
+                        dec => {
+                            root.scale-y-pct = clamp(root.scale-y-pct - 5, 50, 200);
+                            root.video-transform-changed();
+                        }
+                    }
+                    StyleRow {
+                        label: "الموضع الأفقي";
+                        value: root.pan-x-pct + "٪";
+                        inc => {
+                            root.pan-x-pct = clamp(root.pan-x-pct + 2, -50, 50);
+                            root.video-transform-changed();
+                        }
+                        dec => {
+                            root.pan-x-pct = clamp(root.pan-x-pct - 2, -50, 50);
+                            root.video-transform-changed();
+                        }
+                    }
+                    StyleRow {
+                        label: "الموضع العمودي";
+                        value: root.pan-y-pct + "٪";
+                        inc => {
+                            root.pan-y-pct = clamp(root.pan-y-pct + 2, -50, 50);
+                            root.video-transform-changed();
+                        }
+                        dec => {
+                            root.pan-y-pct = clamp(root.pan-y-pct - 2, -50, 50);
+                            root.video-transform-changed();
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        PlayerButton {
+                            label: "إعادة ضبط";
+                            clicked => {
+                                root.zoom-pct = 100;
+                                root.scale-x-pct = 100;
+                                root.scale-y-pct = 100;
+                                root.pan-x-pct = 0;
+                                root.pan-y-pct = 0;
+                                root.video-transform-changed();
+                            }
+                        }
+                    }
+                    Text {
+                        text: "يُحفظ هذا الضبط لهذه القناة، ويُستعاد عند فتحها مجددًا.";
+                        color: #f5ecdc80;
+                        font-size: 14px;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                    }
+                }
+
                 // ---- Tools grid by category. No dead buttons.
                 if root.sheet-mode == "tools": VerticalLayout {
                     spacing: 14px;
@@ -1072,7 +1231,22 @@ export component MainWindow inherits Window {
                         PlayerButton {
                             horizontal-stretch: 1;
                             label: "الصوت";
-                            clicked => { root.sheet-mode = "tracks"; }
+                            clicked => {
+                                root.sheet-mode = root.live-mode ? "audio" : "tracks";
+                            }
+                        }
+                        if root.live-mode: PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "تكبير يدوي";
+                            clicked => { root.sheet-mode = "zoom"; }
+                        }
+                        if root.live-mode: PlayerButton {
+                            horizontal-stretch: 1;
+                            label: "تصفح القنوات";
+                            clicked => {
+                                root.sheet-visible = false;
+                                root.enter-pip();
+                            }
                         }
                     }
                     SectionTitle { text: "اللحظة"; }
@@ -1151,20 +1325,20 @@ export component MainWindow inherits Window {
     // Finished state.
     if root.finished && !root.pip-mode: Rectangle {
         width: parent.width; height: parent.height;
-        background: #05050699;
+        background: #0c0a0899;
         VerticalLayout {
             alignment: center;
             spacing: 20px;
             Text {
                 text: "انتهى التشغيل";
-                color: #f3ead8;
+                color: #f5ecdc;
                 font-size: 40px;
                 font-weight: 700;
                 horizontal-alignment: center;
             }
             Text {
                 text: "حُفظ تقدمك محليًا على هذا الجهاز";
-                color: #f3ead8b3;
+                color: #f5ecdcb3;
                 font-size: 17px;
                 horizontal-alignment: center;
             }
@@ -1188,7 +1362,7 @@ export component MainWindow inherits Window {
     // straight to video (splash timer still fades it in Rust).
     Rectangle {
         width: parent.width; height: parent.height;
-        background: #050506;
+        background: #0c0a08;
         opacity: root.splash-visible && !root.stream-mode ? 1 : 0;
         animate opacity { duration: 700ms; easing: ease-in-out; }
         visible: self.opacity > 0.01;
@@ -1210,13 +1384,13 @@ export component MainWindow inherits Window {
             }
             Text {
                 text: "E M B E R";
-                color: #f3ead8;
+                color: #f5ecdc;
                 font-size: 44px;
                 horizontal-alignment: center;
             }
             if !root.stream-mode: Text {
                 text: "Phase 0a bench";
-                color: #f5a623;
+                color: #f59b2e;
                 font-size: 17px;
                 horizontal-alignment: center;
             }
