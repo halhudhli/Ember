@@ -52,6 +52,9 @@ static BRIGHTNESS_PCT: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
 static VOLUME_PCT: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
+// Batch B live panels: per-channel video transform (zoom/scale/pan
+// percents) + audio delay, pushed by Kotlin from playback memory.
+static VIDEO_TRANSFORM_JSON: Mutex<String> = Mutex::new(String::new());
 
 // ---- Cross-process sidecar store ----
 // UI runs in :player, playback UI in :bench: Rust statics do NOT
@@ -371,6 +374,12 @@ pub fn set_sleep_label(label: String) {
 pub fn sleep_label() -> String {
     let label = SLEEP_LABEL.lock().unwrap().clone();
     if label.is_empty() { "بدون مؤقت".into() } else { label }
+}
+pub fn set_video_transform_json(json: String) {
+    *VIDEO_TRANSFORM_JSON.lock().unwrap() = json;
+}
+pub fn video_transform_json() -> String {
+    VIDEO_TRANSFORM_JSON.lock().unwrap().clone()
 }
 pub fn set_gesture_pct(kind: &str, pct: i32) {
     let pct = pct.clamp(0, 100);
@@ -813,6 +822,15 @@ mod android {
     pub fn close_player() { call_bridge("closePlayer", "()V", &[]); }
     pub fn cycle_audio() { call_bridge("cycleAudio", "()V", &[]); }
     pub fn cycle_aspect() { call_bridge("cycleAspect", "()V", &[]); }
+    pub fn set_video_transform(zoom: i32, scale_x: i32, scale_y: i32, pan_x: i32, pan_y: i32) {
+        call_bridge("setVideoTransform", "(IIIII)V", &[
+            JValue::Int(zoom), JValue::Int(scale_x), JValue::Int(scale_y),
+            JValue::Int(pan_x), JValue::Int(pan_y),
+        ]);
+    }
+    pub fn adjust_audio_delay(delta: f64) {
+        call_bridge("adjustAudioDelay", "(D)V", &[JValue::Double(delta)]);
+    }
     pub fn cycle_sleep() { call_bridge("cycleSleep", "()V", &[]); }
     pub fn cycle_subtitle_track() { call_bridge("cycleSubtitleTrack", "()V", &[]); }
     /// Open the native EditText entry sheet for one field.
@@ -1145,6 +1163,16 @@ mod android {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_app_ember_bench_Bridge_nativeVideoTransform(
+        mut env: JNIEnv,
+        _class: JClass,
+        json: JString,
+    ) {
+        let json: String = env.get_string(&json).map(Into::into).unwrap_or_default();
+        super::set_video_transform_json(json);
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_app_ember_bench_Bridge_nativeGesturePct(
         mut env: JNIEnv,
         _class: JClass,
@@ -1167,6 +1195,7 @@ pub use android::{
     pick_subtitle, pick_video,
     secure_store_delete, secure_store_get, secure_store_put, seek_by, seek_fraction,
     adjust_brightness, adjust_subtitle_offset, adjust_volume, close_player, copy_text, enter_pip, open_url,
+    set_video_transform, adjust_audio_delay,
     replay, select_track, set_reconnect_trial, set_speed, share_text, notify_release, add_calendar_event,
     set_files_dir, set_secure_window, show_text_entry, stage, toggle_play, version_name,
 };
@@ -1226,6 +1255,10 @@ pub fn adjust_volume(_delta: f64) {}
 pub fn cycle_speed() {}
 #[cfg(not(target_os = "android"))]
 pub fn cycle_audio() {}
+#[cfg(not(target_os = "android"))]
+pub fn set_video_transform(_z: i32, _x: i32, _y: i32, _px: i32, _py: i32) {}
+#[cfg(not(target_os = "android"))]
+pub fn adjust_audio_delay(_delta: f64) {}
 #[cfg(not(target_os = "android"))]
 pub fn cycle_subtitle_track() {}
 #[cfg(not(target_os = "android"))]
