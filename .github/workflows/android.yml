@@ -46,3 +46,4 @@ jobs:
           # Every repository secret, as JSON; ci/android.sh exports the ones it needs.
           CI_SECRETS_JSON: ${{ toJSON(secrets) }}
         run: bash ci/android.sh
+# PAT workflow write verified 2026-12-15
