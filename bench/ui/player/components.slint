@@ -92,12 +92,12 @@ export component SmokePanel inherits Rectangle {
     Rectangle { // top edge light, inset so corners stay clean
         x: Theme.radius-panel; y: 0;
         width: parent.width - Theme.radius-panel * 2; height: 1px;
-        background: @linear-gradient(90deg, #fff4e000 0%, #fff4e038 50%, #fff4e000 100%);
+        background: @linear-gradient(90deg, #eef4ea00 0%, #eef4ea38 50%, #eef4ea00 100%);
     }
     if root.lit: Rectangle { // ember breath along the foot
         x: parent.width * 18%; y: parent.height - 2px;
         width: parent.width * 64%; height: 2px;
-        background: @linear-gradient(90deg, #ff6a1a00 0%, #f59b2e66 50%, #ff6a1a00 100%);
+        background: @linear-gradient(90deg, #c9a44a00 0%, #f59b2e66 50%, #c9a44a00 100%);
     }
 }
 
@@ -106,7 +106,7 @@ export component EmberDivider inherits Rectangle {
     height: 9px;
     Rectangle {
         y: 4px; width: parent.width; height: 1px;
-        background: @linear-gradient(90deg, #ffe2b400 0%, #ffe2b440 50%, #ffe2b400 100%);
+        background: @linear-gradient(90deg, #d8c69000 0%, #d8c69040 50%, #d8c69000 100%);
     }
     Rectangle {
         x: (parent.width - self.width) / 2; y: 0;
@@ -304,7 +304,7 @@ export component EmberButton inherits Rectangle {
     height: Theme.button-h;
     min-width: 150px;
     border-radius: self.height / 2;
-    background: !root.enabled ? #fff4e014
+    background: !root.enabled ? #eef4ea14
         : root.primary ? Theme.ember-gradient : Theme.smoke-soft;
     border-color: root.primary || !root.enabled ? transparent
         : root.danger ? #ff6a5266 : Theme.hairline-strong;
@@ -410,7 +410,7 @@ export component RatingEmber inherits HorizontalLayout {
     for i in 5: Rectangle {
         width: 11px; height: 11px; border-radius: 5.5px;
         background: i < floor(root.value) ? Theme.ember-gradient
-            : i < root.value ? Theme.accent-dim : #fff4e01f;
+            : i < root.value ? Theme.accent-dim : #eef4ea1f;
         border-color: i < root.value ? transparent : Theme.hairline;
         border-width: 1px;
     }
@@ -490,7 +490,7 @@ export component EmberField inherits Rectangle {
             if root.password: Rectangle {
                 x: 8px; y: 6px; width: 78px; height: parent.height - 12px;
                 border-radius: Theme.radius-sm;
-                background: #fff4e014;
+                background: #eef4ea14;
                 border-color: Theme.hairline;
                 border-width: 1px;
                 Text {
@@ -541,7 +541,7 @@ export component ShelfHeader inherits Rectangle {
             Rectangle {
                 y: parent.height / 2;
                 width: parent.width; height: 1px;
-                background: @linear-gradient(90deg, #ffe2b400 0%, #ffe2b42e 100%);
+                background: @linear-gradient(90deg, #d8c69000 0%, #d8c6902e 100%);
             }
         }
         if root.count-label != "": Text {
@@ -590,7 +590,7 @@ export component PosterCard inherits Rectangle {
         y: card.y + card.height - 10px;
         width: parent.width * 76%; height: 18px;
         border-radius: 9px;
-        background: @linear-gradient(90deg, #ff6a1a00 0%, #ff7a1f73 50%, #ff6a1a00 100%);
+        background: @linear-gradient(90deg, #c9a44a00 0%, #ff7a1f73 50%, #c9a44a00 100%);
         opacity: 0.85;
     }
     card := Rectangle {
@@ -831,7 +831,7 @@ export component DockItem inherits Rectangle {
     height: 56px;
     border-radius: Theme.radius-lg;
     background: root.selected ? Theme.accent-dim
-        : touch.pressed ? #fff4e014 : transparent;
+        : touch.pressed ? #eef4ea14 : transparent;
     border-color: root.selected ? #f59b2e59 : transparent;
     border-width: 1px;
     transform-scale: touch.pressed ? 0.95 : 1.0;
@@ -890,7 +890,7 @@ export component SkeletonRow inherits VerticalLayout {
         alignment: end; // RTL: header skeleton hugs the right edge
         Rectangle {
             width: 210px; height: 24px; border-radius: Theme.radius-xs;
-            background: #fff4e01a;
+            background: #eef4ea1a;
             opacity: 0.55 + 0.35 * sin(animation-tick() / 320ms * 1rad);
         }
         Rectangle {

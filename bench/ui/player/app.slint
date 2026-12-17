@@ -15,7 +15,7 @@ import {
 } from "screens-main.slint";
 import { LiveScreen, UpcomingScreen } from "screens-phase4.slint";
 import { SearchScreen } from "screens-search.slint";
-import { SourcePanel, OpeningOverlay } from "screens-sources.slint";
+import { SourcesScreen, OpeningOverlay } from "screens-sources.slint";
 
 export { Screen, LoadState, LoginMode, RowKind, TmdbState } from "types.slint";
 export { PosterItem, CatalogRow, ProfileItem, TitleMeta, EpisodeItem, SeasonGroup, SourceItem, TileItem, LinkItem, ProgrammeItem, LiveShelf } from "types.slint";
@@ -37,9 +37,9 @@ component NavItem inherits Rectangle {
     height: root.horizontal ? 56px : 72px;
     border-radius: 18px;
     background: root.active
-        ? @linear-gradient(160deg, #ffc7662e 0%, #ff6a1a1f 100%)
+        ? @linear-gradient(160deg, #e3c8782e 0%, #c9a44a1f 100%)
         : transparent;
-    border-color: root.active ? #ffc76640 : transparent;
+    border-color: root.active ? #e3c87840 : transparent;
     border-width: 1px;
     animate background { duration: Theme.fade-fast; }
     VerticalLayout {
@@ -68,13 +68,13 @@ component NavItem inherits Rectangle {
         background: @linear-gradient(180deg,
             Theme.gold 0%, Theme.ember 100%);
         drop-shadow-blur: 10px;
-        drop-shadow-color: #ff6a1a99;
+        drop-shadow-color: #c9a44a99;
     }
     TouchArea { clicked => { root.clicked(); } }
 }
 
 export component PlayerWindow inherits Window {
-    title: "EMBER";
+    title: "VALLEY SHADOWS";
     background: transparent;
     default-font-family: "IBM Plex Sans Arabic";
     default-font-size: 16px;
@@ -93,6 +93,12 @@ export component PlayerWindow inherits Window {
     in property <image> bg-next;
     in-out property <float> bg-fade: 0; // Rust: set bg-next, then bg-fade = 1
     callback bg-fade-finished();        // Rust: promote next, clear next, reset fade
+    // VALLEY SHADOWS plates: two decoded layers only, 20s hold,
+    // 7s dissolve, driven by Rust; artwork crossfades above them.
+    in property <image> valley-a;
+    in property <image> valley-b;
+    in property <bool> valley-front-a: true;
+    in property <float> valley-fade: 0;
 
     // --- login ---
     in-out property <LoginMode> login-mode: LoginMode.password;
@@ -413,16 +419,31 @@ export component PlayerWindow inherits Window {
         if root.screen != Screen.login && root.screen != Screen.profiles: Rectangle {
             width: parent.width; height: parent.height;
             background: Theme.bg-deep;
+            Image {
+                width: parent.width; height: parent.height;
+                source: root.valley-front-a ? root.valley-a : root.valley-b;
+                image-fit: cover;
+            }
+            Image {
+                width: parent.width; height: parent.height;
+                source: root.valley-front-a ? root.valley-b : root.valley-a;
+                image-fit: cover;
+                opacity: root.valley-fade;
+                animate opacity { duration: Theme.valley-dissolve; easing: ease-in-out; }
+            }
             if root.has-bg-current: Image {
                 width: parent.width; height: parent.height;
                 source: root.bg-current;
                 image-fit: cover;
+                opacity: root.screen == Screen.home || root.screen == Screen.title ? 1 : 0;
+                animate opacity { duration: Theme.fade-med; }
             }
             Image {
                 width: parent.width; height: parent.height;
                 source: root.bg-next;
                 image-fit: cover;
-                opacity: root.bg-fade;
+                opacity: (root.screen == Screen.home || root.screen == Screen.title)
+                    ? root.bg-fade : 0;
                 animate opacity { duration: Theme.bg-crossfade; easing: ease-in-out; }
             }
             // Legibility scrims: stronger at bottom (rows) and start side
@@ -430,7 +451,7 @@ export component PlayerWindow inherits Window {
             Rectangle {
                 width: parent.width; height: parent.height;
                 background: @linear-gradient(180deg,
-                    #0c0a0859 0%, transparent 34%, #0c0a08b3 72%, #0c0a08f5 100%);
+                    #07101833 0%, transparent 34%, #07101866 72%, #07101899 100%);
             }
             Rectangle {
                 width: parent.width; height: parent.height;
@@ -446,7 +467,7 @@ export component PlayerWindow inherits Window {
                     || root.screen == Screen.live
                     || root.screen == Screen.upcoming
                     || root.screen == Screen.actor
-                    || root.screen == Screen.company ? 0.45 : 0;
+                    || root.screen == Screen.company ? 0.16 : 0;
                 animate opacity { duration: Theme.fade-med; }
             }
         }
@@ -781,7 +802,7 @@ export component PlayerWindow inherits Window {
                     Rectangle {
                         width: 14px; height: 14px; border-radius: 7px;
                         background: @radial-gradient(circle,
-                            #ffd98a 0%, Theme.accent 55%, #b85c0e 100%);
+                            #ffd98a 0%, Theme.accent 55%, #8a6a24 100%);
                         drop-shadow-blur: 14px;
                         drop-shadow-color: #f5a623aa;
                     }
@@ -891,8 +912,9 @@ export component PlayerWindow inherits Window {
             cancelled => { root.pin-cancelled(); }
         }
 
-        // Batch C: half-screen source panel over the title artwork.
-        if root.sources-open && root.screen == Screen.title: SourcePanel {
+        // Dedicated sources page (owner direction): full screen,
+        // separate from the title page, valley plate behind glass.
+        if root.screen == Screen.sources: SourcesScreen {
             width: parent.width; height: parent.height;
             sources: root.title-sources;
             tabs: root.source-tabs;
@@ -904,7 +926,7 @@ export component PlayerWindow inherits Window {
             pending: root.sources-pending;
             state: root.sources-state;
             note: root.sources-note;
-            close => { root.sources-open = false; }
+            close => { root.back-requested(); }
             filter-selected(tab, class) => {
                 root.source-filter-selected(tab, class);
             }
@@ -944,7 +966,7 @@ export component PlayerWindow inherits Window {
                     }
                 }
                 Text {
-                    text: "E M B E R";
+                    text: "VALLEY SHADOWS";
                     color: Theme.text;
                     font-size: 44px;
                     font-weight: 700;

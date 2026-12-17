@@ -30,6 +30,7 @@ local.*
 bench/assets/IBMPlexSansArabic.ttf
 bench/assets/ember-icon-256.png
 bench/assets/ember-icon-256.rgba
+bench/assets/valley/*.webp
 android/app/src/main/res/drawable/ic_launcher_foreground.png
 
 # Unsplit .b64 originals stay local; numbered parts are tracked

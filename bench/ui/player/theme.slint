@@ -1,31 +1,32 @@
-// EMBER design tokens — «جمرة تتوهّج ودخان يصعد بهدوء».
-// Warm charcoal stage, ivory ink, one amber→ember gradient doing
-// all the signalling. Chrome is translucent smoke over solid
-// artwork/video; posters and channel logos stay solid.
-// Direction: ember-future-app prototype (owner-approved shape),
+// VALLEY SHADOWS — ظلال الوادي (owner-approved 2026-12-17).
+// Valley night 62% / pine edge 20% / moon ivory 10% / river gold 8%
+// for action/focus/progress only. Glass panels 58% over the plates;
+// channel cards 6%; posters stay solid.
+// Ten valley plates crossfade slowly behind every shell screen;
 // translated to Slint tokens; screens never use raw hex.
 export global Theme {
     // Stage: warm charcoal, never blue-black.
-    out property <color> bg-deep: #0c0a08;
-    out property <color> bg-warm: #171008;
+    out property <color> bg-deep: #071018;
+    out property <color> bg-warm: #0d1a24;
     // Smoke glass: warm ivory-tinted translucency.
-    out property <color> smoke: #1c150ed9;        // panels over artwork
-    out property <color> smoke-strong: #17110df5; // sheets / dialogs
-    out property <color> smoke-soft: #fff4e014;   // chips, secondary
-    out property <color> hairline: #ffe2b424;     // warm hairline
+    out property <color> smoke: #0d1a2494;        // panels over artwork
+    out property <color> smoke-strong: #0a141ee8; // sheets / dialogs
+    out property <color> smoke-soft: #eef4ea14;   // chips, secondary
+    out property <color> hairline: #d8c6902e;     // warm hairline
     // Ember signalling: gold → amber → ember orange.
-    out property <color> gold: #ffc766;
-    out property <color> accent: #f59b2e;
-    out property <color> ember: #ff6a1a;
-    out property <color> accent-dim: #f59b2e2e;
-    out property <color> accent-ink: #1a1206;
+    out property <color> gold: #e3c878;
+    out property <color> accent: #c9a44a;
+    out property <color> ember: #a87f2e;
+    out property <color> accent-dim: #c9a44a2e;
+    out property <color> accent-ink: #141005;
     // Ink: warm ivory scale.
-    out property <color> text: #f5ecdc;
-    out property <color> text-dim: #c9b797;
-    out property <color> text-faint: #97876c;
+    out property <color> text: #f2efe2;
+    out property <color> text-dim: #b9c2b4;
+    out property <color> text-faint: #87937f;
     out property <color> danger: #ff5a3c;
     out property <color> success: #7fc97f;
-    out property <color> scrim: #0c0a08d9;
+    out property <color> channel-card: #f2ede30f;
+    out property <color> scrim: #071018d9;
 
     // Geometry (logical px; MagicPad 3 landscape ≈ 1600×1067)
     out property <length> nav-rail-width: 84px;
@@ -41,15 +42,15 @@ export global Theme {
 
 
     // Extended tokens (shared redesign system).
-    out property <color> accent-faint: #f59b2e1a;
-    out property <color> ash: #2a2118;
-    out property <color> coal: #17110d;
-    out property <color> glow: #ff8a2a;
-    out property <color> glow-soft: #ff8a2a33;
-    out property <color> hairline-strong: #ffe2b445;
-    out property <color> smoke-sheen: #fff4e01f;
-    out property <brush> ember-gradient: @linear-gradient(135deg, #ffc766 0%, #f59b2e 55%, #ff6a1a 100%);
-    out property <brush> coal-gradient: @linear-gradient(160deg, #241a10 0%, #120b06 70%, #0c0a08 100%);
+    out property <color> accent-faint: #c9a44a1a;
+    out property <color> ash: #16262e;
+    out property <color> coal: #0d1a24;
+    out property <color> glow: #d9b45c;
+    out property <color> glow-soft: #d9b45c33;
+    out property <color> hairline-strong: #d8c69045;
+    out property <color> smoke-sheen: #eef4ea1f;
+    out property <brush> ember-gradient: @linear-gradient(135deg, #e3c878 0%, #c9a44a 55%, #a87f2e 100%);
+    out property <brush> coal-gradient: @linear-gradient(160deg, #16262e 0%, #0d1a24 70%, #071018 100%);
     out property <length> button-h: 52px;
     out property <length> chip-h: 40px;
     out property <length> dock-h: 68px;
@@ -74,5 +75,7 @@ export global Theme {
     out property <duration> fade-fast: 160ms;
     out property <duration> fade-med: 280ms;
     out property <duration> bg-crossfade: 450ms;
+    out property <duration> valley-hold: 20000ms;
+    out property <duration> valley-dissolve: 7000ms;
     out property <duration> poster-cycle: 4000ms;
 }

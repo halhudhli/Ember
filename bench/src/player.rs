@@ -3141,13 +3141,13 @@ fn publish_sources(ui: &PlayerWindow, state: &Shared, done: bool, pending: usize
     ui.set_sources_p2p_count(p2p as i32);
     ui.set_sources_pending(pending as i32);
     if done {
-        ui.set_sources_state(if debrid + cloud > 0 {
+        ui.set_sources_state(if debrid + cloud + p2p > 0 {
             LoadState::Ready
         } else {
             LoadState::Empty
         });
         ui.set_sources_note(note.into());
-    } else if debrid + cloud > 0 {
+    } else if debrid + cloud + p2p > 0 {
         // Sources already visible while slower addons still answer.
         ui.set_sources_state(LoadState::Ready);
         ui.set_sources_note(note.into());
@@ -3220,7 +3220,7 @@ fn fetch_sources(
         let addons = state.lock().unwrap().addons.clone();
         let total = addons
             .iter()
-            .filter(|a| a.manifest.supports_resource("stream", &kind, &item_id))
+            .filter(|a| a.manifest.resources.iter().any(|r| r.name == "stream"))
             .count();
         let mut arrived = 0usize;
         let mut diag_lines: Vec<String> = Vec::new();
@@ -5216,6 +5216,63 @@ fn frame_stats_line() -> String {
 
 // ------------------------------------------------------------- main UI
 
+/// VALLEY SHADOWS plates (owner-approved): ten valley scenes behind
+/// every shell screen, 20s hold + 7s dissolve, two decoded layers
+/// only. Decode happens on this worker thread, never the UI thread.
+const VALLEY_PLATES: [&[u8]; 10] = [
+    include_bytes!("../assets/valley/01-moon-river.webp"),
+    include_bytes!("../assets/valley/02-mist-sea.webp"),
+    include_bytes!("../assets/valley/03-riverbank.webp"),
+    include_bytes!("../assets/valley/04-pre-dawn.webp"),
+    include_bytes!("../assets/valley/05-gorge.webp"),
+    include_bytes!("../assets/valley/06-river-close.webp"),
+    include_bytes!("../assets/valley/07-mist-crests.webp"),
+    include_bytes!("../assets/valley/08-river-gold.webp"),
+    include_bytes!("../assets/valley/09-dawn-ridges.webp"),
+    include_bytes!("../assets/valley/10-gorge-depth.webp"),
+];
+
+fn spawn_valley_plates(weak: slint::Weak<PlayerWindow>) {
+    std::thread::spawn(move || {
+        let mut index = 0usize;
+        let mut front_a = true;
+        loop {
+            let Some(img) = images::decode_bucket(VALLEY_PLATES[index], 1600, 1000) else {
+                index = (index + 1) % VALLEY_PLATES.len();
+                continue;
+            };
+            let weak2 = weak.clone();
+            let front = front_a;
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak2.upgrade() {
+                    if front { ui.set_valley_a(img.to_slint()); } else { ui.set_valley_b(img.to_slint()); }
+                    ui.set_valley_front_a(front);
+                    ui.set_valley_fade(0.0);
+                }
+            });
+            std::thread::sleep(Duration::from_secs(20));
+            // Pre-decode the next plate into the back layer, then
+            // dissolve over 7s (Slint animates valley-fade).
+            let next = (index + 1) % VALLEY_PLATES.len();
+            let Some(next_img) = images::decode_bucket(VALLEY_PLATES[next], 1600, 1000) else {
+                index = next;
+                continue;
+            };
+            let weak3 = weak.clone();
+            let front = front_a;
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak3.upgrade() {
+                    if front { ui.set_valley_b(next_img.to_slint()); } else { ui.set_valley_a(next_img.to_slint()); }
+                    ui.set_valley_fade(1.0);
+                }
+            });
+            std::thread::sleep(Duration::from_secs(7));
+            index = next;
+            front_a = !front_a;
+        }
+    });
+}
+
 pub fn run_player() {
     crate::perf::mark("app-start");
     bridge::stage("player-run-ui-start");
@@ -5228,6 +5285,7 @@ pub fn run_player() {
         256,
     );
     ui.set_splash_icon(slint::Image::from_rgba8(icon));
+    spawn_valley_plates(ui.as_weak());
     ui.set_screen(Screen::Login);
     ui.set_login_busy(true); // restoring stored session
     bridge::set_secure_window(true);
@@ -9469,6 +9527,10 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
                     ui.set_screen(Screen::Viewer);
                     publish_viewer(&ui, &state);
                 }
+                Screen::Sources => {
+                    ui.set_screen(Screen::Title);
+                    publish_title_sections(&ui, &state);
+                }
                 Screen::Library | Screen::Settings | Screen::Home | Screen::Live | Screen::Upcoming | Screen::Search => {
                     ui.set_screen(previous.screen);
                 }
@@ -9926,6 +9988,9 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
         ui.on_source_selected(move |id| {
             if let Some(ui) = weak.upgrade() {
                 ui.set_sources_open(false);
+                if ui.get_screen() == Screen::Sources {
+                    ui.set_screen(Screen::Title);
+                }
             }
             play_source(&state, Some(id.as_str()));
         });
@@ -9943,9 +10008,11 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
     }
     {
         let weak = ui.as_weak();
+        let state = state.clone();
         ui.on_open_sources(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_sources_open(true);
+                set_screen(&ui, &state, Screen::Sources);
             }
         });
     }
@@ -9972,9 +10039,10 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             if let Some(ui) = weak.upgrade() {
                 ui.set_opening_visible(false);
                 ui.set_opening_timed_out(false);
-                // Timed-out return lands back on the source panel.
-                if ui.get_screen() == Screen::Title {
+                // Timed-out return lands back on the sources page.
+                if matches!(ui.get_screen(), Screen::Title | Screen::Sources) {
                     ui.set_sources_open(true);
+                    ui.set_screen(Screen::Sources);
                 }
             }
         });
@@ -9986,6 +10054,7 @@ fn wire_callbacks(ui: &PlayerWindow, state: &Shared) {
             if let Some(ui) = weak.upgrade() {
                 ui.set_sources_state(LoadState::Loading);
                 ui.set_sources_note("جارٍ جلب مصادر الحلقة…".into());
+                set_screen(&ui, &state, Screen::Sources);
                 fetch_sources(
                     state.clone(),
                     ui.as_weak(),

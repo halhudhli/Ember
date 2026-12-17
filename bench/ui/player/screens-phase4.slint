@@ -82,7 +82,7 @@ component ToggleRow inherits HorizontalLayout {
             x: 4px; y: (parent.height - self.height) / 2;
             width: 56px; height: 32px;
             border-radius: 16px;
-            background: root.on ? Theme.ember-gradient : #fff4e01a;
+            background: root.on ? Theme.ember-gradient : #eef4ea1a;
             border-color: root.on ? transparent : Theme.hairline;
             border-width: 1px;
             animate background { duration: Theme.fade-fast; }
@@ -206,7 +206,7 @@ component ChannelRow inherits SmokePanel {
     callback favorite-toggle();
     callback guide();
     height: 96px;
-    tint: row-touch.pressed ? #2a1c0ee6 : Theme.smoke;
+    tint: row-touch.pressed ? #2a1c0ee6 : Theme.channel-card;
     row-touch := TouchArea { clicked => { root.selected(); } }
     HorizontalLayout {
         padding: 14px;
@@ -287,7 +287,7 @@ component ChannelRow inherits SmokePanel {
             width: 136px; height: 72px;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-card;
-            background: Theme.coal-gradient;
+            background: Theme.channel-card;
             border-color: Theme.hairline;
             border-width: 1px;
             clip: true;
@@ -317,7 +317,7 @@ component ProgrammeRow inherits SmokePanel {
     callback play();
     callback record();
     height: 104px;
-    tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
+    tint: row-touch.pressed ? #1c1c22e0 : Theme.channel-card;
     row-touch := TouchArea { clicked => { root.selected(); } }
     VerticalLayout {
         padding: 12px;
@@ -369,7 +369,7 @@ component ProgrammeRow inherits SmokePanel {
         if root.item.progress >= 0: Rectangle {
             height: 4px;
             border-radius: 2px;
-            background: #fff4e01a;
+            background: #eef4ea1a;
             Rectangle {
                 // RTL: progress fills from the right edge.
                 x: parent.width * (1 - root.item.progress);
@@ -399,7 +399,7 @@ component ChannelCard inherits Rectangle {
         Rectangle {
             height: 153px;
             border-radius: Theme.radius-card;
-            background: Theme.coal-gradient;
+            background: Theme.channel-card;
             border-color: card-touch.pressed ? Theme.gold : Theme.hairline;
             border-width: 1px;
             clip: true;
@@ -409,7 +409,7 @@ component ChannelCard inherits Rectangle {
             Rectangle {
                 x: parent.width * 12%; y: parent.height - 2px;
                 width: parent.width * 76%; height: 2px;
-                background: @linear-gradient(90deg, #ff6a1a00 0%, #f59b2e80 50%, #ff6a1a00 100%);
+                background: @linear-gradient(90deg, #c9a44a00 0%, #f59b2e80 50%, #c9a44a00 100%);
             }
             if root.item.has-image: Image {
                 width: parent.width; height: parent.height;
@@ -451,7 +451,7 @@ component ChannelCard inherits Rectangle {
                 x: 8px; y: 8px;
                 width: 44px; height: 44px;
                 border-radius: 14px;
-                background: root.item.wide ? Theme.accent-dim : #17110db8;
+                background: root.item.wide ? Theme.accent-dim : #0d1a24b8;
                 Icon {
                     name: root.item.wide ? "star" : "star-outline";
                     width: 24px; height: 24px;
@@ -465,7 +465,7 @@ component ChannelCard inherits Rectangle {
                 x: 8px; y: parent.height - 52px;
                 width: 44px; height: 44px;
                 border-radius: 14px;
-                background: #17110db8;
+                background: #0d1a24b8;
                 Icon {
                     name: "calendar";
                     width: 24px; height: 24px;
@@ -999,7 +999,7 @@ export component LiveScreen inherits Rectangle {
     if root.guide-open: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #0c0a0899;
+        background: #07101899;
         TouchArea { clicked => { root.guide-close(); } }
         SmokePanel {
             x: parent.width - self.width;
@@ -1160,7 +1160,7 @@ export component LiveScreen inherits Rectangle {
     if root.guide-mapping-open: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #0c0a0899;
+        background: #07101899;
         TouchArea { clicked => { root.guide-mapping-close(); } }
         SmokePanel {
             x: parent.width - self.width;
@@ -1248,7 +1248,7 @@ export component LiveScreen inherits Rectangle {
     if root.vod-detail-open: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #0c0a0899;
+        background: #07101899;
         TouchArea { clicked => { root.vod-detail-close(); } }
         SmokePanel {
             x: parent.width - self.width;
@@ -1379,7 +1379,7 @@ component UpcomingRow inherits SmokePanel {
     in property <LinkItem> item;
     callback selected();
     height: 80px;
-    tint: row-touch.pressed ? #1c1c22e0 : Theme.smoke;
+    tint: row-touch.pressed ? #1c1c22e0 : Theme.channel-card;
     row-touch := TouchArea { clicked => { root.selected(); } }
     HorizontalLayout {
         padding: 16px;

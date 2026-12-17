@@ -19,7 +19,7 @@ export component SmokeRibbon inherits Rectangle {
         width: parent.width * 42%; height: parent.height * 92%;
         viewbox-width: 60; viewbox-height: 120;
         commands: "M30 118 C16 92 46 82 34 58 C24 38 44 28 34 4";
-        stroke: #f5ecdc2e; stroke-width: 7px;
+        stroke: #f2efe22e; stroke-width: 7px;
         opacity: root.strength;
     }
     Path {
@@ -27,16 +27,16 @@ export component SmokeRibbon inherits Rectangle {
         width: parent.width * 34%; height: parent.height * 84%;
         viewbox-width: 60; viewbox-height: 120;
         commands: "M30 118 C20 94 44 84 35 60 C27 42 42 32 35 8";
-        stroke: #ff8a2a26; stroke-width: 4.5px;
+        stroke: #d9b45c26; stroke-width: 4.5px;
         opacity: root.strength;
     }
     Rectangle {
         x: parent.width * 38%; y: parent.height - 14px;
         width: parent.width * 26%; height: 13px; border-radius: 7px;
         background: @radial-gradient(circle,
-            Theme.gold 0%, Theme.ember 62%, #b85c0e 100%);
+            Theme.gold 0%, Theme.ember 62%, #8a6a24 100%);
         drop-shadow-blur: 24px;
-        drop-shadow-color: #ff6a1a99;
+        drop-shadow-color: #c9a44a99;
         opacity: root.strength;
     }
 }
@@ -51,12 +51,12 @@ component FilterChip inherits Rectangle {
     border-radius: Theme.radius-chip;
     background: root.active && !root.cold
         ? @linear-gradient(135deg, Theme.gold 0%, Theme.ember 100%)
-        : root.active ? #8a7c6640 : Theme.smoke-soft;
+        : root.active ? #7d8b7a40 : Theme.smoke-soft;
     border-color: root.active && root.cold ? Theme.text-faint
         : root.active ? transparent : Theme.hairline;
     border-width: 1px;
     drop-shadow-blur: root.active && !root.cold ? 14px : 0px;
-    drop-shadow-color: #ff6a1a59;
+    drop-shadow-color: #c9a44a59;
     animate background { duration: Theme.fade-fast; }
     chip-text := Text {
         text: root.label;
@@ -78,14 +78,14 @@ component SourceCard inherits Rectangle {
     border-radius: Theme.radius-panel;
     clip: true;
     background: !root.source.playable
-        ? @linear-gradient(160deg, #1a1712d9 0%, #100e0bd9 100%)
+        ? @linear-gradient(160deg, #101e28d9 0%, #08121ad9 100%)
         : root.featured
-            ? @linear-gradient(150deg, #3a2410e6 0%, #171008e6 72%)
-            : @linear-gradient(160deg, #fff4e012 0%, #17110bb8 100%);
-    border-color: root.featured ? #ffc76666 : Theme.hairline;
+            ? @linear-gradient(150deg, #1c2f3ae6 0%, #0d1a24e6 72%)
+            : @linear-gradient(160deg, #eef4ea12 0%, #0d1a24b8 100%);
+    border-color: root.featured ? #e3c87866 : Theme.hairline;
     border-width: 1px;
     drop-shadow-blur: root.featured ? 22px : 0px;
-    drop-shadow-color: #ff6a1a4d;
+    drop-shadow-color: #c9a44a4d;
     opacity: root.source.playable ? 1 : 0.66;
 
     HorizontalLayout {
@@ -110,7 +110,7 @@ component SourceCard inherits Rectangle {
                     background: @linear-gradient(135deg,
                         Theme.gold 0%, Theme.ember 100%);
                     drop-shadow-blur: 14px;
-                    drop-shadow-color: #ff6a1a66;
+                    drop-shadow-color: #c9a44a66;
                     Text {
                         text: "▶";
                         color: Theme.accent-ink;
@@ -170,7 +170,7 @@ component SourceCard inherits Rectangle {
                 overflow: elide;
             }
             if !root.source.playable: Text {
-                text: "منطقة باردة — P2P مغلق افتراضيًا ولا يُشغَّل";
+                text: "P2P مقفل افتراضيًا ولا يُشغَّل";
                 color: Theme.text-faint;
                 font-size: 13.5px;
                 horizontal-alignment: right;
@@ -186,7 +186,7 @@ component SkeletonCard inherits Rectangle {
     in property <int> index: 0;
     height: 116px;
     border-radius: Theme.radius-panel;
-    background: @linear-gradient(160deg, #fff4e00d 0%, #17110bb8 100%);
+    background: @linear-gradient(160deg, #eef4ea0d 0%, #0d1a24b8 100%);
     border-color: Theme.hairline;
     border-width: 1px;
     opacity: 0.55 + 0.35 * sin((animation-tick() / 320ms + root.index * 0.35) * 1rad);
@@ -197,24 +197,24 @@ component SkeletonCard inherits Rectangle {
         Rectangle {
             x: parent.width - 18px - 190px;
             width: 190px; height: 20px; border-radius: 7px;
-            background: #ffe2b41f;
+            background: #d8c6901f;
         }
         Rectangle {
             x: parent.width - 18px - 300px;
             width: 300px; height: 16px; border-radius: 6px;
-            background: #ffe2b414;
+            background: #d8c69014;
         }
         Rectangle {
             x: parent.width - 18px - 240px;
             width: 240px; height: 14px; border-radius: 6px;
-            background: #ffe2b40d;
+            background: #d8c6900d;
         }
     }
 }
 
 // Half-screen smoke panel: artwork/title stay visible on the right,
 // sources scroll independently on the left over rising smoke.
-export component SourcePanel inherits Rectangle {
+export component SourcesScreen inherits Rectangle {
     in property <[SourceItem]> sources;
     in property <[LinkItem]> tabs;        // id "all" or addon name, detail = count
     in property <string> active-tab: "all";
@@ -230,15 +230,10 @@ export component SourcePanel inherits Rectangle {
     callback source-selected(string);
 
     Rectangle {
-        width: parent.width; height: parent.height;
-        background: #0c0a0866;
-        TouchArea { clicked => { root.close(); } }
-    }
-    Rectangle {
         x: 0; y: 0;
-        width: min(parent.width * 55%, 800px);
+        width: parent.width;
         height: parent.height;
-        background: @linear-gradient(180deg, #14100cf2 0%, #0c0a08f7 100%);
+        background: #0d1a2494;
         border-color: Theme.hairline;
         border-width: 1px;
         clip: true;
@@ -260,7 +255,7 @@ export component SourcePanel inherits Rectangle {
             HorizontalLayout {
                 spacing: 14px;
                 EmberButton {
-                    label: "إغلاق";
+                    label: "عودة";
                     clicked => { root.close(); }
                 }
                 VerticalLayout {
@@ -275,7 +270,7 @@ export component SourcePanel inherits Rectangle {
                         horizontal-alignment: right;
                     }
                     Text {
-                        text: "الديبريد والسحابة في منطقة التوهّج، وP2P في منطقة باردة منفصلة";
+                        text: "صفحة مستقلة — الديبريد والسحابة منفصلان، وP2P مقفل في قسمه";
                         color: Theme.text-faint;
                         font-size: 14px;
                         horizontal-alignment: right;
@@ -286,14 +281,14 @@ export component SourcePanel inherits Rectangle {
                     y: 12px;
                     width: 20px; height: 20px; border-radius: 10px;
                     background: @radial-gradient(circle,
-                        Theme.gold 0%, Theme.ember 70%, #b85c0e 100%);
+                        Theme.gold 0%, Theme.ember 70%, #8a6a24 100%);
                     drop-shadow-blur: 18px;
-                    drop-shadow-color: #ff6a1a99;
+                    drop-shadow-color: #c9a44a99;
                 }
             }
             Text {
                 text: root.pending > 0
-                    ? "يُجلب الدخان من الإضافات… تُنتظر " + root.pending + " إضافة (مهلة ١٠ ثوانٍ لكل إضافة)"
+                    ? "تُقرأ المصادر من الإضافات تباعًا… تُنتظر " + root.pending + " إضافة (مهلة ١٠ ثوانٍ لكل إضافة)"
                     : root.note;
                 color: Theme.text-faint;
                 font-size: 15px;
@@ -322,7 +317,7 @@ export component SourcePanel inherits Rectangle {
                 spacing: 10px;
                 alignment: end;
                 FilterChip {
-                    label: "P2P بارد (" + root.p2p-count + ")";
+                    label: "P2P مقفل (" + root.p2p-count + ")";
                     cold: true;
                     active: root.active-class == "p2p";
                     clicked => { root.filter-selected(root.active-tab, "p2p"); }
@@ -370,11 +365,11 @@ export component SourcePanel inherits Rectangle {
                                 alignment: center;
                                 Rectangle {
                                     width: 26px; height: 16px; border-radius: 8px;
-                                    background: #3a332a;
+                                    background: #22333d;
                                 }
                             }
                             Text {
-                                text: "موقد بارد";
+                                text: "لا مصادر بعد";
                                 color: Theme.text;
                                 font-size: 21px;
                                 font-weight: 700;
@@ -402,7 +397,7 @@ export component OpeningOverlay inherits Rectangle {
     in property <string> status;
     in property <bool> timed-out: false;
     callback close();
-    background: @radial-gradient(circle, #2a1a0cd9 0%, #0c0a08f2 72%);
+    background: @radial-gradient(circle, #12242fd9 0%, #071018f2 72%);
     TouchArea { }
     SmokeRibbon {
         x: parent.width * 50% - 110px; y: parent.height * 16%;
@@ -455,9 +450,9 @@ component HeatGrade inherits Rectangle {
     width: grade-text.preferred-width + 44px;
     border-radius: Theme.radius-chip;
     background: root.active
-        ? @linear-gradient(135deg, #3a2410cc 0%, #171008cc 100%)
+        ? @linear-gradient(135deg, #1c2f3acc 0%, #0d1a24cc 100%)
         : Theme.smoke-soft;
-    border-color: root.active ? #ffc76680 : Theme.hairline;
+    border-color: root.active ? #e3c87880 : Theme.hairline;
     border-width: 1px;
     animate background, border-color { duration: Theme.fade-fast; }
     Rectangle {
@@ -465,9 +460,9 @@ component HeatGrade inherits Rectangle {
         width: 14px; height: 14px; border-radius: 7px;
         background: root.active
             ? @radial-gradient(circle, Theme.gold 0%, Theme.ember 75%)
-            : #4a4034;
+            : #2c404c;
         drop-shadow-blur: root.active ? 14px : 0px;
-        drop-shadow-color: #ff6a1a99;
+        drop-shadow-color: #c9a44a99;
     }
     grade-text := Text {
         x: 14px;
@@ -494,7 +489,7 @@ export component MoodCompass inherits Rectangle {
     height: 188px;
     border-radius: Theme.radius-panel;
     clip: true;
-    background: @linear-gradient(150deg, #2a1a0cb8 0%, #100c08d9 68%);
+    background: @linear-gradient(150deg, #12242fb8 0%, #08121ad9 68%);
     border-color: Theme.hairline;
     border-width: 1px;
 
@@ -520,11 +515,11 @@ export component MoodCompass inherits Rectangle {
                 width: 92px; height: 118px;
                 border-radius: Theme.radius-card;
                 background: Theme.coal;
-                border-color: #ffc7664d;
+                border-color: #e3c8784d;
                 border-width: 1px;
                 clip: true;
                 drop-shadow-blur: 18px;
-                drop-shadow-color: #ff6a1a40;
+                drop-shadow-color: #c9a44a40;
                 if root.tonight.has-poster: Image {
                     width: parent.width; height: parent.height;
                     source: root.tonight.poster;

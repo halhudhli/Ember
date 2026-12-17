@@ -2088,7 +2088,15 @@ fn parse_audio(text: &str) -> String {
 
 fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
     let mut out = Vec::new();
-    if let Some(arr) = v.get("streams").and_then(|x| x.as_array()) {
+    let arr_owned;
+    let arr_ref = match v.get("streams").and_then(|x| x.as_array()) {
+        Some(a) => Some(a),
+        None => {
+            arr_owned = v.as_array().cloned();
+            arr_owned.as_ref()
+        }
+    };
+    if let Some(arr) = arr_ref {
         for item in arr {
             let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let title = item
@@ -2216,9 +2224,15 @@ pub fn fetch_streams_streaming<F: FnMut(AddonStreamDiag, Vec<StreamSource>)>(
     item_id: &str,
     mut publish: F,
 ) {
+    let _ = (kind, item_id);
     let supporting: Vec<Addon> = addons
         .iter()
-        .filter(|a| a.manifest.supports_resource("stream", kind, item_id))
+        .filter(|a| {
+            a.manifest
+                .resources
+                .iter()
+                .any(|res| res.name == "stream")
+        })
         .cloned()
         .collect();
     let (tx, rx) = std::sync::mpsc::channel::<(AddonStreamDiag, Vec<StreamSource>)>();
@@ -2242,7 +2256,7 @@ pub fn fetch_streams_streaming<F: FnMut(AddonStreamDiag, Vec<StreamSource>)>(
             let mut attempt = 0;
             let result = loop {
                 attempt += 1;
-                match get_json_timeout(&url, 8 * 1024 * 1024, &[], 10) {
+                match get_json_timeout(&url, 32 * 1024 * 1024, &[], 10) {
                     Ok(v) => break Ok(v),
                     Err(e) => {
                         // Retry once on network failure only:
