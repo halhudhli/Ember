@@ -1923,6 +1923,8 @@ pub struct StreamSource {
     /// the player; some sources 403 without them). Secrets: never
     /// logged or shown.
     pub headers: Vec<(String, String)>,
+    /// behaviorHints.notReady: listed but never playable/autoplay.
+    pub not_ready: bool,
 }
 
 impl fmt::Debug for StreamSource {
@@ -1973,11 +1975,10 @@ pub fn stream_score(name: &str, title: &str) -> (String, i64) {
         score += 100;
     }
     // Cached on the debrid service first; uncached last.
-    if text.contains("cached") || text.contains('⚡') {
-        score += 400;
-    }
     if text.contains("uncached") || text.contains('⏳') {
-        score -= 400;
+        score -= 800;
+    } else if text.contains("cached") || text.contains('⚡') {
+        score += 400;
     }
     if text.contains("remux") {
         score += 150;
@@ -2101,7 +2102,11 @@ fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
             let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let title = item
                 .get("title")
-                .or_else(|| item.get("description"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let description = item
+                .get("description")
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -2123,13 +2128,13 @@ fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            let text = format!("{name} {title} {filename}");
+            let text = format!("{name} {title} {description} {filename}");
             let size_bytes = hints
                 .and_then(|h| h.get("videoSize"))
                 .and_then(|x| x.as_u64())
                 .filter(|n| *n > 0)
                 .or_else(|| parse_size_bytes(&text));
-            let class = classify_stream(&name, &title, url.is_some(), info_hash.is_some());
+            let class = classify_stream(&name, &text, url.is_some(), info_hash.is_some());
             let (quality, mut score) = stream_score(&name, &text);
             // Bigger file at same quality usually means higher bitrate;
             // capped so size never outranks a quality tier.
@@ -2168,6 +2173,10 @@ fn parse_streams(addon_name: &str, v: &serde_json::Value) -> Vec<StreamSource> {
                 audio: parse_audio(&text),
                 filename,
                 headers,
+                not_ready: hints
+                    .and_then(|h| h.get("notReady"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
             });
         }
     }

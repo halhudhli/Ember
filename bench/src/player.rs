@@ -638,7 +638,7 @@ impl Default for AppState {
             sources_generation: 0,
             sources_diag: String::new(),
             source_tab: "all".into(),
-            source_class: "all".into(),
+            source_class: "debrid".into(),
             sources_errors: Vec::new(),
             mood_selected: "tonight".into(),
             opening_since_ms: 0,
@@ -3114,7 +3114,7 @@ fn publish_sources(ui: &PlayerWindow, state: &Shared, done: bool, pending: usize
                 class_key: class_key(src.class).into(),
                 summary: source_summary(src).into(),
                 quality: src.quality.clone().into(),
-                playable: src.class != SourceClass::P2p && src.url.is_some(),
+                playable: src.class != SourceClass::P2p && src.url.is_some() && !src.not_ready,
             })
             .collect();
         let mut note = format!("ديبريد {debrid} • سحابة {cloud} • P2P {p2p} (مطفأ)");
@@ -3193,7 +3193,7 @@ fn fetch_sources(
         s.sources_diag.clear();
         s.sources_errors.clear();
         s.source_tab = "all".into();
-        s.source_class = "all".into();
+        s.source_class = "debrid".into();
         SOURCE_FIRST_MS.store(0, Ordering::SeqCst);
         s.sources_generation
     };
@@ -3208,7 +3208,7 @@ fn fetch_sources(
                     detail: "0".into(),
                 }])));
                 ui.set_source_tab("all".into());
-                ui.set_source_class("all".into());
+                ui.set_source_class("debrid".into());
                 ui.set_sources_debrid_count(0);
                 ui.set_sources_cloud_count(0);
                 ui.set_sources_p2p_count(0);
@@ -3295,7 +3295,7 @@ fn fetch_sources(
                 if s.autoplay_armed
                     && s.sources_generation == generation
                     && s.sources.iter().any(|src| {
-                        src.class == SourceClass::Debrid && src.score >= 3800
+                        src.class == SourceClass::Debrid && !src.not_ready && src.score >= 3400
                     })
                 {
                     s.autoplay_armed = false;
@@ -3344,7 +3344,12 @@ fn play_source(state: &Shared, source_id: Option<&str>) {
             None => s
                 .sources
                 .iter()
-                .find(|x| x.class == SourceClass::Debrid)
+                .find(|x| x.class == SourceClass::Debrid && !x.not_ready)
+                .or_else(|| {
+                    s.sources
+                        .iter()
+                        .find(|x| x.class == SourceClass::Cloud && !x.not_ready)
+                })
                 .cloned(),
         };
         let fallbacks: Vec<StreamSource> = s
@@ -10473,6 +10478,7 @@ mod smoothness_tests {
             audio: String::new(),
             filename: "f.mkv".into(),
             headers: Vec::new(),
+            not_ready: false,
         };
         let a = mk("Comet", "https://example.invalid/a");
         let b = mk("Comet", "https://example.invalid/b");
@@ -10517,6 +10523,7 @@ mod smoothness_tests {
             audio: "Atmos".into(),
             filename: String::new(),
             headers: Vec::new(),
+            not_ready: false,
         };
         assert_eq!(
             source_summary(&src),
